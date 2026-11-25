@@ -77,8 +77,8 @@ class VllmServiceFactory(BaseServiceFactory):
         # First Party
         from lmcache.inprocess.integration.vllm.utils import (
             align_mla_rank_dedup_with_pp,
-            calculate_draft_layers,
             calculate_local_rank_and_world_size,
+            calculate_stage_draft_layers,
             mla_enabled,
             validate_mla_config,
         )
@@ -103,7 +103,7 @@ class VllmServiceFactory(BaseServiceFactory):
         align_mla_rank_dedup_with_pp(self.lmcache_config, parallel_config, use_mla)
 
         num_layer = model_config.get_num_layers(parallel_config)
-        num_draft_layers = calculate_draft_layers(self.vllm_config)
+        num_draft_layers = calculate_stage_draft_layers(self.vllm_config)
         num_layer += num_draft_layers
         chunk_size = self.lmcache_config.chunk_size
         num_kv_head = model_config.get_num_kv_heads(parallel_config)
