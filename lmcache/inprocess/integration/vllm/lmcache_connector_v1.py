@@ -187,6 +187,10 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
         kv_events.add_events(list(dict.fromkeys(events)))
         return kv_events
 
+    def build_connector_worker_meta(self) -> Optional[Any]:
+        """Report to the scheduler that this step ran a cache reset's clear."""
+        return self._lmcache_engine.build_connector_worker_meta()
+
     def shutdown(self):
         """
         Shutdown the connector. This is called when the worker process
@@ -243,10 +247,11 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
         return self._lmcache_engine.build_connector_meta(scheduler_output)
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
-        """Keep the KV cache events the workers agreed on in this step."""
+        """Process reset acknowledgements and collect agreed KV events."""
         # First Party
         from lmcache.inprocess.integration.vllm.kv_events import ConsensusKVEvents
 
+        self._lmcache_engine.update_connector_output(connector_output)
         kv_cache_events = connector_output.kv_cache_events
         if not isinstance(kv_cache_events, ConsensusKVEvents):
             return
@@ -263,6 +268,14 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
         events = self._kv_cache_events
         self._kv_cache_events = None
         return events
+
+    def reset_cache(self) -> Optional[bool]:
+        """Clear LMCache on every worker (``reset_prefix_cache``).
+
+        The clear runs on a later step; until every worker reports it, LMCache
+        lookups answer 0. See ``LMCacheConnectorV1Impl.reset_cache``.
+        """
+        return self._lmcache_engine.reset_cache()
 
     def request_finished(
         self,

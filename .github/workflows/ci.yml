@@ -94,6 +94,7 @@ jobs:
             "${GITHUB_WORKSPACE}/tests/inprocess/integration/vllm/test_dynamic_connector_kv_events.py" \
             "${GITHUB_WORKSPACE}/tests/inprocess/test_observability.py" \
             "${GITHUB_WORKSPACE}/tests/inprocess/usage_telemetry/test_usage_telemetry.py" \
+            "${GITHUB_WORKSPACE}/tests/inprocess/integration/vllm/test_vllm_connector_reset_cache.py" \
             "${GITHUB_WORKSPACE}/tests/inprocess/v1/storage_backend/test_raw_block_legacy_key_codec.py"
 
   quality:

@@ -81,7 +81,9 @@ class _Engine:
 def _connector(engine: Optional[_Engine] = None) -> LMCacheConnectorV1Dynamic:
     # Neither side's hooks touch the engine-building init.
     connector = object.__new__(LMCacheConnectorV1Dynamic)
-    connector._lmcache_engine = SimpleNamespace(lmcache_engine=engine)
+    connector._lmcache_engine = SimpleNamespace(
+        lmcache_engine=engine, update_connector_output=MagicMock()
+    )
     connector._kv_cache_events = None
     return connector
 
@@ -103,6 +105,9 @@ def _step(scheduler: LMCacheConnectorV1Dynamic, workers: list[_Engine]) -> None:
     )
     assert merged.kv_connector_output is not None
     scheduler.update_connector_output(merged.kv_connector_output)
+    scheduler._lmcache_engine.update_connector_output.assert_called_with(
+        merged.kv_connector_output
+    )
 
 
 def test_store_reported_by_every_rank_is_published_once() -> None:
