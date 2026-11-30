@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """``slot_mapping_from_block_ids``: send block ids, not the slot mapping.
 
-The scheduler side of the vLLM connector builds, for every request with
-something to load or save, a slot mapping with one int64 per token and sends it
+The scheduler side of the vLLM connector used to build, for every request with
+something to load or save, a slot mapping with one int64 per token and send it
 to every worker. It is a function of the request's block ids and the block
-size, so with the option the block ids travel instead and each worker builds
-the mapping where it is used.
+size, so the block ids travel instead and each worker builds the mapping where
+it is used. ``slot_mapping_from_block_ids: false`` sends the mapping as before.
 
 The tests check that the worker ends up with the mapping the scheduler would
 have sent, and that the step that carries it is smaller.
@@ -43,7 +43,11 @@ def _tracker(num_tokens: int, num_blocks: int) -> "adapter.RequestTracker":
 
 def _metas(num_tokens: int, num_blocks: int, **kwargs):
     sent = adapter.ReqMeta.from_request_tracker(
-        _tracker(num_tokens, num_blocks), BLOCK_SIZE, CHUNK_SIZE, **kwargs
+        _tracker(num_tokens, num_blocks),
+        BLOCK_SIZE,
+        CHUNK_SIZE,
+        slot_mapping_from_block_ids=False,
+        **kwargs,
     )
     from_blocks = adapter.ReqMeta.from_request_tracker(
         _tracker(num_tokens, num_blocks),
@@ -88,6 +92,42 @@ def test_worker_rebuilds_the_mapping_the_scheduler_would_send(
     assert adapter.request_slot_mapping(received) is rebuilt
     # A mapping that was sent is used as it is.
     assert adapter.request_slot_mapping(sent) is sent.slot_mapping
+
+
+def test_block_ids_are_sent_by_default() -> None:
+    meta = adapter.ReqMeta.from_request_tracker(
+        _tracker(4000, 250), BLOCK_SIZE, CHUNK_SIZE
+    )
+    assert meta is not None
+    assert meta.slot_mapping is None and meta.block_ids is not None
+
+
+def test_mapping_is_built_on_the_requested_device() -> None:
+    """The worker passes its device: the mapping is created there, so only the
+    block ids are copied to it."""
+    sent, from_blocks = _metas(4000, 250, discard_partial_chunks=True)
+    device = torch.device("cpu")
+    created_on = []
+    real_tensor, real_arange = torch.tensor, torch.arange
+
+    def tensor(*args, **kwargs):
+        created_on.append(kwargs.get("device"))
+        return real_tensor(*args, **kwargs)
+
+    def arange(*args, **kwargs):
+        created_on.append(kwargs.get("device"))
+        return real_arange(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(adapter.torch, "tensor", tensor)
+        patch.setattr(adapter.torch, "arange", arange)
+        built = adapter.request_slot_mapping(from_blocks, device)
+
+    assert created_on == [device, device]
+    assert built.device == device
+    assert torch.equal(built, sent.slot_mapping)
+    # A mapping that was sent is returned as it is; the caller moves it.
+    assert adapter.request_slot_mapping(sent, device) is sent.slot_mapping
 
 
 def test_block_ids_are_smaller_than_the_slot_mapping() -> None:
