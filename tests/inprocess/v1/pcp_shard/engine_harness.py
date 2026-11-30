@@ -141,7 +141,7 @@ def keys_of(engine, tokens):
 
 def combined_lookup(engine, tokens, lookup_id, pin=True):
     """What the scheduler sees: min over every rank's lookup server answer."""
-    mine = engine.lookup(tokens=tokens, lookup_id=lookup_id, pin=pin)
+    mine = engine.shard_lookup(tokens=tokens, lookup_id=lookup_id, pin=pin)
     allres = [None] * dist.get_world_size()
     dist.all_gather_object(allres, mine)
     return min(allres), allres
@@ -179,6 +179,11 @@ def sc_full(rank, world):
     chunks = keys_of(engine, toks)
     owned = {k.chunk_hash for s, _, k in chunks if (s // CHUNK) % world == rank}
     assert stored == owned, (len(stored), len(owned))
+
+    # lookup() keeps its meaning, the prefix this rank itself holds (move,
+    # compress and the controller's pin rely on it): chunk 0 on rank 0.
+    own_prefix = engine.lookup(tokens=toks)
+    assert own_prefix == (CHUNK if rank == 0 else 0), own_prefix
 
     hit, per_rank = combined_lookup(engine, toks, "req-1")
     assert hit == n, (hit, per_rank)

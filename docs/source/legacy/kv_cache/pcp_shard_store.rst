@@ -58,7 +58,7 @@ What changes when the mode is active:
   ``max_local_cpu_size`` divided by the number of ranks on its node.
   ``first_rank_max_local_cpu_size`` is not used.
 - Every rank runs a lookup server. ``lookup_server_worker_ids`` is ignored,
-  with a warning if it names fewer ranks.
+  with a warning if it is set to anything but every rank.
 - Unless ``lmcache_worker_ids`` is set, every rank runs an LMCache worker, so
   each rank reports its own chunks to the controller.
 - With a remote backend, every rank writes the chunks it owns. With
@@ -75,14 +75,18 @@ prefetched chunks.
 Requirements and limits
 -----------------------
 
-- vLLM must run tensor parallel size 1 with prefill context parallel size N.
-  LMCache checks at startup that the broadcast group spans every rank and
-  raises ``ValueError`` if it does not.
+- vLLM must run tensor parallel size 1 with prefill context parallel size N,
+  with all N ranks on one node. LMCache checks at startup that the broadcast
+  group spans every rank and raises ``ValueError`` if it does not.
 - These features are not supported together with the mode, and LMCache raises
   ``ValueError`` at startup when one of them is enabled:
   ``use_layerwise``, ``enable_blending``,
   ``enable_kv_events``, ``enable_scheduler_bypass_lookup``, ``enable_pd``,
-  ``enable_p2p`` and ``external_lookup_client``.
+  ``enable_p2p``, ``external_lookup_client`` and the Maru backend
+  (``maru_path``).
+- The controller's pin, move, compress and decompress operations act on the
+  prefix one rank holds by itself, which in this mode is at most the first
+  chunk of a prompt. Do not rely on them with this mode.
 - A chunk is held by one rank. If that rank cannot serve it (evicted, storage
   error, unhealthy LMCache), the load stops at that chunk on every rank and
   vLLM computes the rest of the prompt.

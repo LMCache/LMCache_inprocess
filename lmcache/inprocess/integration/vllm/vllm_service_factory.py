@@ -8,11 +8,12 @@ keeping the LMCacheManager agnostic to the serving engine.
 
 # Standard
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 if TYPE_CHECKING:
     # Third Party
     from vllm.config import VllmConfig
+    from vllm.distributed.parallel_state import GroupCoordinator
 
     # First Party
     from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.inprocess.integration.base_service_factory import BaseServiceFactory
+from lmcache.inprocess.v1 import pcp_shard
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine, LMCacheEngineBuilder
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.health_monitor.base import HealthMonitor
@@ -40,7 +42,7 @@ from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
 logger = init_logger(__name__)
 
 
-def _broadcast_group(tp_group: Any) -> Any:
+def _broadcast_group(tp_group: "GroupCoordinator") -> "GroupCoordinator":
     """The vLLM group LMCache broadcasts loaded KV over.
 
     With TP 1 and prefill context parallel the MLA KV cache is replicated on
@@ -238,6 +240,18 @@ class VllmServiceFactory(BaseServiceFactory):
             from vllm.distributed.parallel_state import get_tp_group
 
             tpg = _broadcast_group(get_tp_group())
+            if pcp_shard.shard_store_enabled(
+                self.lmcache_config, self.metadata.use_mla, self.metadata.world_size
+            ):
+                # Shard mode broadcasts each chunk from its owner's worker id:
+                # with vLLM that needs TP 1 x PCP N, where the PCP group spans
+                # every rank.
+                pcp_shard.check_broadcast_group(
+                    tpg.world_size,
+                    tpg.rank_in_group,
+                    self.metadata.worker_id,
+                    self.metadata.world_size,
+                )
             # First Party
             from lmcache.inprocess.integration.vllm.utils import vllm_layout_hints
 

@@ -1,30 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sharded LMCache store/load across the ranks of an MLA model
-whose KV cache is replicated on every rank (vLLM prefill context parallel,
-TP1 x PCP N).
+"""Pure logic of PCP shard store mode: chunk ownership, per-rank lookup
+answers, and the exchange/agree/broadcast protocol of a sharded load.
 
-Default MLA mode (save_only_first_rank): rank 0 stores every chunk and, on a
-hit, loads every chunk and broadcasts each one to the other ranks.
-
-Shard mode (extra_config ``pcp_shard_store: true``):
-
-* Store: chunk i (i = start // chunk_size, counted from token 0) is stored only
-  by its owner rank ``i % world_size``.
-* Lookup: every rank runs a lookup server and checks only the chunks it owns.
-  Rank r answers with the start token of its first owned miss (or the end of
-  the last chunk when all its owned chunks hit). The scheduler client already
-  takes the minimum over ranks, and that minimum is exactly the longest prefix
-  in which every chunk is present on its owner.
-* Retrieve: every rank fetches the chunks it owns, then all ranks exchange one
-  small message each (``world_size`` object broadcasts, the same order on every
-  rank) carrying a fingerprint of the chunk list, the rank's first failed chunk
-  and the metadata of its fetched chunks. From these identical messages every
-  rank computes the same prefix, then chunk j < prefix is broadcast from its
-  owner (``j % world_size``) in chunk order. Every rank therefore issues the
-  same collectives in the same order, whatever each one found locally.
-
-This module holds the pure logic (no engine state) so it can be unit tested
-without GPUs. Design: docs/design/inprocess/v1/pcp_shard_store.md.
+Design: docs/design/inprocess/v1/pcp_shard_store.md.
 """
 
 # Standard
@@ -130,6 +108,9 @@ def shard_store_enabled(config: EngineConfig, use_mla: bool, world_size: int) ->
             # events in a step reports that one, and here a chunk is stored
             # (and reported) by its owner alone.
             ("enable_kv_events", getattr(config, "enable_kv_events", False)),
+            # MaruBackend writes from rank 0 only; the other ranks' chunks
+            # would never reach it.
+            ("maru_path", getattr(config, "maru_path", None) is not None),
             (
                 "enable_scheduler_bypass_lookup",
                 getattr(config, "enable_scheduler_bypass_lookup", False),
@@ -152,18 +133,17 @@ def shard_store_enabled(config: EngineConfig, use_mla: bool, world_size: int) ->
 
 
 def check_broadcast_group(
-    broadcast_fn: Callable[..., Any], worker_id: int, world_size: int
+    group_size: int, group_rank: int, worker_id: int, world_size: int
 ) -> None:
     """Check that the broadcast group can address every chunk owner.
 
-    The owner of a chunk is a worker_id, used as the broadcast src. That is
-    only right when the broadcast group spans all world_size ranks and the
-    group rank equals worker_id (TP1 x PCP N: the PCP group).
+    The owner of a chunk is a worker id, used as the broadcast source. That is
+    only right when the broadcast group spans all ranks and a rank's position
+    in the group equals its worker id.
 
     Args:
-        broadcast_fn: the engine's tensor broadcast function. Checked when it
-            is a bound method of a vLLM GroupCoordinator; a plain function
-            carries no group to check and is accepted.
+        group_size: number of ranks in the broadcast group.
+        group_rank: this rank's position in the broadcast group.
         worker_id: this rank's LMCache worker id.
         world_size: number of LMCache ranks.
 
@@ -171,19 +151,12 @@ def check_broadcast_group(
         ValueError: the group's size or this rank's position in it differs
             from the LMCache ranks.
     """
-    group = getattr(broadcast_fn, "__self__", None)
-    if group is None:
-        return
-    g_world = getattr(group, "world_size", None)
-    g_rank = getattr(group, "rank_in_group", None)
-    if g_world is None or g_rank is None:
-        return
-    if g_world != world_size or g_rank != worker_id:
+    if group_size != world_size or group_rank != worker_id:
         raise ValueError(
-            f"{EXTRA_KEY}: broadcast group (world_size={g_world}, "
-            f"rank_in_group={g_rank}) does not match the LMCache ranks "
+            f"{EXTRA_KEY}: broadcast group (size={group_size}, "
+            f"rank={group_rank}) does not match the LMCache ranks "
             f"(world_size={world_size}, worker_id={worker_id}); shard mode needs "
-            "the broadcast group to span every rank (TP1 x PCP N)."
+            "the broadcast group to span every rank."
         )
 
 
@@ -245,7 +218,7 @@ def rank_lookup_tokens(
     return bounds[owned[owned_hits]][0]
 
 
-def fingerprint(bounds: Sequence[Tuple[int, int]], chunk_hashes: Sequence[Any]) -> str:
+def fingerprint(bounds: Sequence[Tuple[int, int]], chunk_hashes: Sequence[int]) -> str:
     """Identify the chunk list a rank is about to load.
 
     Args:
@@ -284,8 +257,7 @@ def agree_prefix(
         return 0
     if len({m.fingerprint for m in received}) != 1:
         return 0
-    prefix = min([n_chunks] + [int(m.first_failed) for m in received])
-    prefix = max(prefix, 0)
+    prefix = min([n_chunks] + [m.first_failed for m in received])
     for j in range(prefix):
         if j not in received[owners[j]].metas:
             return j

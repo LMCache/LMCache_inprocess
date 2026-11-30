@@ -4,6 +4,8 @@
 
 # Standard
 from unittest import mock
+import threading
+import time
 
 # Third Party
 import pytest
@@ -90,6 +92,62 @@ def test_kv_events_are_rejected():
         c.get_lookup_server_worker_ids(True, 8)
     c, _ = make({}, enable_kv_events=True)
     assert c.get_lookup_server_worker_ids(True, 8) == [0]
+
+
+def test_maru_is_rejected():
+    """MaruBackend writes from rank 0 only."""
+    c, _ = make({"pcp_shard_store": True}, maru_path="/dev/dax0.0")
+    with pytest.raises(ValueError, match="maru_path"):
+        c.get_lookup_server_worker_ids(True, 8)
+
+
+@pytest.mark.parametrize("shard", [True, False])
+def test_lookup_server_asks_the_engine_for_the_sharded_answer(shard):
+    """The lookup server calls shard_lookup() in shard mode and lookup()
+    otherwise; lookup() keeps its meaning for its other callers."""
+    engine = mock.Mock()
+    engine.pcp_shard_store = shard
+    engine.config.enable_blending = False
+    engine.shard_lookup.return_value = 48
+    engine.lookup.return_value = 16
+    answered = threading.Event()
+    requests = [(b"id", [[1, 2, 3], [16, 16, 16], b"req", b""])]
+
+    class Transport:
+        response = None
+
+        def recv_request(self):
+            if requests:
+                return requests.pop()
+            time.sleep(0.01)
+            return None
+
+        def send_response(self, identity, response):
+            self.response = response
+            answered.set()
+
+        def close(self):
+            pass
+
+    transport = Transport()
+    with llc.LMCacheLookupServer(engine, mock.Mock(), transport):
+        assert answered.wait(timeout=5)
+
+    called, other = (
+        (engine.shard_lookup, engine.lookup)
+        if shard
+        else (engine.lookup, engine.shard_lookup)
+    )
+    called.assert_called_once()
+    other.assert_not_called()
+    called.assert_called_once_with(
+        hashes=[1, 2, 3],
+        offsets=[16, 16, 16],
+        lookup_id="req",
+        pin=True,
+        request_configs=None,
+    )
+    assert transport.response == (48 if shard else 16).to_bytes(4, "big")
 
 
 @pytest.mark.parametrize("value,on", [("false", False), ("0", False), ("True", True)])

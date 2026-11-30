@@ -249,7 +249,14 @@ class LMCacheLookupServer:
                     if not self.enable_blending:
                         hashes = data_frames[0]
                         offsets = data_frames[1]
-                        lookup_result = self.lmcache_engine.lookup(
+                        # PCP shard mode: this rank answers for the chunks it
+                        # owns; the client takes the minimum over ranks.
+                        lookup = (
+                            self.lmcache_engine.shard_lookup
+                            if self.lmcache_engine.pcp_shard_store
+                            else self.lmcache_engine.lookup
+                        )
+                        lookup_result = lookup(
                             hashes=hashes,
                             offsets=offsets,
                             lookup_id=lookup_id,

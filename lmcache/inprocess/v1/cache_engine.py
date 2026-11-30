@@ -119,13 +119,10 @@ class LMCacheEngine:
         # PCP shard mode (extra_config pcp_shard_store): chunk i is stored,
         # looked up and loaded only by rank i % world_size and broadcast from
         # it on a load. See lmcache/inprocess/v1/pcp_shard.py.
-        self._pcp_shard = bool(self.save_only_first_rank) and (
-            pcp_shard.shard_store_enabled(config, metadata.use_mla, metadata.world_size)
+        self._pcp_shard = pcp_shard.shard_store_enabled(
+            config, metadata.use_mla, metadata.world_size
         )
         if self._pcp_shard:
-            pcp_shard.check_broadcast_group(
-                broadcast_fn, metadata.worker_id, metadata.world_size
-            )
             logger.info(
                 "PCP shard store: rank %d of %d stores/loads chunks i %% %d == %d",
                 metadata.worker_id,
@@ -524,7 +521,6 @@ class LMCacheEngine:
                     )
                     != self.metadata.worker_id
                 ):
-                    prev_key = key.chunk_hash
                     continue
 
                 # Allocate the memory object
@@ -1220,11 +1216,6 @@ class LMCacheEngine:
         if not self.is_healthy():
             logger.warning("LMCache is unhealthy, skipping lookup operation")
             return 0
-
-        if self._pcp_shard:
-            return self._pcp_shard_lookup(
-                tokens, hashes, offsets, search_range, lookup_id, pin, request_configs
-            )
 
         assert self.storage_manager is not None
 
@@ -1996,35 +1987,60 @@ class LMCacheEngine:
                 reordered_chunks.append((None, memory_obj, start, end))
 
     # ------------------------------------------------ PCP shard store mode
-    def _pcp_shard_lookup(
-        self,
-        tokens: Optional[Union[torch.Tensor, List[int]]],
-        hashes: Optional[List[int]],
-        offsets: Optional[List[int]],
-        search_range: Optional[List[str]],
-        lookup_id: Optional[str],
-        pin: bool,
-        request_configs: Optional[dict],
-    ) -> int:
-        """Look up only the chunks this rank owns.
+    @property
+    def pcp_shard_store(self) -> bool:
+        """Whether this engine runs in PCP shard store mode."""
+        return self._pcp_shard
 
-        Takes the arguments of lookup(). Pins (pin=True) cover this rank's
-        owned hits and are released by lookup_unpin on this rank, as in the
-        default path.
+    def shard_lookup(
+        self,
+        tokens: Optional[Union[torch.Tensor, List[int]]] = None,
+        hashes: Optional[List[int]] = None,
+        offsets: Optional[List[int]] = None,
+        search_range: Optional[List[str]] = None,
+        lookup_id: Optional[str] = None,
+        pin: bool = False,
+        request_configs: Optional[dict] = None,
+    ) -> int:
+        """This rank's answer to the scheduler's lookup in PCP shard mode.
+
+        Looks up only the chunks this rank owns. Unlike lookup(), the result
+        is not a number of tokens this rank holds: only the minimum over all
+        ranks is one, so this is called by the lookup server alone.
+
+        Args:
+            tokens: the prompt, a tensor of shape [num_tokens] or a list of
+                token ids; or None when hashes and offsets are given.
+            hashes: the chunk hashes of the prompt, one per chunk.
+            offsets: the number of tokens of each chunk, parallel to hashes.
+            search_range: names of the storage locations to search; every
+                retrieve location when None.
+            lookup_id: the id the pins are recorded under; required with pin.
+            pin: pin this rank's owned hits until lookup_unpin(lookup_id) on
+                this rank, as lookup() does.
+            request_configs: the request's configs.
 
         Returns:
             The start token of this rank's first owned miss, or the end of the
-            last chunk if every owned chunk hit. The scheduler's lookup client
-            takes the minimum over ranks: the longest prefix whose every chunk
-            is present on its owner.
+            last chunk if every owned chunk hit; 0 when LMCache is unhealthy.
+            The scheduler's lookup client takes the minimum over ranks: the
+            longest prefix whose every chunk is present on its owner.
+
+        Raises:
+            ValueError: the engine has no storage manager, or neither tokens
+                nor hashes and offsets are given.
         """
-        assert self.storage_manager is not None
+        if not self.is_healthy():
+            logger.warning("LMCache is unhealthy, skipping lookup operation")
+            return 0
+        if self.storage_manager is None:
+            raise ValueError("PCP shard store: the engine has no storage manager")
+        if tokens is None and (hashes is None or offsets is None):
+            raise ValueError("lookup needs tokens, or hashes and offsets")
         if tokens is not None:
             lookup_stats = self.stats_monitor.on_lookup_request(len(tokens))
         else:
-            assert offsets is not None
-            assert hashes is not None
-            lookup_stats = self.stats_monitor.on_lookup_request(sum(offsets))
+            lookup_stats = self.stats_monitor.on_lookup_request(sum(offsets or []))
         if search_range is None:
             search_range = self.retrieve_locations
 
@@ -2050,15 +2066,15 @@ class LMCacheEngine:
                 keys: List[CacheEngineKey] = []
                 for pos in owned:
                     key = chunks[pos][2]
-                    assert isinstance(key, CacheEngineKey)
+                    if not isinstance(key, CacheEngineKey):
+                        raise ValueError(f"unexpected chunk key {type(key)}")
                     keys.append(key)
                 hit_chunks, block_mapping = self.storage_manager.batched_contains(
                     keys, search_range, pin
                 )
                 if pin and block_mapping:
-                    assert lookup_id is not None, (
-                        "lookup_id is required when pin is True"
-                    )
+                    if lookup_id is None:
+                        raise ValueError("lookup_id is required when pin is True")
                     for location, pinned_keys in block_mapping.items():
                         self.lookup_pins[lookup_id][location].extend(pinned_keys)
             res = pcp_shard.rank_lookup_tokens(bounds, owned, hit_chunks)
@@ -2091,7 +2107,8 @@ class LMCacheEngine:
         """
         fetched: Dict[int, MemoryObj] = {}
         try:
-            assert self.storage_manager is not None
+            if self.storage_manager is None:
+                raise ValueError("the engine has no storage manager")
             infos = [(key, start, end) for _, key, start, end in owned]
             pos_by_start = {start: pos for pos, _, start, _ in owned}
             block_mapping = self._block_mapping_for(infos, req_id) if infos else {}
@@ -2174,13 +2191,24 @@ class LMCacheEngine:
         failed chunk, metadata of the fetched chunks), then for each agreed
         chunk j in order one tensor broadcast from its owner j % world_size.
 
-        Takes the arguments of retrieve().
+        Args:
+            tokens: the prompt, a tensor of shape [num_tokens] or a list of
+                token ids.
+            mask: a bool tensor of shape [num_tokens], True for the tokens to
+                load; every token when None.
+            **kwargs: the keyword arguments of retrieve(): kvcaches and
+                slot_mapping for the GPU connector, req_id, request_configs.
 
         Returns:
-            A CPU bool tensor of shape [len(tokens)], True for the tokens whose
+            A CPU bool tensor of shape [num_tokens], True for the tokens whose
             KV was loaded; the same on every rank.
+
+        Raises:
+            ValueError: the engine has no GPU connector. The config decides
+                that, so it is raised on every rank, before any collective.
         """
-        assert self.gpu_connector is not None
+        if self.gpu_connector is None:
+            raise ValueError("PCP shard store: the engine has no GPU connector")
         req_id = self._get_req_id(kwargs)
         if mask is not None:
             num_required_tokens = torch.sum(mask).item()
@@ -2211,7 +2239,8 @@ class LMCacheEngine:
                     for start, end, key in self.token_database.process_tokens(
                         tokens=tokens, mask=mask, request_configs=request_configs
                     ):
-                        assert isinstance(key, CacheEngineKey)
+                        if not isinstance(key, CacheEngineKey):
+                            raise ValueError(f"unexpected chunk key {type(key)}")
                         chunk_infos.append((key, start, end))
                 except Exception as e:
                     # Join the collectives anyway; the fingerprint mismatch

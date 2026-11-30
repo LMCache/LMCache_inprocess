@@ -24,7 +24,7 @@ The pure logic lives in `lmcache/inprocess/v1/pcp_shard.py`; the engine side is 
 
 The mode is active when it is requested, the model is MLA with `save_only_first_rank`, and `world_size > 1`. When it is requested together with a feature it does not support, the function raises `ValueError` instead of returning `False`: a silent fallback on one process and not on another would make the ranks disagree on who owns a chunk.
 
-Unsupported: `use_layerwise`, `enable_blending`, `enable_scheduler_bypass_lookup`, `enable_pd`, `enable_p2p`, `external_lookup_client`, and `enable_kv_events`. KV events are excluded because vLLM publishes a connector event only when every worker that reports events in a step reports that event, and a sharded chunk is stored, and so reported, by its owner alone.
+Unsupported: `use_layerwise`, `enable_blending`, `enable_scheduler_bypass_lookup`, `enable_pd`, `enable_p2p`, `external_lookup_client`, `enable_kv_events` and the Maru backend (`maru_path`). KV events are excluded because vLLM publishes a connector event only when every worker that reports events in a step reports that event, and a sharded chunk is stored, and so reported, by its owner alone. `MaruBackend` writes from rank 0 only, so the other ranks' chunks would never reach it.
 
 ### Store
 
@@ -32,7 +32,7 @@ Every rank runs the store path and skips the chunks it does not own. Each rank t
 
 ### Lookup
 
-Every rank runs a lookup server (`lookup_server_worker_ids` is overridden) and checks only the chunks it owns. Rank `r` answers with the start token of its first owned miss, or with the end of the last chunk when all its owned chunks are present. A rank that owns no chunk of the prompt answers with the end of the last chunk.
+Every rank runs a lookup server (`lookup_server_worker_ids` is overridden). The server calls `LMCacheEngine.shard_lookup()`, which checks only the chunks the rank owns. Rank `r` answers with the start token of its first owned miss, or with the end of the last chunk when all its owned chunks are present. A rank that owns no chunk of the prompt answers with the end of the last chunk.
 
 The lookup client already takes the minimum of the answers. That minimum is the longest prefix in which every chunk is present on its owner:
 
@@ -48,6 +48,8 @@ minimum = start of chunk 6 = 6 chunks hit
 ```
 
 The client's warning about ranks answering differently is skipped in this mode, since different answers are expected.
+
+`LMCacheEngine.lookup()` keeps its meaning, the prefix this rank itself holds. Its other callers (`move`, `compress`, `decompress`, the controller's pin) therefore see at most the first chunk of a prompt on rank 0 and nothing on the other ranks; these operations are not supported with the mode.
 
 ### Retrieve
 
@@ -68,6 +70,8 @@ Failure handling follows from that rule:
 - A rank that fails to fetch or stage a chunk reports that chunk as its first failure.
 - Ranks that were asked for different chunk lists have different fingerprints; nobody loads anything.
 
+Not handled: a rank that cannot allocate a device buffer to receive a chunk (out of GPU memory) leaves the sequence while the others wait in the broadcast. The default mode has the same exposure, since its non-first ranks also allocate a receive buffer per chunk.
+
 The object broadcasts cost `world_size` small collectives per load. A single gather would do, but the engine is given only `broadcast` and `broadcast_object` functions.
 
 ### Async loading
@@ -80,7 +84,7 @@ The remote backend's non-blocking get reads under the worker-0 key in `remote_en
 
 ### Storage
 
-- Local CPU backend: every rank allocates. `max_local_cpu_size` stays the node's total; each rank gets it divided by `local_world_size`, and the cap from available system memory is divided the same way. `first_rank_max_local_cpu_size` is not used.
+- Local CPU backend: every rank allocates. `max_local_cpu_size` stays the node's total; each rank gets it divided by `local_world_size`, and the cap from available system memory is divided the same way. `first_rank_max_local_cpu_size` is not used. All ranks are expected on one node: `calculate_local_rank_and_world_size` does not know about PCP ranks spread over nodes.
 - Remote backend: every rank puts the chunks it owns. With `remote_enable_mla_worker_id_as0` they go under the worker-0 key, the key rank 0 uses in the default mode, so chunks written in either mode are readable in the other.
 - Controller: unless `lmcache_worker_ids` is set, every rank runs an LMCache worker, because each rank holds different chunks.
 - `clear` runs on every rank.
@@ -89,7 +93,7 @@ The remote backend's non-blocking get reads under the worker-0 key in `remote_en
 
 The owner of a chunk is an LMCache worker id, and it is used as the broadcast source. That is only right if the broadcast group spans all ranks and a rank's position in the group equals its worker id. With TP 1 x PCP N that is vLLM's PCP group, not the TP group (which has one rank).
 
-`vllm_service_factory._broadcast_group()` picks the PCP group when the TP group has one rank and the PCP group has more. This also corrects the default MLA mode under TP 1 x PCP N, where rank 0's broadcasts over a one-rank TP group reached nobody. `pcp_shard.check_broadcast_group()` verifies the group at engine start and raises `ValueError` on a mismatch.
+`vllm_service_factory._broadcast_group()` picks the PCP group when the TP group has one rank and the PCP group has more. This also corrects the default MLA mode under TP 1 x PCP N, where rank 0's broadcasts over a one-rank TP group reached nobody. The factory then calls `pcp_shard.check_broadcast_group()` with the group's size and this rank's position in it, which raises `ValueError` on a mismatch.
 
 TP > 1 together with PCP > 1 is not handled: the TP group is kept, and shard mode refuses to start because that group does not span every rank.
 
