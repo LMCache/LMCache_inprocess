@@ -271,14 +271,46 @@ class RequestTracker:
             self.is_decode_phase = True
 
 
+def build_slot_mapping(
+    block_ids: list[int],
+    block_size: int,
+    num_tokens: int,
+    device: Union[torch.device, str, None] = None,
+) -> torch.Tensor:
+    """The KV cache slot of each of the first tokens of a request.
+
+    Only the block ids are copied to the device; the mapping is computed
+    there.
+
+    Args:
+        block_ids: the vLLM blocks that hold the request's tokens, in order.
+        block_size: tokens per vLLM block.
+        num_tokens: number of tokens to map; at most
+            ``len(block_ids) * block_size``.
+        device: where to build the mapping; the CPU when None.
+
+    Returns:
+        An int64 tensor of shape [num_tokens] on ``device``: entry i is
+        ``block_ids[i // block_size] * block_size + i % block_size``.
+    """
+    block_ids_tensor = torch.tensor(block_ids, dtype=torch.long, device=device)
+    block_offsets = torch.arange(0, block_size, dtype=torch.long, device=device)
+    slot_mapping = (
+        block_offsets.reshape((1, block_size))
+        + block_ids_tensor.reshape((len(block_ids), 1)) * block_size
+    )
+    return slot_mapping.flatten()[:num_tokens]
+
+
 @dataclass
 class ReqMeta:
     # Request id
     req_id: str
     # Request tokens
     token_ids: list[int]  # torch.Tensor
-    # Slot mapping
-    slot_mapping: torch.Tensor
+    # Slot mapping. None when ``block_ids`` and ``block_size`` are sent
+    # instead: the worker then builds it (see ``request_slot_mapping``)
+    slot_mapping: Optional[torch.Tensor]
 
     # Whether is last prefill or not
     is_last_prefill: bool = False
@@ -291,6 +323,11 @@ class ReqMeta:
     disagg_spec: Optional[DisaggSpec] = None
     # the configs of the request
     request_configs: Optional[dict] = None
+    # The vLLM blocks that hold the request's tokens and vLLM's block size,
+    # sent instead of the slot mapping (one int64 per token). Both are set, or
+    # neither.
+    block_ids: Optional[list[int]] = None
+    block_size: Optional[int] = None
 
     @staticmethod
     def from_request_tracker(
@@ -395,15 +432,20 @@ class ReqMeta:
                 block_size,
             )
 
-        block_ids = torch.tensor(tracker.allocated_block_ids, dtype=torch.long)
-        block_offsets = torch.arange(0, block_size, dtype=torch.long)
-        slot_mapping = (
-            block_offsets.reshape((1, block_size))
-            + block_ids.reshape((num_blocks, 1)) * block_size
-        )
-
-        slot_mapping = slot_mapping.flatten()[: len(token_ids)]
-        assert slot_mapping.dtype == torch.long  # TODO: this could be removed
+        slot_mapping: Optional[torch.Tensor]
+        block_ids: Optional[list[int]] = None
+        if len(token_ids) <= num_blocks * block_size:
+            # Send only the blocks that hold these tokens; the worker computes
+            # the mapping from them.
+            slot_mapping = None
+            block_ids = tracker.allocated_block_ids[: cdiv(len(token_ids), block_size)]
+        else:
+            # More tokens than the blocks can hold (reported above). The save
+            # path recognises this request by the length of its mapping, so
+            # the mapping itself is sent.
+            slot_mapping = build_slot_mapping(
+                tracker.allocated_block_ids, block_size, len(token_ids)
+            )
 
         # For load operation: log if the request is scheduled to load
         if load_spec is not None and load_spec.can_load:
@@ -430,7 +472,42 @@ class ReqMeta:
             load_spec=load_spec,
             disagg_spec=tracker.disagg_spec,
             request_configs=tracker.request_configs,
+            block_ids=block_ids,
+            block_size=block_size if block_ids is not None else None,
         )
+
+
+def request_slot_mapping(
+    request: ReqMeta, device: Union[torch.device, str, None] = None
+) -> torch.Tensor:
+    """The slot mapping of a request on the worker side.
+
+    A mapping built here is kept in ``request.slot_mapping``, so it is built
+    once per request metadata object.
+
+    Args:
+        request: the request metadata the worker received.
+        device: where to build the mapping when it was not sent; the CPU when
+            None.
+
+    Returns:
+        An int64 tensor of shape [len(request.token_ids)]: the mapping that
+        was sent, as it was sent (callers move it to their device), or one
+        built on ``device`` from the block ids that were sent instead.
+
+    Raises:
+        ValueError: the request carries neither a slot mapping nor block ids
+            with a block size.
+    """
+    if request.slot_mapping is None:
+        if request.block_ids is None or request.block_size is None:
+            raise ValueError(
+                f"Request {request.req_id} has neither a slot mapping nor block ids"
+            )
+        request.slot_mapping = build_slot_mapping(
+            request.block_ids, request.block_size, len(request.token_ids), device
+        )
+    return request.slot_mapping
 
 
 @dataclass
@@ -815,7 +892,7 @@ class LMCacheConnectorV1Impl:
 
             tokens = request.token_ids
             # TODO: have a pre-allocated buffer to hold the slot_mappings
-            slot_mapping = request.slot_mapping.to(self.device)
+            slot_mapping = request_slot_mapping(request, self.device).to(self.device)
             assert len(tokens) == len(slot_mapping)
 
             token_mask = torch.ones(len(tokens), dtype=torch.bool)
@@ -1053,11 +1130,12 @@ class LMCacheConnectorV1Impl:
                 token_ids = request.token_ids
                 assert isinstance(token_ids, list)
 
-                slot_mapping = request.slot_mapping
+                # TODO: have a pre-allocated buffer to hold the slot_mappings
+                # (one is built on the device here for every request)
+                slot_mapping = request_slot_mapping(request, self.device)
                 assert isinstance(slot_mapping, torch.Tensor)
                 assert len(slot_mapping) == len(token_ids)
 
-                # TODO: have a pre-allocated buffer to hold the slot_mappings
                 slot_mapping = slot_mapping.to(self.device)
 
                 if self.kv_role == "kv_producer":
@@ -1158,7 +1236,7 @@ class LMCacheConnectorV1Impl:
 
             token_ids = request.token_ids
 
-            slot_mapping = request.slot_mapping
+            slot_mapping = request_slot_mapping(request, self.device)
             assert isinstance(slot_mapping, torch.Tensor)
             if len(slot_mapping) != len(token_ids):
                 logger.warning(
@@ -1173,6 +1251,7 @@ class LMCacheConnectorV1Impl:
                 continue
 
             # TODO: have a pre-allocated buffer to hold the slot_mappings
+            # (request_slot_mapping builds one on the device for every request)
             slot_mapping = slot_mapping.to(self.device)
 
             skip_leading_tokens = save_spec.skip_leading_tokens
