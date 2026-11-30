@@ -47,19 +47,7 @@ TPRankKey = int | str
 
 
 def encode_legacy_key(key: CacheEngineKey | LayerCacheEngineKey) -> RawBlockKeySpec:
-    """Encode an in-process cache key for raw-block storage.
-
-    LMCache removed its legacy-key codec when the cache engine keys moved to
-    this package. The slot identity must match the one ``RawBlockCore``
-    recomputes from the encoded key when it validates recovered slots, so it
-    uses LMCache's encoded-key identity rather than the chunk hash.
-
-    Args:
-        key: In-process cache key.
-
-    Returns:
-        Encoded key and the slot-header identity derived from it.
-    """
+    """Encode an in-process cache key for raw-block storage."""
     encoded = key.to_string()
     return RawBlockKeySpec(
         encoded=encoded,
@@ -68,17 +56,7 @@ def encode_legacy_key(key: CacheEngineKey | LayerCacheEngineKey) -> RawBlockKeyS
 
 
 def decode_legacy_key(encoded: str) -> CacheEngineKey | LayerCacheEngineKey:
-    """Parse a key string produced by :func:`encode_legacy_key`.
-
-    Args:
-        encoded: Encoded in-process cache key.
-
-    Returns:
-        The parsed cache key.
-
-    Raises:
-        TypeError: If the string does not parse to an in-process cache key.
-    """
+    """Parse a key string produced by :func:`encode_legacy_key`."""
     parsed = parse_cache_key(encoded)
     if not isinstance(parsed, (CacheEngineKey, LayerCacheEngineKey)):
         raise TypeError(

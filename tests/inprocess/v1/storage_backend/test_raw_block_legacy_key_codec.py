@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The in-process raw-block key codec agrees with LMCache's ``RawBlockCore``."""
-
 # Third Party
 import pytest
 import torch
@@ -30,8 +28,6 @@ def test_encode_legacy_key_round_trips(key: CacheEngineKey) -> None:
 
 
 def test_slot_identity_matches_core_recovery_validation() -> None:
-    """RawBlockCore drops recovered slots whose header identity differs from
-    ``object_key_slot_identity(encoded_key)``, so the encoder must use it."""
     key = CacheEngineKey("model", 1, 0, 12345, torch.bfloat16)
     spec = encode_legacy_key(key)
 

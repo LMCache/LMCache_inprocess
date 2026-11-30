@@ -30,12 +30,6 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    # The in-process modules import LMCache's shared helpers from the
-    # lmcache.v1.common / lmcache.v1.distributed layout introduced in
-    # v0.5.9rc1.  The bound is 0.5.9.dev0 rather than 0.5.9rc1 because the
-    # rolling nightly wheels are versioned 0.5.9.devN, which sorts below
-    # 0.5.9rc1 under PEP 440; a 0.5.9rc1 floor would make pip replace a
-    # nightly LMCache with the latest release candidate.
     "lmcache>=0.5.9.dev0",
 ]
 
