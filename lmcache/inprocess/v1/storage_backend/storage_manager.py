@@ -632,9 +632,12 @@ class StorageManager:
             total_retrieved_chunks += actual_chunks
 
             # Release the tail rounded off by actual_chunks; else staging buffer leaks.
+            # What is released here is also dropped from the result, which the
+            # load and the cleanup read later: they release what they find.
             tail_start = actual_chunks * keys_per_chunk
             for _, mem_obj in tier_result[tail_start:]:
                 mem_obj.ref_count_down()
+            del tier_result[tail_start:]
 
             # If a tier retrieved fewer chunks than expected, we stop counting
             # because subsequent chunks are not contiguous
@@ -643,6 +646,7 @@ class StorageManager:
                 for subsequent_tier in res[tier_idx + 1 :]:
                     for _, mem_obj in subsequent_tier:
                         mem_obj.ref_count_down()
+                    subsequent_tier.clear()
                 break
 
         retrieved_length = cum_chunk_lengths_total[total_retrieved_chunks]
@@ -668,8 +672,11 @@ class StorageManager:
         :param str lookup_id: The unique id (e.g., request id) for the request.
         :param list[CacheEngineKey] keys: The keys to lookup and prefetch.
         :param list[int] cum_chunk_lengths: The cumulative token lengths of the chunks.
-            This is a list where cum_chunk_lengths[i] represents the total number of
-            tokens from chunk 0 to chunk i-1 (inclusive).
+            cum_chunk_lengths[k] is the token count reported to the scheduler when
+            the first k chunks of ``keys`` are found. Usually that is the total
+            number of tokens from chunk 0 to chunk k-1 (inclusive); in PCP shard
+            mode ``keys`` are the chunks this rank owns and the entries are the
+            start of its (k+1)-th owned chunk (see pcp_shard.async_lookup_keys).
             Example: If chunk_size=256 and we have 3 chunks:
                 - chunk 0: 256 tokens (tokens 0-255)
                 - chunk 1: 256 tokens (tokens 256-511)
@@ -795,7 +802,7 @@ class StorageManager:
                 # mode, where it is the start of this rank's first owned chunk.
                 self.async_lookup_server.send_response_to_scheduler(
                     lookup_id,
-                    cum_chunk_lengths_total[0] if cum_chunk_lengths_total else 0,
+                    cum_chunk_lengths_total[0],
                 )
             return
 

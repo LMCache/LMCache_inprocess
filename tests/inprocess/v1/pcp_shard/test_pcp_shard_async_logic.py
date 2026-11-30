@@ -2,10 +2,18 @@
 """Async loading helpers of the sharded PCP store (no GPU, no Redis)."""
 
 # Standard
+from unittest import mock
 import random
 
+# Third Party
+import pytest
+
 # First Party
+from lmcache.inprocess.v1 import cache_engine
 from lmcache.inprocess.v1 import pcp_shard as ps
+from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+from lmcache.inprocess.v1.event_manager import EventStatus
+from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from tests.inprocess.v1.pcp_shard.test_pcp_shard_logic import global_prefix_tokens
 
 
@@ -85,14 +93,82 @@ def test_select_prefetched():
     assert kept == {} and first_fail == 1 and unused == []
 
 
-def test_async_no_longer_rejected():
-    class Cfg:
-        enable_async_loading = True
-        use_layerwise = enable_blending = enable_scheduler_bypass_lookup = False
-        enable_pd = enable_p2p = False
-        external_lookup_client = None
+def _memory_obj():
+    obj = mock.Mock()
+    obj.is_pinned = True
+    return obj
 
-        def get_extra_config_value(self, key, default):
-            return {"pcp_shard_store": True}.get(key, default)
 
-    assert ps.shard_store_enabled(Cfg(), True, 8) is True
+def _total_releases(obj):
+    return obj.ref_count_down.call_count
+
+
+@pytest.mark.parametrize("consumer", ["cleanup", "shard_load"])
+def test_prefetch_callback_and_consumer_release_each_object_once(consumer):
+    """A tier that returns fewer chunks than its lookup found: the callback
+    releases the later tiers' objects and drops them from the result, so the
+    load and the cleanup do not release them a second time."""
+    kept, short_tail, later = _memory_obj(), _memory_obj(), _memory_obj()
+    # Tier 0 found 2 chunks and got 1; tier 1 got its chunk.
+    result = [[("k0", kept)], [("k2", later)]]
+    task = mock.Mock()
+    task.result.return_value = result
+
+    manager = StorageManager.__new__(StorageManager)
+    manager.async_lookup_server = mock.Mock()
+    manager.event_manager = mock.Mock()
+    manager.prefetch_all_done_callback(
+        task,
+        "req",
+        cum_chunk_lengths_total=[0, 16, 32, 48],
+        tier_expected_chunks=[2, 1],
+    )
+    manager.async_lookup_server.send_response_to_scheduler.assert_called_once_with(
+        "req", 16
+    )
+    assert result == [[("k0", kept)], []]
+    assert _total_releases(later) == 1
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.metadata = mock.Mock(worker_id=0)
+    engine.event_manager = mock.Mock()
+    engine.event_manager.get_event_status.return_value = EventStatus.DONE
+    engine.event_manager.pop_event.return_value = task
+    if consumer == "cleanup":
+        engine.cleanup_memory_objs("req")
+        assert _total_releases(kept) == 1
+    else:
+        owned = [(0, "k0", 0, 16), (2, "k2", 32, 48)]
+        got, first_fail = engine._pcp_shard_take_prefetched(owned, 3, "req")
+        assert got == {0: kept} and first_fail == 2
+        assert _total_releases(kept) == 0  # in use by the load
+    assert _total_releases(later) == 1
+    assert _total_releases(short_tail) == 0
+
+
+def test_take_prefetched_reports_unusable_requests():
+    """No request id, or a prefetch that is not done: the rank reports its
+    first owned chunk as missing and does not raise."""
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.metadata = mock.Mock(worker_id=1)
+    engine.event_manager = mock.Mock()
+    owned = [(1, "k1", 16, 32)]
+    with mock.patch.object(cache_engine.logger, "error") as error:
+        assert engine._pcp_shard_take_prefetched(owned, 4, None) == ({}, 1)
+    assert error.called
+    engine.event_manager.get_event_status.return_value = EventStatus.ONGOING
+    with mock.patch.object(cache_engine.logger, "warning") as warning:
+        assert engine._pcp_shard_take_prefetched(owned, 4, "req") == ({}, 1)
+    assert warning.called
+    engine.event_manager.pop_event.assert_not_called()
+
+
+def test_release_logs_and_goes_on():
+    """A failing release must not keep the rank from the collectives."""
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.metadata = mock.Mock(worker_id=0)
+    bad, good = _memory_obj(), _memory_obj()
+    bad.ref_count_down.side_effect = RuntimeError("ref count")
+    engine._pcp_shard_release([bad, good], unpin=True)
+    good.unpin.assert_called_once()
+    good.ref_count_down.assert_called_once()

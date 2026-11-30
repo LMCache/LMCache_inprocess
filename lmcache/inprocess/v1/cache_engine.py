@@ -1424,7 +1424,7 @@ class LMCacheEngine:
                     shard_cum,
                     search_range,
                     pin,
-                    keys_per_chunk=1,
+                    keys_per_chunk=keys_per_chunk,
                 ),
                 self.storage_manager.loop,
             )
@@ -2105,21 +2105,20 @@ class LMCacheEngine:
             ({position: memory object} for the owned chunks before the first
             owned failure, position of the first owned failure or n_chunks).
         """
-        fetched: Dict[int, MemoryObj] = {}
+        by_key: Dict[CacheEngineKey, MemoryObj] = {}
         try:
             if self.storage_manager is None:
                 raise ValueError("the engine has no storage manager")
             infos = [(key, start, end) for _, key, start, end in owned]
-            pos_by_start = {start: pos for pos, _, start, _ in owned}
             block_mapping = self._block_mapping_for(infos, req_id) if infos else {}
             for location, blocks in block_mapping.items():
                 memory_objs = self.storage_manager.batched_get(
                     keys=[key for key, _, _ in blocks],
                     location=location,
                 )
-                for (_, start, _), memory_obj in zip(blocks, memory_objs, strict=False):
+                for (key, _, _), memory_obj in zip(blocks, memory_objs, strict=False):
                     if memory_obj is not None:
-                        fetched[pos_by_start[start]] = memory_obj
+                        by_key[key] = memory_obj
         except Exception as e:
             logger.error(
                 "PCP shard store: rank %d failed to fetch its chunks: %s",
@@ -2127,18 +2126,31 @@ class LMCacheEngine:
                 e,
             )
 
-        first_fail = n_chunks
-        for pos, _, _, _ in owned:
-            if pos not in fetched:
-                first_fail = pos
-                break
-        kept: Dict[int, MemoryObj] = {}
-        for pos, memory_obj in fetched.items():
-            if pos < first_fail:
-                kept[pos] = memory_obj
-            else:
-                memory_obj.ref_count_down()
+        kept, first_fail, unused = pcp_shard.select_prefetched(owned, n_chunks, by_key)
+        self._pcp_shard_release(unused, unpin=False)
         return kept, first_fail
+
+    def _pcp_shard_release(self, memory_objs: List[MemoryObj], unpin: bool) -> None:
+        """Give back memory objects a sharded load does not use.
+
+        Never raises: an error is logged per object, so that this rank still
+        joins the collectives with the other ranks.
+
+        Args:
+            memory_objs: the objects to release.
+            unpin: also unpin the pinned ones, as for prefetched objects.
+        """
+        for memory_obj in memory_objs:
+            try:
+                if unpin and memory_obj.is_pinned:
+                    memory_obj.unpin()
+                memory_obj.ref_count_down()
+            except Exception as e:
+                logger.error(
+                    "PCP shard store: rank %d failed to release a chunk: %s",
+                    self.metadata.worker_id,
+                    e,
+                )
 
     def _pcp_shard_take_prefetched(
         self,
@@ -2152,30 +2164,42 @@ class LMCacheEngine:
         is popped, so lookup_unpin -> cleanup_memory_objs finds nothing left to
         release; prefetched objects not kept are released here. A rank whose
         lookup hit nothing has no event and contributes no chunk. Never raises.
+
+        The load follows the lookup's answer to the scheduler, which is sent
+        when the prefetch is done. A missing request id, or a prefetch that is
+        not done (a lookup reissued under the same id), is reported and counts
+        as a miss of this rank's first owned chunk.
         """
         by_key: Dict[CacheEngineKey, MemoryObj] = {}
-        try:
-            if (
-                req_id is not None
-                and self.event_manager.get_event_status(EventType.LOADING, req_id)
-                == EventStatus.DONE
-            ):
-                future = self.event_manager.pop_event(EventType.LOADING, req_id)
-                for backend_results in future.result():
-                    for key, memory_obj in backend_results:
-                        by_key[key] = memory_obj
-        except Exception as e:
+        if req_id is None:
             logger.error(
-                "pcp_shard: rank %d: no prefetched chunks for %s: %s",
+                "PCP shard store: rank %d: async load without a request id",
                 self.metadata.worker_id,
-                req_id,
-                e,
             )
+        else:
+            status = self.event_manager.get_event_status(EventType.LOADING, req_id)
+            if status == EventStatus.DONE:
+                try:
+                    future = self.event_manager.pop_event(EventType.LOADING, req_id)
+                    for backend_results in future.result():
+                        for key, memory_obj in backend_results:
+                            by_key[key] = memory_obj
+                except Exception as e:
+                    logger.error(
+                        "PCP shard store: rank %d: no prefetched chunks for %s: %s",
+                        self.metadata.worker_id,
+                        req_id,
+                        e,
+                    )
+            elif status == EventStatus.ONGOING:
+                logger.warning(
+                    "PCP shard store: rank %d: the prefetch of %s is not done; "
+                    "its chunks count as missing",
+                    self.metadata.worker_id,
+                    req_id,
+                )
         kept, first_fail, unused = pcp_shard.select_prefetched(owned, n_chunks, by_key)
-        for memory_obj in unused:
-            if memory_obj.is_pinned:
-                memory_obj.unpin()
-            memory_obj.ref_count_down()
+        self._pcp_shard_release(unused, unpin=True)
         return kept, first_fail
 
     def _pcp_shard_retrieve(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure logic of PCP shard store mode: chunk ownership, per-rank lookup
-answers, and the exchange/agree/broadcast protocol of a sharded load.
+answers, the exchange/agree/broadcast protocol of a sharded load, and the
+async prefetch helpers.
 
 Design: docs/design/inprocess/v1/pcp_shard_store.md.
 """
@@ -17,6 +18,7 @@ from typing import (
     Protocol,
     Sequence,
     Tuple,
+    TypeVar,
 )
 import hashlib
 
@@ -25,6 +27,9 @@ if TYPE_CHECKING:
     import torch
 
 EXTRA_KEY = "pcp_shard_store"
+
+KeyT = TypeVar("KeyT")
+ObjT = TypeVar("ObjT")
 
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -339,18 +344,25 @@ def broadcast_chunks(
 
 # ------------------------------------------------------------ async loading
 def async_lookup_keys(
-    chunks: Sequence[Tuple[int, int, Any]],
+    chunks: Sequence[Tuple[int, int, KeyT]],
     chunk_size: int,
     world_size: int,
     rank: int,
-) -> Tuple[List[Any], List[int]]:
-    """Keys and cum_chunk_lengths for this rank's async lookup + prefetch.
+) -> Tuple[List[KeyT], List[int]]:
+    """Keys and report positions for this rank's async lookup and prefetch.
 
-    ``chunks``: (start, end, key) of every chunk of the request, from token 0.
-    Returns (owned keys, cum) with cum[k] = start of this rank's k-th owned chunk
-    and cum[len(owned)] = end of the last chunk, so cum[number of owned chunks
-    found and prefetched] equals rank_lookup_tokens(): the async client's minimum
-    over ranks is the sharded prefix. No chunks: ([], [0]).
+    Args:
+        chunks: (start, end, key) of every chunk of the request, from token 0.
+        chunk_size: tokens per chunk.
+        world_size: number of ranks.
+        rank: this rank.
+
+    Returns:
+        (owned keys, cum): cum[k] is the token count to answer when the first
+        k owned chunks were found and prefetched, that is the start of this
+        rank's (k+1)-th owned chunk, and cum[len(owned)] the end of the last
+        chunk. It equals rank_lookup_tokens(), so the async client's minimum
+        over ranks is the sharded prefix. No chunks: ([], [0]).
     """
     bounds = [(start, end) for start, end, _ in chunks]
     if not bounds:
@@ -364,18 +376,23 @@ def async_lookup_keys(
 
 
 def select_prefetched(
-    owned: Sequence[Tuple[int, Any, int, int]],
+    owned: Sequence[Tuple[int, KeyT, int, int]],
     n_chunks: int,
-    by_key: Dict[Any, Any],
-) -> Tuple[Dict[int, Any], int, List[Any]]:
-    """This rank's prefetched chunks for a sharded load.
+    by_key: Dict[KeyT, ObjT],
+) -> Tuple[Dict[int, ObjT], int, List[ObjT]]:
+    """Which of the chunks a rank has in hand a sharded load uses.
 
-    ``owned``: (pos, key, start, end) of the chunks this rank owns, in order.
-    ``by_key``: key -> memory object from this rank's prefetch.
-    Returns ({pos: obj} for the owned chunks before the first owned miss,
-    position of that miss or n_chunks, prefetched objects not kept).
+    Args:
+        owned: (position, key, start, end) of the chunks this rank owns, in
+            chunk order.
+        n_chunks: number of chunks of the request.
+        by_key: key -> memory object this rank fetched or prefetched.
+
+    Returns:
+        ({position: object} for the owned chunks before the first owned miss,
+        position of that miss or n_chunks, objects not kept).
     """
-    kept: Dict[int, Any] = {}
+    kept: Dict[int, ObjT] = {}
     first_fail = n_chunks
     for pos, key, _, _ in owned:
         obj = by_key.get(key)
