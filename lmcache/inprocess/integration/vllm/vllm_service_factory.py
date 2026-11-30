@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Optional, Union
 if TYPE_CHECKING:
     # Third Party
     from vllm.config import VllmConfig
+    from vllm.distributed.parallel_state import GroupCoordinator
 
     # First Party
     from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.inprocess.integration.base_service_factory import BaseServiceFactory
+from lmcache.inprocess.v1 import pcp_shard
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine, LMCacheEngineBuilder
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.health_monitor.base import HealthMonitor
@@ -38,6 +40,43 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
 
 logger = init_logger(__name__)
+
+
+def _broadcast_group(tp_group: "GroupCoordinator") -> "GroupCoordinator":
+    """The vLLM group LMCache broadcasts loaded KV over.
+
+    With TP 1 and prefill context parallel the MLA KV cache is replicated on
+    the PCP ranks while the TP group has a single rank, so loaded chunks must
+    be broadcast over the PCP group.
+
+    Args:
+        tp_group: vLLM's tensor-parallel GroupCoordinator.
+
+    Returns:
+        The PCP GroupCoordinator when the TP group has one rank and the PCP
+        group more than one, else ``tp_group``.
+    """
+    try:
+        # Third Party
+        from vllm.distributed.parallel_state import get_pcp_group
+    except ImportError as e:
+        # This vLLM has no prefill context parallel.
+        logger.debug("No PCP group in this vLLM, broadcasting over TP: %s", e)
+        return tp_group
+    try:
+        pcp_group = get_pcp_group()
+    except AssertionError as e:
+        pcp_group = None
+        logger.warning(
+            "Could not use the PCP group for LMCache broadcast, keeping the TP "
+            "group: %s",
+            e,
+        )
+    if pcp_group is None:
+        return tp_group
+    if tp_group.world_size == 1 and pcp_group.world_size > 1:
+        return pcp_group
+    return tp_group
 
 
 class VllmServiceFactory(BaseServiceFactory):
@@ -200,7 +239,19 @@ class VllmServiceFactory(BaseServiceFactory):
             # Third Party
             from vllm.distributed.parallel_state import get_tp_group
 
-            tpg = get_tp_group()
+            tpg = _broadcast_group(get_tp_group())
+            if pcp_shard.shard_store_enabled(
+                self.lmcache_config, self.metadata.use_mla, self.metadata.world_size
+            ):
+                # Shard mode broadcasts each chunk from its owner's worker id:
+                # with vLLM that needs TP 1 x PCP N, where the PCP group spans
+                # every rank.
+                pcp_shard.check_broadcast_group(
+                    tpg.world_size,
+                    tpg.rank_in_group,
+                    self.metadata.worker_id,
+                    self.metadata.world_size,
+                )
             # First Party
             from lmcache.inprocess.integration.vllm.utils import vllm_layout_hints
 
