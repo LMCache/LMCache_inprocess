@@ -180,9 +180,16 @@ class LMCacheManager:
         if self._runtime_plugin_launcher is not None:
             self._runtime_plugin_launcher.launch_plugins()
 
-    def post_init(self) -> None:
+    def post_init(self, kv_caches: Optional[list[torch.Tensor]] = None) -> None:
         """
         Post-initialization after KV caches are registered.
+
+        Args:
+            kv_caches: the serving engine's KV cache tensors, one per layer.
+                When given, the GPU connector discovers the KV layout from
+                them before the storage backends are created, so every memory
+                object is allocated with the final shapes. A failure there is
+                handled like any other post_init failure.
         """
         # If initialization already failed, mark engine and return early
         if self._init_failed:
@@ -206,6 +213,10 @@ class LMCacheManager:
             if self._config.enable_async_loading and self._lookup_server is not None:
                 assert isinstance(self._lookup_server, LMCacheAsyncLookupServer)
                 async_lookup_server = self._lookup_server
+
+            gpu_connector = self._lmcache_engine.gpu_connector
+            if kv_caches is not None and gpu_connector is not None:
+                gpu_connector.build_kv_layer_groups(kv_caches)
 
             self._lmcache_engine.post_init(async_lookup_server=async_lookup_server)
 
