@@ -145,6 +145,10 @@ class LMCacheControllerManager:
         )
         self.health_check_interval = health_check_interval
         self.lmcache_worker_timeout = lmcache_worker_timeout
+        # The event loop that runs start_all() and with it every use of the
+        # controller's and the workers' sockets. ZMQ sockets are not
+        # thread-safe, so other threads hand socket work to this loop.
+        self._socket_loop: Optional[asyncio.AbstractEventLoop] = None
 
         if self.health_check_interval > 0:
             logger.info(
@@ -334,7 +338,10 @@ class LMCacheControllerManager:
     def _check_socket_has_pending(self, socket) -> int:
         """Check if socket has pending messages.
 
-        Must only be called from the thread that owns ``socket``.
+        Must only be called from the thread that owns ``socket``, and only
+        when no receive is waiting on it: reading ``ZMQ_EVENTS`` consumes the
+        socket's wake-up, so a waiting receive would not see a message that
+        just arrived until the next one comes.
 
         Returns:
             1 if socket has pending messages, 0 otherwise
@@ -526,9 +533,32 @@ class LMCacheControllerManager:
                         ip=worker_info.ip,
                         port=worker_info.port,
                     )
-                    await self.reg_controller.deregister(deregister_msg)
+                    await self._deregister_on_socket_loop(deregister_msg)
+
+    async def _deregister_on_socket_loop(self, msg: DeRegisterMsg) -> None:
+        """Deregister a worker on the loop that owns its socket.
+
+        Deregistering closes the worker's socket. The health check runs on its
+        own thread, so it must not close a socket the start_all() loop uses.
+        Before start_all() runs no loop uses the sockets, and the call is made
+        directly.
+        """
+        socket_loop = self._socket_loop
+        if (
+            socket_loop is None
+            or not socket_loop.is_running()
+            or socket_loop is asyncio.get_running_loop()
+        ):
+            await self.reg_controller.deregister(msg)
+            return
+        await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(
+                self.reg_controller.deregister(msg), socket_loop
+            )
+        )
 
     async def start_all(self):
+        self._socket_loop = asyncio.get_running_loop()
         tasks = []
         if self.controller_urls["reply"] is not None:
             logger.info(
