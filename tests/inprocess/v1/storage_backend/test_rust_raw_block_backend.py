@@ -176,7 +176,6 @@ def _make_raw_block_core(
             io_engine=io_engine,
             iouring_queue_depth=256,
         ),
-        key_namespace="object",
     )
 
 
@@ -204,7 +203,6 @@ def test_raw_block_core_rejects_non_power_of_2_block_align(block_align: int) -> 
                 io_engine="posix",
                 iouring_queue_depth=256,
             ),
-            key_namespace="object",
         )
 
 
@@ -267,7 +265,6 @@ def test_raw_block_core_passes_io_engine_options_to_rust_binding(monkeypatch):
             io_engine="io_uring",
             iouring_queue_depth=512,
         ),
-        key_namespace="legacy",
     )
     try:
         assert calls == [

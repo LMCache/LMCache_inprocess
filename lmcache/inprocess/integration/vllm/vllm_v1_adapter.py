@@ -29,7 +29,6 @@ import torch
 # Use LMCache's own math utilities instead of vllm's
 # (avoids dependency on vllm internal changes like https://github.com/vllm-project/vllm/pull/27188)
 from lmcache import utils
-from lmcache.banner import print_banner_once
 from lmcache.inprocess.integration.vllm.utils import (
     ENGINE_NAME,
     apply_mm_hashes_to_token_ids,
@@ -46,8 +45,9 @@ from lmcache.inprocess.v1.compute.blend import LMCBlenderBuilder
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.config_base import validate_and_set_config_value
 from lmcache.inprocess.v1.manager import LMCacheManager
-from lmcache.logging import init_logger
-from lmcache.utils import CacheStoreEvent, _lmcache_nvtx_annotate, cdiv
+from lmcache.v1.common.banner import print_banner_once
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import CacheStoreEvent, _lmcache_nvtx_annotate, cdiv
 
 if TYPE_CHECKING:
     # Third Party

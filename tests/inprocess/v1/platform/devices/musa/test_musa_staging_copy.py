@@ -16,7 +16,7 @@ from lmcache.inprocess.v1.gpu_connector.musa_connectors import (
     VLLMPagedMemLayerwiseMUSAConnector,
     VLLMPagedMemMUSAConnectorV2,
 )
-from lmcache.v1.gpu_connector.kv_format.detectors import vllm as vllm_detector
+from lmcache.v1.common.kv_format.detectors import vllm as vllm_detector
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryFormat, MemoryObj
 from tests.v1.platform.devices.musa.staging_copy_utils import FakeMemoryObj
