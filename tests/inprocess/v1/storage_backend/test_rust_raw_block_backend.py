@@ -1878,7 +1878,7 @@ def test_rust_raw_block_backend_skips_invalid_checkpoint_entries(
 def test_rust_raw_block_backend_recovers_legacy_key_dtype(
     memory_allocator, loop_in_thread
 ):
-    """Checkpoint recovery should fall back to dtype encoded in legacy keys."""
+    """Checkpoint recovery restores the dtype stored in each entry."""
     with tempfile.TemporaryDirectory() as td:
         dev_path = os.path.join(td, "dev.bin")
         with open(dev_path, "wb") as f:

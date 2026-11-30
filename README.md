@@ -12,7 +12,8 @@ vLLM's connector imports that canonical path. The implementation remains under
 
 The source snapshot is synchronized through LMCache `dev` commit
 [`05fdc2013b41484f0d834ec2d30b019fd426a56c`](https://github.com/LMCache/LMCache/commit/05fdc2013b41484f0d834ec2d30b019fd426a56c).
-The exact source revision is also recorded in [`UPSTREAM_REVISION`](UPSTREAM_REVISION).
+[`UPSTREAM_REVISION`](UPSTREAM_REVISION) records the LMCache revision that CI and
+the accelerator pipelines install and test against.
 
 ## Install
 

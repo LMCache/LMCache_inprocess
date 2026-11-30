@@ -20,7 +20,9 @@ from lmcache.v1.distributed.l2_adapters.raw_block import object_key_slot_identit
         LayerCacheEngineKey("model", 2, 1, 42, torch.bfloat16, None, 3),
     ],
 )
-def test_encode_legacy_key_round_trips(key: CacheEngineKey) -> None:
+def test_encode_legacy_key_round_trips(
+    key: CacheEngineKey | LayerCacheEngineKey,
+) -> None:
     spec = encode_legacy_key(key)
 
     assert spec.encoded == key.to_string()
