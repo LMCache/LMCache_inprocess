@@ -905,7 +905,15 @@ def _get_lookup_server_worker_ids(self, use_mla, world_size):
     # PCP shard mode: every rank answers for the chunks it owns; a lookup that
     # skipped a rank would be wrong, so this overrides lookup_server_worker_ids.
     if shard_store_enabled(self, use_mla, world_size):
-        return list(range(world_size))
+        every_rank = list(range(world_size))
+        configured = self.lookup_server_worker_ids
+        if configured and sorted(configured) != every_rank:
+            logger.warning(
+                "pcp_shard_store runs a lookup server on every rank; "
+                "ignoring lookup_server_worker_ids=%s",
+                configured,
+            )
+        return every_rank
     if not self.lookup_server_worker_ids:
         # if mla is not enabled, return all worker ids, which means start
         # lookup server on all worker as default;
