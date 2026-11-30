@@ -40,6 +40,19 @@ logger = init_logger(__name__)
 
 
 class GPUConnectorInterface(metaclass=abc.ABCMeta):
+    def build_kv_layer_groups(self, kvcaches: List[torch.Tensor]) -> None:
+        """Discover the KV-cache layout as soon as the KV caches are known.
+
+        Called once when the serving engine registers its KV caches, before
+        the storage backends are created. The default does nothing; a
+        connector whose memory-object shapes depend on the layout overrides
+        it.
+
+        Args:
+            kvcaches: the serving engine's KV cache tensors, one per layer.
+        """
+        return None
+
     @abc.abstractmethod
     def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
         # FIXME (Yihua): We shouldn't put start and end here since
@@ -564,6 +577,20 @@ class VLLMPagedMemGPUConnectorV3(GPUConnectorInterface):
             logger.info(
                 "VLLMPagedMemGPUConnectorV3 using per-kernel-group layouts: %s",
                 self.group_transfer_params,
+            )
+        # Each group is transferred with its own block size, but all of them
+        # with the one slot mapping of the request. Groups with different
+        # block sizes have separate block tables in the serving engine, which
+        # this path does not receive.
+        block_sizes = {p.block_size for p in self.group_transfer_params}
+        if len(block_sizes) > 1:
+            logger.warning(
+                "VLLMPagedMemGPUConnectorV3 detected kernel groups with "
+                "different block sizes %s but uses one slot mapping for every "
+                "group. This non-MP path is NOT adapted for such KV layouts "
+                "and may corrupt transfers. Use the multi-process connector "
+                "path for such models.",
+                sorted(block_sizes),
             )
         self.init = True
         logger.info("init kv cache pointers success in VLLMPagedMemGPUConnectorV3")

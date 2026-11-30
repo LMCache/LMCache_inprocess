@@ -174,29 +174,38 @@ def test_single_group_layout_is_unchanged(direction):
     assert call["page_buffer_size"] == connector.page_buffer_size
 
 
-def test_register_kv_caches_builds_layer_groups_before_post_init():
-    """The vLLM adapter builds the connector's layer groups before the
-    storage backends are created, so no memory object gets a stale shape."""
+def test_groups_with_different_block_sizes_are_reported():
+    """One slot mapping serves every group, which is only right when the
+    groups share a block size: say so when they do not."""
+    kv_caches = []
+    for _ in range(2):
+        kv_caches.append(torch.zeros(NUM_BLOCKS, 16, INDEXER_HS, dtype=torch.uint8))
+        kv_caches.append(_layer(MLA_HS))
+    with patch.object(gpu_connectors.logger, "warning") as warning:
+        connector = _make_connector(kv_caches)
+    assert {p.block_size for p in connector.group_transfer_params} == {16, BLOCK_SIZE}
+    assert any("different block sizes" in call.args[0] for call in warning.mock_calls)
+
+    with patch.object(gpu_connectors.logger, "warning") as warning:
+        _make_connector(_mixed_kv_caches())
+    assert not any(
+        "different block sizes" in call.args[0] for call in warning.mock_calls
+    )
+
+
+def test_register_kv_caches_passes_the_kv_caches_to_post_init():
+    """The vLLM adapter hands the KV caches to the manager's post_init, which
+    builds the connector's layer groups before the storage backends."""
     pytest.importorskip("vllm")
     # First Party
     from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
         LMCacheConnectorV1Impl,
     )
 
-    order = MagicMock()
-    fake_impl = SimpleNamespace(
-        kv_caches={},
-        lmcache_engine=SimpleNamespace(gpu_connector=order.connector),
-        _manager=order.manager,
-    )
+    manager = MagicMock()
+    fake_impl = SimpleNamespace(kv_caches={}, _manager=manager)
     kv_caches = {f"layer.{i}": t for i, t in enumerate(_mixed_kv_caches())}
 
     LMCacheConnectorV1Impl.register_kv_caches(fake_impl, kv_caches)
 
-    assert [name for name, *_ in order.mock_calls] == [
-        "connector.build_kv_layer_groups",
-        "manager.post_init",
-    ]
-    assert order.connector.build_kv_layer_groups.call_args.args[0] == list(
-        kv_caches.values()
-    )
+    manager.post_init.assert_called_once_with(kv_caches=list(kv_caches.values()))

@@ -228,6 +228,58 @@ class TestLMCacheManagerPostInit:
         # with async_lookup_server=None
         mock_engine.post_init.assert_called_once_with(async_lookup_server=None)
 
+    def test_post_init_builds_layer_groups_before_the_engine(self):
+        """The GPU connector sees the KV caches before engine.post_init
+        creates the storage backends."""
+        config = LMCacheEngineConfig.from_defaults()
+        mock_engine = MagicMock()
+        factory = _make_mock_factory(engine=mock_engine)
+        manager = LMCacheManager(config=config, service_factory=factory)
+        kv_caches = [MagicMock(), MagicMock()]
+
+        manager.post_init(kv_caches=kv_caches)
+
+        calls = [name for name, *_ in mock_engine.mock_calls]
+        assert calls.index("gpu_connector.build_kv_layer_groups") < calls.index(
+            "post_init"
+        )
+        mock_engine.gpu_connector.build_kv_layer_groups.assert_called_once_with(
+            kv_caches
+        )
+
+    def test_post_init_without_kv_caches_skips_the_layer_groups(self):
+        config = LMCacheEngineConfig.from_defaults()
+        mock_engine = MagicMock()
+        factory = _make_mock_factory(engine=mock_engine)
+        manager = LMCacheManager(config=config, service_factory=factory)
+
+        manager.post_init()
+
+        mock_engine.gpu_connector.build_kv_layer_groups.assert_not_called()
+        mock_engine.post_init.assert_called_once()
+
+    def test_post_init_layout_failure_degrades_instead_of_raising(self):
+        """A KV layout the connector cannot handle marks the engine failed
+        (recompute mode); it must not escape into the serving engine."""
+        config = LMCacheEngineConfig.from_defaults()
+        mock_engine = MagicMock()
+        mock_engine.gpu_connector.build_kv_layer_groups.side_effect = ValueError(
+            "unknown KV layout"
+        )
+        factory = _make_mock_factory(engine=mock_engine)
+        manager = LMCacheManager(config=config, service_factory=factory)
+
+        manager.post_init(kv_caches=[MagicMock()])
+
+        mock_engine.post_init.assert_not_called()
+        mock_engine.mark_init_failed.assert_called_once()
+        assert "unknown KV layout" in mock_engine.mark_init_failed.call_args.args[0]
+
+        # A later post_init does not try the layout again.
+        mock_engine.gpu_connector.build_kv_layer_groups.reset_mock()
+        manager.post_init(kv_caches=[MagicMock()])
+        mock_engine.gpu_connector.build_kv_layer_groups.assert_not_called()
+
     def test_post_init_with_engine_and_async_server(self):
         """Test post_init calls engine.post_init when async lookup server exists."""
         # First Party
