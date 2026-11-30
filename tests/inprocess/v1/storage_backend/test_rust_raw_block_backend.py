@@ -1875,7 +1875,7 @@ def test_rust_raw_block_backend_skips_invalid_checkpoint_entries(
 @pytest.mark.skipif(
     not _has_ext(), reason="lmcache_rust_raw_block_io extension not installed"
 )
-def test_rust_raw_block_backend_recovers_legacy_key_dtype(
+def test_rust_raw_block_backend_recovers_checkpoint_entry_dtype(
     memory_allocator, loop_in_thread
 ):
     """Checkpoint recovery restores the dtype stored in each entry."""
@@ -1888,7 +1888,7 @@ def test_rust_raw_block_backend_recovers_legacy_key_dtype(
             chunk_size=256,
             local_cpu=True,
             max_local_cpu_size=0.1,
-            lmcache_instance_id="test_rust_raw_block_backend_legacy_dtype",
+            lmcache_instance_id="test_rust_raw_block_backend_entry_dtype",
         )
         base_cfg.storage_plugins = []
         base_cfg.extra_config = {
