@@ -30,7 +30,7 @@ from lmcache.inprocess.v1.config_base import (
     validate_and_set_config_value,
 )
 from lmcache.inprocess.v1.pcp_shard import shard_store_enabled
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
