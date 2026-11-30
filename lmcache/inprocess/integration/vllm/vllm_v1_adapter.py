@@ -277,12 +277,21 @@ def build_slot_mapping(
     num_tokens: int,
     device: Union[torch.device, str, None] = None,
 ) -> torch.Tensor:
-    """The KV cache slot of each of the first ``num_tokens`` tokens of a
-    request that owns ``block_ids``.
+    """The KV cache slot of each of the first tokens of a request.
 
-    Returns an int64 tensor of shape [num_tokens] on ``device`` (CPU when
-    None). Only the block ids are copied to the device; the mapping is
-    computed there.
+    Only the block ids are copied to the device; the mapping is computed
+    there.
+
+    Args:
+        block_ids: the vLLM blocks that hold the request's tokens, in order.
+        block_size: tokens per vLLM block.
+        num_tokens: number of tokens to map; at most
+            ``len(block_ids) * block_size``.
+        device: where to build the mapping; the CPU when None.
+
+    Returns:
+        An int64 tensor of shape [num_tokens] on ``device``: entry i is
+        ``block_ids[i // block_size] * block_size + i % block_size``.
     """
     block_ids_tensor = torch.tensor(block_ids, dtype=torch.long, device=device)
     block_offsets = torch.arange(0, block_size, dtype=torch.long, device=device)
@@ -299,8 +308,8 @@ class ReqMeta:
     req_id: str
     # Request tokens
     token_ids: list[int]  # torch.Tensor
-    # Slot mapping. None with the ``slot_mapping_from_block_ids`` option: the
-    # worker then builds it from ``block_ids`` (see ``request_slot_mapping``)
+    # Slot mapping. None when ``block_ids`` and ``block_size`` are sent
+    # instead: the worker then builds it (see ``request_slot_mapping``)
     slot_mapping: Optional[torch.Tensor]
 
     # Whether is last prefill or not
@@ -314,11 +323,11 @@ class ReqMeta:
     disagg_spec: Optional[DisaggSpec] = None
     # the configs of the request
     request_configs: Optional[dict] = None
-    # With the ``slot_mapping_from_block_ids`` option: the vLLM blocks that
-    # hold the request's tokens and vLLM's block size, sent instead of the
-    # slot mapping
+    # The vLLM blocks that hold the request's tokens and vLLM's block size,
+    # sent instead of the slot mapping (one int64 per token). Both are set, or
+    # neither.
     block_ids: Optional[list[int]] = None
-    block_size: int = 0
+    block_size: Optional[int] = None
 
     @staticmethod
     def from_request_tracker(
@@ -328,7 +337,6 @@ class ReqMeta:
         load_spec: Optional[LoadSpec] = None,
         discard_partial_chunks: bool = True,
         save_decode_cache: bool = False,
-        slot_mapping_from_block_ids: bool = True,
     ) -> Optional["ReqMeta"]:
         """Create the request metadata from a request tracker.
 
@@ -339,9 +347,6 @@ class ReqMeta:
             load_spec (Optional[LoadSpec]): the load spec for KV cache loading.
             discard_partial_chunks (bool): whether to discard partial chunks.
             save_decode_cache (bool): whether to save the cache in decode phase.
-            slot_mapping_from_block_ids (bool): send the block ids instead of
-                the slot mapping (one int64 per token); the worker builds the
-                same mapping from them.
 
         Returns:
             the request metadata if we need to perform load/save
@@ -429,12 +434,15 @@ class ReqMeta:
 
         slot_mapping: Optional[torch.Tensor]
         block_ids: Optional[list[int]] = None
-        if slot_mapping_from_block_ids and len(token_ids) <= num_blocks * block_size:
-            # Only the blocks that hold these tokens; the worker computes the
-            # same mapping from them.
+        if len(token_ids) <= num_blocks * block_size:
+            # Send only the blocks that hold these tokens; the worker computes
+            # the mapping from them.
             slot_mapping = None
             block_ids = tracker.allocated_block_ids[: cdiv(len(token_ids), block_size)]
         else:
+            # More tokens than the blocks can hold (reported above). The save
+            # path recognises this request by the length of its mapping, so
+            # the mapping itself is sent.
             slot_mapping = build_slot_mapping(
                 tracker.allocated_block_ids, block_size, len(token_ids)
             )
@@ -465,7 +473,7 @@ class ReqMeta:
             disagg_spec=tracker.disagg_spec,
             request_configs=tracker.request_configs,
             block_ids=block_ids,
-            block_size=block_size if block_ids is not None else 0,
+            block_size=block_size if block_ids is not None else None,
         )
 
 
@@ -474,14 +482,28 @@ def request_slot_mapping(
 ) -> torch.Tensor:
     """The slot mapping of a request on the worker side.
 
-    Returns the mapping that was sent, or one built (once) on ``device`` from
-    the block ids that were sent instead. Callers move the result to their
-    device; for a mapping built here that is a no-op.
+    A mapping built here is kept in ``request.slot_mapping``, so it is built
+    once per request metadata object.
+
+    Args:
+        request: the request metadata the worker received.
+        device: where to build the mapping when it was not sent; the CPU when
+            None.
+
+    Returns:
+        An int64 tensor of shape [len(request.token_ids)]: the mapping that
+        was sent, as it was sent (callers move it to their device), or one
+        built on ``device`` from the block ids that were sent instead.
+
+    Raises:
+        ValueError: the request carries neither a slot mapping nor block ids
+            with a block size.
     """
     if request.slot_mapping is None:
-        assert request.block_ids is not None, (
-            f"Request {request.req_id} has neither a slot mapping nor block ids"
-        )
+        if request.block_ids is None or request.block_size is None:
+            raise ValueError(
+                f"Request {request.req_id} has neither a slot mapping nor block ids"
+            )
         request.slot_mapping = build_slot_mapping(
             request.block_ids, request.block_size, len(request.token_ids), device
         )
@@ -622,13 +644,6 @@ class LMCacheConnectorV1Impl:
 
         self.skip_last_n_tokens = vllm_config.kv_transfer_config.get_from_extra_config(
             "skip_last_n_tokens", 0
-        )
-
-        # The scheduler sends each request's block ids and the worker builds
-        # the slot mapping from them, instead of sending one int64 per token.
-        # ``slot_mapping_from_block_ids: false`` sends the mapping as before.
-        self._slot_mapping_from_block_ids = bool(
-            config.get_extra_config_value("slot_mapping_from_block_ids", True)
         )
 
         self.num_layers = vllm_config.model_config.get_num_layers(
@@ -1115,11 +1130,12 @@ class LMCacheConnectorV1Impl:
                 token_ids = request.token_ids
                 assert isinstance(token_ids, list)
 
+                # TODO: have a pre-allocated buffer to hold the slot_mappings
+                # (one is built on the device here for every request)
                 slot_mapping = request_slot_mapping(request, self.device)
                 assert isinstance(slot_mapping, torch.Tensor)
                 assert len(slot_mapping) == len(token_ids)
 
-                # TODO: have a pre-allocated buffer to hold the slot_mappings
                 slot_mapping = slot_mapping.to(self.device)
 
                 if self.kv_role == "kv_producer":
@@ -1235,6 +1251,7 @@ class LMCacheConnectorV1Impl:
                 continue
 
             # TODO: have a pre-allocated buffer to hold the slot_mappings
+            # (request_slot_mapping builds one on the device for every request)
             slot_mapping = slot_mapping.to(self.device)
 
             skip_leading_tokens = save_spec.skip_leading_tokens
@@ -1744,7 +1761,6 @@ class LMCacheConnectorV1Impl:
                 load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self.config.save_decode_cache,
-                slot_mapping_from_block_ids=self._slot_mapping_from_block_ids,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -1791,7 +1807,6 @@ class LMCacheConnectorV1Impl:
                     load_spec=load_spec,
                     discard_partial_chunks=self._discard_partial_chunks,
                     save_decode_cache=self.config.save_decode_cache,
-                    slot_mapping_from_block_ids=self._slot_mapping_from_block_ids,
                 )
                 if req_meta is not None:
                     meta.add_request(req_meta)
@@ -1915,7 +1930,6 @@ class LMCacheConnectorV1Impl:
                 load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self.config.save_decode_cache,
-                slot_mapping_from_block_ids=self._slot_mapping_from_block_ids,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)

@@ -98,7 +98,7 @@ Basic cache settings that control the core functionality of LMCache.
      - List of storage backend names to search when retrieving or looking up KV caches. When specified, only the listed backends are searched. Valid values are the backend class names registered in the storage manager, including: ``"LocalCPUBackend"``, ``"LocalDiskBackend"``, ``"RemoteBackend"``, ``"PDBackend"``, ``"P2PBackend"``, ``"GdsBackend"``, etc, and any storage plugin backends. Default: null (search all active backends)
    * - extra_config
      - LMCACHE_EXTRA_CONFIG={"key": value, ...}
-     - Additional configuration as JSON dict. For NUMA manual mode, include "gpu_to_numa_mapping": {gpu_id: numa_node, ...}. The vLLM connector sends each request's block ids to the workers, which build the slot mapping from them on their device; ``"slot_mapping_from_block_ids": false`` sends the slot mapping itself instead (8 bytes per prompt token and request), as before. Default: {}
+     - Additional configuration as JSON dict. For NUMA manual mode, include "gpu_to_numa_mapping": {gpu_id: numa_node, ...}. Default: {}
 
 Lazy Memory Allocator Configurations
 ------------------------------------
