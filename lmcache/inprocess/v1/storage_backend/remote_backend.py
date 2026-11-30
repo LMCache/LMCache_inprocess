@@ -10,6 +10,7 @@ import time
 from lmcache import torch_device_type
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.utils import CacheEngineKey
+from lmcache.inprocess.v1 import pcp_shard
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend.abstract_backend import (
@@ -21,9 +22,9 @@ from lmcache.inprocess.v1.storage_backend.connector.base_connector import (
 )
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.naive_serde import CreateSerde
-from lmcache.logging import init_logger
-from lmcache.utils import _lmcache_nvtx_annotate
-from lmcache.v1.exceptions import IrrecoverableException
+from lmcache.v1.common.errors import IrrecoverableException
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.memory_management import MemoryObj
 
 logger = init_logger(__name__)
@@ -86,10 +87,10 @@ class RemoteBackend(StorageBackendInterface):
             and metadata.worker_id != 0
         )
         logger.info("metadata=%s", metadata)
-        # With pcp_shard_store every rank stores its own chunks, so every rank
+        # PCP shard mode: every rank stores its own chunks, so every rank
         # must put them to the remote backend (under the worker-0 key).
-        self._pcp_shard_store = bool(
-            config.get_extra_config_value("pcp_shard_store", False)
+        self._pcp_shard_store = pcp_shard.shard_store_enabled(
+            config, metadata.use_mla, metadata.world_size
         )
         logger.info(
             "Connected to remote storage at %s, remote_mla_worker_id_as_0 mode: %s",

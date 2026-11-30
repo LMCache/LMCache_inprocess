@@ -10,6 +10,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.inprocess.v1 import config as config_module
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.lookup_client import lmcache_lookup_client as llc
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
@@ -46,6 +47,16 @@ def test_lookup_servers_on_every_rank():
     assert c.get_lookup_server_worker_ids(False, 8) == list(range(8))  # non-MLA
 
 
+def test_overridden_lookup_server_ids_are_reported():
+    c, _ = make({"pcp_shard_store": True})
+    with mock.patch.object(config_module.logger, "warning") as warn:
+        c.get_lookup_server_worker_ids(True, 8)
+        assert not warn.called  # nothing configured, nothing overridden
+        c.lookup_server_worker_ids = [0]
+        assert c.get_lookup_server_worker_ids(True, 8) == list(range(8))
+        assert warn.called
+
+
 def test_lmcache_worker_ids():
     c, _ = make({"pcp_shard_store": True})
     assert c.get_lmcache_worker_ids(True, 8) == list(range(8))
@@ -69,6 +80,23 @@ def test_async_loading_supported():
     assert c.get_lookup_server_worker_ids(True, 8) == list(range(8))
     c, _ = make({}, enable_async_loading=True)
     assert c.get_lookup_server_worker_ids(True, 8) == [0]
+
+
+def test_kv_events_are_rejected():
+    """vLLM publishes an event only when every reporting worker reports it,
+    and a sharded chunk is reported by its owner alone."""
+    c, _ = make({"pcp_shard_store": True}, enable_kv_events=True)
+    with pytest.raises(ValueError, match="enable_kv_events"):
+        c.get_lookup_server_worker_ids(True, 8)
+    c, _ = make({}, enable_kv_events=True)
+    assert c.get_lookup_server_worker_ids(True, 8) == [0]
+
+
+@pytest.mark.parametrize("value,on", [("false", False), ("0", False), ("True", True)])
+def test_string_values(value, on):
+    c, _ = make({"pcp_shard_store": value})
+    expect = list(range(8)) if on else [0]
+    assert c.get_lookup_server_worker_ids(True, 8) == expect
 
 
 class FakeTransport:

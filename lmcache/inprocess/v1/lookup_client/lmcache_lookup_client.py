@@ -10,7 +10,7 @@ import torch
 # First Party
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.inprocess.v1.pcp_shard import shard_store_enabled
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 
 if TYPE_CHECKING:
     # First Party

@@ -8,7 +8,7 @@ keeping the LMCacheManager agnostic to the serving engine.
 
 # Standard
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
     # Third Party
@@ -34,10 +34,47 @@ from lmcache.inprocess.v1.lookup_client.abstract_client import (
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.offload_server.zmq_server import ZMQOffloadServer
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
 
 logger = init_logger(__name__)
+
+
+def _broadcast_group(tp_group: Any) -> Any:
+    """The vLLM group LMCache broadcasts loaded KV over.
+
+    With TP 1 and prefill context parallel the MLA KV cache is replicated on
+    the PCP ranks while the TP group has a single rank, so loaded chunks must
+    be broadcast over the PCP group.
+
+    Args:
+        tp_group: vLLM's tensor-parallel GroupCoordinator.
+
+    Returns:
+        The PCP GroupCoordinator when the TP group has one rank and the PCP
+        group more than one, else ``tp_group``.
+    """
+    try:
+        # Third Party
+        from vllm.distributed.parallel_state import get_pcp_group
+    except ImportError as e:
+        # This vLLM has no prefill context parallel.
+        logger.debug("No PCP group in this vLLM, broadcasting over TP: %s", e)
+        return tp_group
+    try:
+        pcp_group = get_pcp_group()
+    except AssertionError as e:
+        pcp_group = None
+        logger.warning(
+            "Could not use the PCP group for LMCache broadcast, keeping the TP "
+            "group: %s",
+            e,
+        )
+    if pcp_group is None:
+        return tp_group
+    if tp_group.world_size == 1 and pcp_group.world_size > 1:
+        return pcp_group
+    return tp_group
 
 
 class VllmServiceFactory(BaseServiceFactory):
@@ -200,19 +237,7 @@ class VllmServiceFactory(BaseServiceFactory):
             # Third Party
             from vllm.distributed.parallel_state import get_tp_group
 
-            tpg = get_tp_group()
-            # TP1 + prefill context parallel: the MLA KV cache is replicated on
-            # the PCP ranks, so loaded chunks must be broadcast over the PCP
-            # group (the TP group has a single rank).
-            try:
-                # Third Party
-                from vllm.distributed.parallel_state import get_pcp_group
-
-                pcpg = get_pcp_group()
-                if tpg.world_size == 1 and pcpg.world_size > 1:
-                    tpg = pcpg
-            except (ImportError, AssertionError):
-                pass
+            tpg = _broadcast_group(get_tp_group())
             # First Party
             from lmcache.inprocess.integration.vllm.utils import vllm_layout_hints
 

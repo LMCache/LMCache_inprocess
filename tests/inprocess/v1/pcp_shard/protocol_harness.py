@@ -14,6 +14,7 @@ chunk below it arrives with its owner's bytes, and the next round still works
 from datetime import timedelta
 import os
 import random
+import socket
 import sys
 import traceback
 
@@ -79,7 +80,9 @@ def run(rank: int, world: int, rounds: int) -> None:
                 local[j] = payload(rnd, j, nb)
                 metas[j] = {"nbytes": nb}
         fp = pcp_shard.fingerprint(my_bounds, my_hashes)
-        msgs = pcp_shard.exchange(rank, world, (fp, first_fail, metas), bcast_obj)
+        msgs = pcp_shard.exchange(
+            rank, world, pcp_shard.ShardMsg(fp, first_fail, metas), bcast_obj
+        )
         prefix = pcp_shard.agree_prefix(msgs, n_chunks, owners)
 
         # reference
@@ -129,7 +132,9 @@ def _worker(rank, world, rounds, port, q):
 
 def main():
     world, rounds = int(sys.argv[1]), int(sys.argv[2])
-    port = 31000 + random.Random(os.getpid()).randint(0, 2000)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [

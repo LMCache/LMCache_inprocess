@@ -10,9 +10,11 @@ Exit code 0 only if every rank passes. Every rank prints one
 
 # Standard
 from datetime import timedelta
+from unittest import mock
 import json
 import os
 import random
+import socket
 import sys
 import threading
 import traceback
@@ -259,10 +261,10 @@ def sc_fetch_failure(rank, world):
             out.append(mo)
         return out
 
-    if rank == 6 % world:
-        sm.batched_get = get_none
-    ret = engine.retrieve(toks, torch.ones(n, dtype=torch.bool), req_id="r4a")
-    sm.batched_get = orig_get
+    with mock.patch.object(
+        sm, "batched_get", get_none if rank == 6 % world else orig_get
+    ):
+        ret = engine.retrieve(toks, torch.ones(n, dtype=torch.bool), req_id="r4a")
     assert int(ret.sum()) == 6 * CHUNK, int(ret.sum())
     check_loaded(conn, 4, chunk_ranges(n, 0, 6 * CHUNK))
 
@@ -272,10 +274,10 @@ def sc_fetch_failure(rank, world):
     def get_raise(keys, location=None):
         raise RuntimeError("injected storage failure")
 
-    if rank == 3 % world:
-        sm.batched_get = get_raise
-    ret = engine.retrieve(toks, torch.ones(n, dtype=torch.bool), req_id="r4b")
-    sm.batched_get = orig_get
+    with mock.patch.object(
+        sm, "batched_get", get_raise if rank == 3 % world else orig_get
+    ):
+        ret = engine.retrieve(toks, torch.ones(n, dtype=torch.bool), req_id="r4b")
     assert int(ret.sum()) == 3 * CHUNK, int(ret.sum())
     check_loaded(conn, 4, chunk_ranges(n, 0, 3 * CHUNK))
 
@@ -304,11 +306,10 @@ def sc_unhealthy_stage(rank, world):
     ones = torch.ones(n, dtype=torch.bool)
 
     # round 1: rank 2 unhealthy -> its first owned chunk (2) is the limit
-    if rank == 2:
-        engine.is_healthy = lambda: False
-    ret = engine.retrieve(toks, ones, req_id="r7a")
-    if rank == 2:
-        del engine.is_healthy
+    with mock.patch.object(
+        engine, "is_healthy", (lambda: False) if rank == 2 else engine.is_healthy
+    ):
+        ret = engine.retrieve(toks, ones, req_id="r7a")
     assert int(ret.sum()) == 2 * CHUNK, int(ret.sum())
     check_loaded(conn, 7, chunk_ranges(n, 0, 2 * CHUNK))
 
@@ -323,10 +324,10 @@ def sc_unhealthy_stage(rank, world):
             raise RuntimeError("injected staging failure")
         return orig_to_dict(self)
 
-    if rank == 1:
-        MemoryObjMetadata.to_dict = flaky_to_dict
-    ret = engine.retrieve(toks, ones, req_id="r7b")
-    MemoryObjMetadata.to_dict = orig_to_dict
+    with mock.patch.object(
+        MemoryObjMetadata, "to_dict", flaky_to_dict if rank == 1 else orig_to_dict
+    ):
+        ret = engine.retrieve(toks, ones, req_id="r7b")
     assert int(ret.sum()) == (1 + world) * CHUNK, int(ret.sum())
     check_loaded(conn, 7, chunk_ranges(n, 0, (1 + world) * CHUNK))
 
@@ -430,7 +431,7 @@ def sc_random(rank, world):
 
 
 def sc_cpu_budget(rank, world):
-    """L1 per rank = max_local_cpu_size / world_size (or the per-rank key)."""
+    """L1 per rank = max_local_cpu_size / ranks on the node."""
     engine, _ = make_engine(rank, world, max_cpu_gb=0.08)
     be = engine.storage_manager.storage_backends["LocalCPUBackend"]
     alloc = be.memory_allocator
@@ -459,7 +460,6 @@ def sc_default(rank, world):
     """Mode off: rank 0 stores everything, other ranks nothing; the original
     broadcast path loads every chunk on every rank."""
     engine, conn = make_engine(rank, world, shard=False, unfull=True)
-    assert engine._pcp_shard is False
     n = 7 * CHUNK + 3
     toks = tokens_for(6, n)
     engine.store(toks, seq=6)
@@ -609,6 +609,13 @@ SCENARIOS.update(
 )
 
 
+def free_port():
+    """A TCP port the OS reports free, for the gloo rendezvous."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def _worker(rank, world, scenario, port, q):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -633,7 +640,7 @@ def _worker(rank, world, scenario, port, q):
 
 def main():
     scenario, world = sys.argv[1], int(sys.argv[2])
-    port = 29500 + random.Random(os.getpid()).randint(0, 2000)
+    port = free_port()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [

@@ -49,13 +49,9 @@ from lmcache.inprocess.v1.token_database import (
     SegmentTokenDatabase,
     TokenDatabase,
 )
-from lmcache.logging import init_logger
-from lmcache.utils import (
-    CacheStoreEvent,
-    _lmcache_nvtx_annotate,
-    compress_slot_mapping,
-    convert_tokens_to_list,
-)
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import CacheStoreEvent, _lmcache_nvtx_annotate
+from lmcache.v1.distributed.utils import compress_slot_mapping, convert_tokens_to_list
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
@@ -860,7 +856,8 @@ class LMCacheEngine:
         before issuing further blocking retrievals that may need cache space.
         """
         # PCP shard mode, before the health check: an unhealthy rank must still
-        # join the collectives (it reports a failure, so nobody loads).
+        # join the collectives. It reports its first owned chunk as failed, so
+        # every rank loads only the chunks before that one.
         if self._pcp_shard:
             return self._pcp_shard_retrieve(tokens, mask, **kwargs)
 
@@ -1832,15 +1829,7 @@ class LMCacheEngine:
             chunk_infos.append((key, start, end))
 
         # block_mapping: location -> [(CacheEngineKey, start, end)]
-        if (
-            "req_id" in kwargs
-            and kwargs["req_id"] in self.lookup_pins
-            and len(self.lookup_pins[kwargs["req_id"]]) == 1
-        ):
-            location = next(iter(self.lookup_pins[kwargs["req_id"]].keys()))
-            block_mapping = {location: chunk_infos}
-        else:
-            block_mapping = self.storage_manager.get_block_mapping(chunk_infos)
+        block_mapping = self._block_mapping_for(chunk_infos, kwargs.get("req_id"))
 
         last_failed_block_start = None
         for location, blocks in block_mapping.items():
@@ -2009,21 +1998,25 @@ class LMCacheEngine:
     # ------------------------------------------------ PCP shard store mode
     def _pcp_shard_lookup(
         self,
-        tokens,
-        hashes,
-        offsets,
-        search_range,
-        lookup_id,
-        pin,
-        request_configs,
+        tokens: Optional[Union[torch.Tensor, List[int]]],
+        hashes: Optional[List[int]],
+        offsets: Optional[List[int]],
+        search_range: Optional[List[str]],
+        lookup_id: Optional[str],
+        pin: bool,
+        request_configs: Optional[dict],
     ) -> int:
         """Look up only the chunks this rank owns.
 
-        Returns the start token of this rank's first owned miss (or the end of
-        the last chunk if every owned chunk hit). The scheduler's lookup client
-        takes the minimum over ranks: the longest prefix whose every chunk is
-        present on its owner. Pins (pin=True) cover this rank's owned hits and
-        are released by lookup_unpin on this rank, as in the default path.
+        Takes the arguments of lookup(). Pins (pin=True) cover this rank's
+        owned hits and are released by lookup_unpin on this rank, as in the
+        default path.
+
+        Returns:
+            The start token of this rank's first owned miss, or the end of the
+            last chunk if every owned chunk hit. The scheduler's lookup client
+            takes the minimum over ranks: the longest prefix whose every chunk
+            is present on its owner.
         """
         assert self.storage_manager is not None
         if tokens is not None:
@@ -2075,33 +2068,33 @@ class LMCacheEngine:
             if pin:
                 self.storage_manager.touch_cache()
 
-    def _pcp_shard_fetch_owned(self, owned, n_chunks, kwargs):
+    def _pcp_shard_fetch_owned(
+        self,
+        owned: List[Tuple[int, CacheEngineKey, int, int]],
+        n_chunks: int,
+        req_id: Optional[str],
+    ) -> Tuple[Dict[int, MemoryObj], int]:
         """Fetch this rank's owned chunks from storage.
 
-        owned: [(pos, key, start, end)] in chunk order.
-        Returns ({pos: memory_obj} for the owned chunks before the first owned
-        failure, position of the first owned failure or n_chunks). Never
-        raises: a storage error counts as a failure so that this rank still
-        joins the collectives with the other ranks.
+        Never raises: a storage error counts as a failure, so that this rank
+        still joins the collectives with the other ranks.
+
+        Args:
+            owned: (position in the request's chunk list, key, start token,
+                end token) of every chunk this rank owns, in chunk order.
+            n_chunks: number of chunks of the request.
+            req_id: the request id whose lookup pins tell where the chunks are.
+
+        Returns:
+            ({position: memory object} for the owned chunks before the first
+            owned failure, position of the first owned failure or n_chunks).
         """
         fetched: Dict[int, MemoryObj] = {}
         try:
             assert self.storage_manager is not None
             infos = [(key, start, end) for _, key, start, end in owned]
             pos_by_start = {start: pos for pos, _, start, _ in owned}
-            req_id = kwargs.get("req_id")
-            if (
-                infos
-                and req_id is not None
-                and req_id in self.lookup_pins
-                and len(self.lookup_pins[req_id]) == 1
-            ):
-                location = next(iter(self.lookup_pins[req_id].keys()))
-                block_mapping = {location: infos}
-            elif infos:
-                block_mapping = self.storage_manager.get_block_mapping(infos)
-            else:
-                block_mapping = {}
+            block_mapping = self._block_mapping_for(infos, req_id) if infos else {}
             for location, blocks in block_mapping.items():
                 memory_objs = self.storage_manager.batched_get(
                     keys=[key for key, _, _ in blocks],
@@ -2130,16 +2123,20 @@ class LMCacheEngine:
                 memory_obj.ref_count_down()
         return kept, first_fail
 
-    def _pcp_shard_take_prefetched(self, owned, n_chunks, kwargs):
+    def _pcp_shard_take_prefetched(
+        self,
+        owned: List[Tuple[int, CacheEngineKey, int, int]],
+        n_chunks: int,
+        req_id: Optional[str],
+    ) -> Tuple[Dict[int, MemoryObj], int]:
         """This rank's owned chunks from its async prefetch.
 
-        Same contract as _pcp_shard_fetch_owned. The prefetch event is popped,
-        so lookup_unpin -> cleanup_memory_objs finds nothing left to release;
-        prefetched objects not kept are released here. A rank whose lookup hit
-        nothing has no event and contributes no chunk. Never raises.
+        Takes and returns what _pcp_shard_fetch_owned does. The prefetch event
+        is popped, so lookup_unpin -> cleanup_memory_objs finds nothing left to
+        release; prefetched objects not kept are released here. A rank whose
+        lookup hit nothing has no event and contributes no chunk. Never raises.
         """
         by_key: Dict[CacheEngineKey, MemoryObj] = {}
-        req_id = kwargs.get("req_id")
         try:
             if (
                 req_id is not None
@@ -2164,13 +2161,24 @@ class LMCacheEngine:
             memory_obj.ref_count_down()
         return kept, first_fail
 
-    def _pcp_shard_retrieve(self, tokens, mask=None, **kwargs) -> torch.Tensor:
+    def _pcp_shard_retrieve(
+        self,
+        tokens: Union[torch.Tensor, List[int]],
+        mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
         """Load a prefix with every rank fetching its own chunks.
 
         Collective order, identical on every rank whatever it found locally:
         world_size object broadcasts (src 0..world_size-1: fingerprint, first
         failed chunk, metadata of the fetched chunks), then for each agreed
         chunk j in order one tensor broadcast from its owner j % world_size.
+
+        Takes the arguments of retrieve().
+
+        Returns:
+            A CPU bool tensor of shape [len(tokens)], True for the tokens whose
+            KV was loaded; the same on every rank.
         """
         assert self.gpu_connector is not None
         req_id = self._get_req_id(kwargs)
@@ -2211,23 +2219,25 @@ class LMCacheEngine:
                     logger.error("PCP shard store: process_tokens failed: %s", e)
                     chunk_infos = []
                 n_chunks = len(chunk_infos)
+                chunk_starts = [start for _, start, _ in chunk_infos]
                 owners = [
                     pcp_shard.chunk_owner(start, chunk_size, world_size)
-                    for _, start, _ in chunk_infos
+                    for start in chunk_starts
                 ]
                 owned = [
-                    (pos, key, start, end)
-                    for pos, (key, start, end) in enumerate(chunk_infos)
-                    if owners[pos] == rank
+                    (pos, *chunk_infos[pos])
+                    for pos in pcp_shard.owned_positions(
+                        chunk_starts, chunk_size, world_size, rank
+                    )
                 ]
                 healthy = self.is_healthy()
                 if healthy and self.async_loading:
                     local_objs, first_fail = self._pcp_shard_take_prefetched(
-                        owned, n_chunks, kwargs
+                        owned, n_chunks, kwargs.get("req_id")
                     )
                 elif healthy:
                     local_objs, first_fail = self._pcp_shard_fetch_owned(
-                        owned, n_chunks, kwargs
+                        owned, n_chunks, kwargs.get("req_id")
                     )
                 else:
                     logger.warning(
@@ -2244,18 +2254,27 @@ class LMCacheEngine:
                 with torch_dev.stream(self.broadcast_stream):
                     # Stage the owned chunks on this rank's device before the
                     # exchange, so the ranks copy their shares in parallel.
+                    # NOTE: each load allocates a device tensor per chunk, to
+                    # stage an owned chunk here and to receive the others
+                    # (_recv_buffer); a preallocated per-rank buffer would
+                    # avoid that.
                     staged: Dict[int, torch.Tensor] = {}
-                    metas: Dict[int, Any] = {}
+                    metas: Dict[int, Dict[str, Any]] = {}
                     for pos in sorted(local_objs):
                         memory_obj = local_objs[pos]
                         try:
                             raw_tensor = memory_obj.raw_tensor
-                            assert raw_tensor is not None
+                            if raw_tensor is None:
+                                raise ValueError("memory object has no tensor")
                             # Exactly the bytes the receivers allocate from
                             # the metadata (MemoryObjMetadata.get_size()).
                             nbytes = memory_obj.metadata.get_size()
                             raw_bytes = raw_tensor.view(torch.uint8)
-                            assert raw_bytes.numel() >= nbytes
+                            if raw_bytes.numel() < nbytes:
+                                raise ValueError(
+                                    f"memory object holds {raw_bytes.numel()} "
+                                    f"bytes, its metadata says {nbytes}"
+                                )
                             staged[pos] = raw_bytes[:nbytes].to(
                                 device, non_blocking=True
                             )
@@ -2276,12 +2295,12 @@ class LMCacheEngine:
                     msgs = pcp_shard.exchange(
                         rank,
                         world_size,
-                        (fp, first_fail, metas),
+                        pcp_shard.ShardMsg(fp, first_fail, metas),
                         self.broadcast_object_fn,
                     )
                     prefix = pcp_shard.agree_prefix(msgs, n_chunks, owners)
 
-                    def _recv_buffer(meta_dict):
+                    def _recv_buffer(meta_dict: Dict[str, Any]) -> torch.Tensor:
                         meta = MemoryObjMetadata.from_dict(meta_dict)
                         return torch.empty(
                             torch.Size([meta.get_size()]),
@@ -2311,9 +2330,12 @@ class LMCacheEngine:
                         if j in local_objs:
                             meta = local_objs[j].metadata
                         else:
-                            meta = MemoryObjMetadata.from_dict(
-                                msgs[owners[j]][2][j]  # type: ignore[index]
-                            )
+                            owner_msg = msgs[owners[j]]
+                            if owner_msg is None:
+                                raise ValueError(
+                                    f"no message from the owner of chunk {j}"
+                                )
+                            meta = MemoryObjMetadata.from_dict(owner_msg.metas[j])
                         memory_objs.append(
                             TensorMemoryObj(
                                 raw_data=tensors[j],
@@ -2361,6 +2383,32 @@ class LMCacheEngine:
             onload_time * 1000,
         )
         return ret_mask
+
+    def _block_mapping_for(
+        self,
+        chunk_infos: List[Tuple[CacheEngineKey, int, int]],
+        req_id: Optional[str],
+    ) -> Dict[str, List[Tuple[CacheEngineKey, int, int]]]:
+        """Where to read the chunks of a request from.
+
+        Args:
+            chunk_infos: (key, start token, end token) of the chunks to read.
+            req_id: the request id; its lookup pins, if any, name the location.
+
+        Returns:
+            location -> the chunk infos to read there. When the request's
+            lookup pinned its chunks in a single location that location gets
+            all of them; otherwise the storage manager is asked.
+        """
+        assert self.storage_manager is not None
+        if (
+            req_id is not None
+            and req_id in self.lookup_pins
+            and len(self.lookup_pins[req_id]) == 1
+        ):
+            location = next(iter(self.lookup_pins[req_id].keys()))
+            return {location: chunk_infos}
+        return self.storage_manager.get_block_mapping(chunk_infos)
 
     def _is_passive(self):
         """

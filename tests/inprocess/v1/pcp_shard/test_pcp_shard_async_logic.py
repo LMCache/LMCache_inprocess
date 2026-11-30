@@ -6,6 +6,7 @@ import random
 
 # First Party
 from lmcache.inprocess.v1 import pcp_shard as ps
+from tests.inprocess.v1.pcp_shard.test_pcp_shard_logic import global_prefix_tokens
 
 
 def _chunks(n_tokens, chunk_size=256):
@@ -38,7 +39,7 @@ def test_min_over_ranks_is_sharded_prefix():
         chunks = _chunks(n_tokens)
         present = [rng.random() < 0.85 for _ in chunks]
         got = min(_reported(r, chunks, present, world) for r in range(world))
-        want = ps.global_prefix_tokens([(s, e) for s, e, _ in chunks], present)
+        want = global_prefix_tokens([(s, e) for s, e, _ in chunks], present)
         assert got == want, (world, n_tokens, present, got, want)
 
 

@@ -9,7 +9,7 @@ Configuring LMCache
 LMCache supports two types of configurations:
 
 1. **Configuration file**: a YAML (recommended) or JSON file that contains the configuration items.
-2. **Environment variables**: environment variables that start with ``LMCACHE_``. 
+2. **Environment variables**: environment variables that start with ``LMCACHE_``.
 
 To use a configuration file, you can set the ``LMCACHE_CONFIG_FILE`` environment variable to the path of the configuration file.
 
@@ -108,9 +108,9 @@ Settings for the lazy memory allocator that enables gradual memory allocation to
 .. note::
 
     The lazy memory allocator is designed for scenarios with large CPU memory configurations. It starts with a small initial allocation and gradually expands as needed, reducing startup wait time and avoiding unnecessary memory consumption when the full capacity is not required.
-    
+
     **Key characteristics:**
-    
+
     - **One-time expansion**: Memory expands until target size is reached, then stops
     - **No shrinking**: Once allocated, memory is never released back to the system
     - **Automatic activation**: Only activates when ``max_local_cpu_size`` exceeds ``lazy_memory_safe_size``
@@ -140,7 +140,7 @@ Settings for the lazy memory allocator that enables gradual memory allocation to
    * - reserve_local_cpu_size
      - LMCACHE_RESERVE_LOCAL_CPU_SIZE
      - Reserved system memory in GB that should not be allocated by LMCache. Used to prevent out-of-memory conditions. Default: 0.0
-     
+
 Cache Blending Configurations
 -----------------------------
 
@@ -235,7 +235,7 @@ Settings for disaggregated prefill functionality. The latest/default PD is imple
 .. note::
 
     When PD is enabled, the following restrictions apply (welcome contributions to remove these restrictions):
-    
+
     - remote_url must be null
     - save_decode_cache must be false
     - enable_p2p must be false
@@ -330,6 +330,27 @@ Settings for P2P (peer-to-peer) backend timeout behavior. These configurations a
      - 10000
      - Timeout in milliseconds for socket send operations
 
+PCP Shard Store Configurations
+------------------------------
+
+Settings for sharing the KV store of an MLA model across prefill-context-parallel ranks, see :doc:`PCP Shard Store </legacy/kv_cache/pcp_shard_store>`. These configurations are specified through ``extra_config``.
+
+.. code-block:: yaml
+
+    extra_config:
+      pcp_shard_store: true
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 15 55
+
+   * - Configuration Key
+     - Default
+     - Description
+   * - pcp_shard_store
+     - false
+     - When true, chunk ``i`` of a prompt is stored, looked up and loaded by rank ``i % world_size`` instead of by rank 0. Active only for MLA models with ``save_only_first_rank`` and more than one rank (vLLM tensor parallel size 1 with prefill context parallel). Splits ``max_local_cpu_size`` over the ranks of a node, runs a lookup server on every rank, and raises ``ValueError`` when combined with ``use_layerwise``, ``enable_blending``, ``enable_kv_events``, ``enable_scheduler_bypass_lookup``, ``enable_pd``, ``enable_p2p`` or ``external_lookup_client``.
+
 Disk I/O Backend Configurations
 ---------------------------------
 
@@ -366,8 +387,8 @@ Settings for using Nixl as a storage backend instead of disaggregated prefill. T
 
 .. code-block:: yaml
 
-  
-    extra_config: 
+
+    extra_config:
       # enable_nixl_storage will disable disaggregated prefill mode.
       enable_nixl_storage: true
       nixl_backend: "POSIX"  # Options: "GDS", "GDS_MT", "POSIX", "HF3FS", "OBJ"
@@ -492,8 +513,8 @@ Settings for the internal API server that provides management and debugging APIs
 .. note::
 
     The internal API server provides endpoints for:
-    
-    - **Metrics**: Performance and cache statistics 
+
+    - **Metrics**: Performance and cache statistics
     - **Configuration**: Runtime configuration inspection
     - **Metadata**: Engine and model metadata
     - **Threads**: Thread debugging information
@@ -563,4 +584,3 @@ These configurations are deprecated and may be removed in future versions.
    * - plugin_locations
      - LMCACHE_PLUGIN_LOCATIONS
      - Deprecated alias for ``runtime_plugin_locations``
-     

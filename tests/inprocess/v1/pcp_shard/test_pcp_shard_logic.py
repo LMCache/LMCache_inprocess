@@ -19,6 +19,21 @@ def bounds_for(n_tokens, chunk=CHUNK):
     return [(s, min(s + chunk, n_tokens)) for s in range(0, n_tokens, chunk)]
 
 
+def combine_lookup(results):
+    """The scheduler's combination of the per-rank lookup answers."""
+    return min(results) if results else 0
+
+
+def global_prefix_tokens(bounds, present):
+    """Reference: tokens of the longest prefix of chunks that are all present."""
+    res = 0
+    for (_, end), ok in zip(bounds, present, strict=True):
+        if not ok:
+            break
+        res = end
+    return res
+
+
 def per_rank_answers(bounds, present, world, chunk=CHUNK):
     out = []
     for r in range(world):
@@ -60,8 +75,8 @@ def test_lookup_min_is_sharded_prefix_exhaustive(world):
         bounds = bounds_for(n_tokens)
         assert len(bounds) == n_chunks
         for present in itertools.product([True, False], repeat=n_chunks):
-            got = ps.combine_lookup(per_rank_answers(bounds, present, world))
-            assert got == ps.global_prefix_tokens(bounds, present), (present, world)
+            got = combine_lookup(per_rank_answers(bounds, present, world))
+            assert got == global_prefix_tokens(bounds, present), (present, world)
 
 
 def test_lookup_random_long():
@@ -71,8 +86,8 @@ def test_lookup_random_long():
         n_tokens = rng.randint(0, 800 * CHUNK)
         bounds = bounds_for(n_tokens)
         present = [rng.random() > 0.01 for _ in bounds]
-        got = ps.combine_lookup(per_rank_answers(bounds, present, world))
-        assert got == ps.global_prefix_tokens(bounds, present)
+        got = combine_lookup(per_rank_answers(bounds, present, world))
+        assert got == global_prefix_tokens(bounds, present)
 
 
 def test_rank_without_chunks_vouches_for_all():
@@ -83,7 +98,7 @@ def test_rank_without_chunks_vouches_for_all():
 
 
 def msg(fp, first_fail, metas):
-    return (fp, first_fail, {j: {"m": j} for j in metas})
+    return ps.ShardMsg(fp, first_fail, {j: {"m": j} for j in metas})
 
 
 def test_agree_prefix():
@@ -134,7 +149,7 @@ def test_exchange_and_broadcast_single_process_fakes():
     owners = [j % world for j in range(7)]
     fails = {0: 7, 1: 7, 2: 6, 3: 7}  # rank 2 fails at chunk 6 (its 2nd)
     msgs_by_src = {
-        r: (
+        r: ps.ShardMsg(
             "fp",
             fails[r],
             {j: {"n": j} for j in range(7) if owners[j] == r and j < fails[r]},

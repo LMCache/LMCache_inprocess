@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+"""RemoteBackend puts in PCP shard store mode."""
+
 # Standard
 from typing import List
-
-# Add import for mock
 from unittest import mock
 import asyncio
 import threading
 
 # Third Party
+import pytest
 import torch
 
 # First Party
@@ -17,6 +18,9 @@ from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend.connector import RemoteConnector
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.remote_backend import RemoteBackend
+from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
+
+WORLD = 4
 
 
 class MockConnector(RemoteConnector):
@@ -42,12 +46,37 @@ class MockConnector(RemoteConnector):
         return []
 
 
-# Mock the entire torch.cuda.Stream class
-@mock.patch("torch.cuda.Stream")
-def test_pcp_shard_store_every_rank_puts_remote(mock_stream):
-    """In pcp_shard_store mode every MLA rank owns different chunks, so worker 2
-    must put its chunk to the remote backend under the worker-0 key."""
-    # Create configuration
+def make_key(worker_id):
+    return CacheEngineKey(
+        model_name="test-model",
+        world_size=WORLD,
+        worker_id=worker_id,
+        chunk_hash="test_hash",
+        dtype=torch.float32,
+    )
+
+
+@pytest.fixture
+def loop():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    yield loop
+
+    async def cancel_tasks():
+        tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run_coroutine_threadsafe(cancel_tasks(), loop).result(timeout=10)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=5)
+    loop.close()
+
+
+def make_backend(loop, worker_id, extra_config, connector):
+    """A RemoteBackend of one MLA rank with its own LocalCPUBackend."""
     config = LMCacheEngineConfig(
         chunk_size=256,
         local_cpu=True,
@@ -59,128 +88,81 @@ def test_pcp_shard_store_every_rank_puts_remote(mock_stream):
         use_layerwise=False,
         save_decode_cache=False,
         enable_blending=False,
-        extra_config={
-            "remote_enable_mla_worker_id_as0": True,
-            "pcp_shard_store": True,
-        },
+        extra_config=dict(extra_config, remote_enable_mla_worker_id_as0=True),
     )
-
     metadata = LMCacheMetadata(
         model_name="test-model",
         kv_dtype=torch.float16,
         kv_shape=(32, 1, 256, 64, 128),
         use_mla=True,
-        world_size=4,
-        local_world_size=4,
-        worker_id=2,
-        local_worker_id=2,
+        world_size=WORLD,
+        local_world_size=WORLD,
+        worker_id=worker_id,
+        local_worker_id=worker_id,
     )
-    metadata0 = LMCacheMetadata(
-        model_name="test-model",
-        kv_dtype=torch.float16,
-        kv_shape=(32, 1, 256, 64, 128),
-        use_mla=True,
-        world_size=4,
-        local_world_size=4,
-        worker_id=0,
-        local_worker_id=0,
-    )
-
-    # Create memory allocator and local backend
-    # First Party
-    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
-        AdHocMemoryAllocator,
-    )
-
-    pin_allocator = AdHocMemoryAllocator()
     local_cpu_backend = LocalCPUBackend(
-        config, metadata, memory_allocator=pin_allocator
+        config, metadata, memory_allocator=AdHocMemoryAllocator()
     )
-
-    loop = asyncio.new_event_loop()
     backend = RemoteBackend(
         config=config,
         metadata=metadata,
         loop=loop,
         local_cpu_backend=local_cpu_backend,
     )
-    backend.connection = MockConnector()
+    backend.connection = connector
+    return backend, local_cpu_backend
 
-    # Start the event loop in a separate thread
-    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
-    loop_thread.start()
 
-    # Create key
-    key = CacheEngineKey(
-        model_name="test-model",
-        world_size=4,
-        worker_id=2,
-        chunk_hash="test_hash",
-        dtype=torch.float32,
-    )
+@mock.patch("torch.cuda.Stream")
+def test_pcp_shard_store_every_rank_puts_remote(mock_stream, loop):
+    """Every MLA rank owns different chunks, so worker 2 must put its chunk to
+    the remote backend, under the worker-0 key."""
+    connector = MockConnector()
+    extra = {"pcp_shard_store": True}
+    backend, local_cpu_backend = make_backend(loop, 2, extra, connector)
+    backend0, _ = make_backend(loop, 0, extra, connector)
+    key, key0 = make_key(2), make_key(0)
 
-    local_cpu_backend0 = LocalCPUBackend(
-        config, metadata0, memory_allocator=pin_allocator
-    )
-    backend0 = RemoteBackend(
-        config=config,
-        metadata=metadata0,
-        loop=loop,
-        local_cpu_backend=local_cpu_backend0,
-    )
-    backend0.connection = backend.connection
-    # Create key
-    key0 = CacheEngineKey(
-        model_name="test-model",
-        world_size=4,
-        worker_id=0,
-        chunk_hash="test_hash",
-        dtype=torch.float32,
-    )
-
-    # Test not contains before adding data
     assert not backend.contains(key)
     assert not backend0.contains(key0)
 
-    # Test submit_put_task
     memory_obj = local_cpu_backend.allocate(torch.Size([10, 10]), torch.float32)
     future = backend.submit_put_task(key, memory_obj)
-    # Wait for put task to complete
     if future is not None:
         future.result()
 
-    # worker_id 2 put its own chunk, stored under the worker-0 key
     assert backend.contains(key)
     assert backend0.contains(key0)
-    assert list(backend.connection.storage) == [key0]
+    assert list(connector.storage) == [key0]
 
-    # Any rank reads it back
-    retrieved = backend0.get_blocking(key0)
-    assert retrieved is not None
-    assert retrieved.get_shape() == torch.Size([10, 10])
-    retrieved = backend.get_blocking(key)
-    assert retrieved is not None
-    assert retrieved.get_shape() == torch.Size([10, 10])
+    # any rank reads it back
+    for reader, reader_key in ((backend0, key0), (backend, key)):
+        retrieved = reader.get_blocking(reader_key)
+        assert retrieved is not None
+        assert retrieved.get_shape() == torch.Size([10, 10])
 
-    # Cleanup
-    async def shutdown():
-        # Get all tasks
-        tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task()]
-        for task in tasks:
-            task.cancel()
-        # Wait for all tasks to be cancelled (or completed)
-        await asyncio.gather(*tasks, return_exceptions=True)
-        # Then stop the loop
-        loop.stop()
 
-    # Schedule the shutdown coroutine in the event loop thread
-    future = asyncio.run_coroutine_threadsafe(shutdown(), loop)
-    try:
-        # Wait for the shutdown to complete, but with a timeout
-        future.result(timeout=10)
-    except Exception as e:
-        print(f"Error during shutdown: {e}")
-    finally:
-        # Wait for the loop thread to finish
-        loop_thread.join(timeout=1.0)
-        loop.close()
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"pcp_shard_store": "false"},
+        {"pcp_shard_store": "0"},
+        # requested, but inactive without save_only_first_rank
+        {"pcp_shard_store": True, "save_only_first_rank": False},
+    ],
+)
+@mock.patch("torch.cuda.Stream")
+def test_inactive_mode_keeps_non_first_ranks_from_putting(mock_stream, loop, extra):
+    """When shard mode is not active a non-first MLA rank must not write to
+    the remote backend: the values above do not turn the mode on."""
+    connector = MockConnector()
+    backend, local_cpu_backend = make_backend(loop, 2, extra, connector)
+
+    memory_obj = local_cpu_backend.allocate(torch.Size([10, 10]), torch.float32)
+    future = backend.submit_put_task(make_key(2), memory_obj)
+    if future is not None:
+        future.result()
+    backend.batched_submit_put_task([make_key(2)], [memory_obj])
+
+    assert connector.storage == {}
