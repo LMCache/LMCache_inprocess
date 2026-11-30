@@ -21,7 +21,7 @@ import torch
 
 # First Party
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_management import MemoryObj
 
 if TYPE_CHECKING:
