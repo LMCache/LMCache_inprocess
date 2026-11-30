@@ -349,7 +349,7 @@ Settings for sharing the KV store of an MLA model across prefill-context-paralle
      - Description
    * - pcp_shard_store
      - false
-     - When true, chunk ``i`` of a prompt is stored, looked up and loaded by rank ``i % world_size`` instead of by rank 0. Active only for MLA models with ``save_only_first_rank`` and more than one rank (vLLM tensor parallel size 1 with prefill context parallel). Splits ``max_local_cpu_size`` over the ranks of a node, runs a lookup server on every rank, and raises ``ValueError`` when combined with ``use_layerwise``, ``enable_async_loading``, ``enable_blending``, ``enable_kv_events``, ``enable_scheduler_bypass_lookup``, ``enable_pd``, ``enable_p2p`` or ``external_lookup_client``.
+     - When true, chunk ``i`` of a prompt is stored, looked up and loaded by rank ``i % world_size`` instead of by rank 0. Active only for MLA models with ``save_only_first_rank`` and more than one rank (vLLM tensor parallel size 1 with prefill context parallel). Splits ``max_local_cpu_size`` over the ranks of a node, runs a lookup server on every rank, and raises ``ValueError`` when combined with ``use_layerwise``, ``enable_async_loading``, ``enable_blending``, ``enable_kv_events``, ``enable_scheduler_bypass_lookup``, ``enable_pd``, ``enable_p2p``, ``external_lookup_client`` or ``maru_path``.
 
 Disk I/O Backend Configurations
 ---------------------------------

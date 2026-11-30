@@ -410,7 +410,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
 
             # PCP shard mode: every rank holds its own chunks, so the configured
             # size (a node's total) is split over the ranks on this node.
-            if save_only_first_rank and pcp_shard.shard_store_enabled(
+            if pcp_shard.shard_store_enabled(
                 config, metadata.use_mla, metadata.world_size
             ):
                 cpu_size = config.max_local_cpu_size / max(1, metadata.local_world_size)

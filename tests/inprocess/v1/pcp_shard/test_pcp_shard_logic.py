@@ -232,16 +232,8 @@ def test_shard_store_enabled_gates():
 
 
 def test_check_broadcast_group():
-    class Group:
-        def __init__(self, world, rank):
-            self.world_size, self.rank_in_group = world, rank
-
-        def broadcast(self, t, src):
-            return t
-
-    ps.check_broadcast_group(Group(8, 3).broadcast, 3, 8)
-    ps.check_broadcast_group(lambda t, s: t, 3, 8)  # plain function: trusted
-    with pytest.raises(ValueError):
-        ps.check_broadcast_group(Group(1, 0).broadcast, 3, 8)  # TP group of 1
-    with pytest.raises(ValueError):
-        ps.check_broadcast_group(Group(8, 2).broadcast, 3, 8)
+    ps.check_broadcast_group(group_size=8, group_rank=3, worker_id=3, world_size=8)
+    with pytest.raises(ValueError):  # a group of one rank, as vLLM's TP group
+        ps.check_broadcast_group(group_size=1, group_rank=0, worker_id=3, world_size=8)
+    with pytest.raises(ValueError):  # another position in the group
+        ps.check_broadcast_group(group_size=8, group_rank=2, worker_id=3, world_size=8)
