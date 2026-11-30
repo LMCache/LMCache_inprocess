@@ -189,6 +189,13 @@ def sc_full(rank, world):
     assert hit == n, (hit, per_rank)
     assert sum(len(v) for v in engine.lookup_pins["req-1"].values()) == len(owned)
 
+    # The scheduler may look the request up again before it loads: same
+    # answer, and the second set of pins is recorded so that lookup_unpin
+    # releases both (checked at the end: nothing stays pinned).
+    hit_again, _ = combined_lookup(engine, toks, "req-1")
+    assert hit_again == hit
+    assert sum(len(v) for v in engine.lookup_pins["req-1"].values()) == 2 * len(owned)
+
     ret = engine.retrieve(toks, torch.ones(n, dtype=torch.bool), req_id="req-1")
     assert bool(ret.all()), ret
     check_loaded(conn, 1, chunk_ranges(n))
