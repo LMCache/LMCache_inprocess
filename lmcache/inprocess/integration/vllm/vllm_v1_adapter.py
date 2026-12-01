@@ -189,10 +189,17 @@ class RequestTracker:
 
         mm_hashes, mm_positions = extract_mm_features(new_request, modify=True)
 
+        # vLLM >= 0.34 re-sends a request resumed after preemption as a new
+        # one, with the prompt plus the tokens generated so far in
+        # ``prefill_token_ids``.
+        token_ids = getattr(new_request, "prefill_token_ids", None)
+        if token_ids is None:
+            token_ids = new_request.prompt_token_ids
+
         return RequestTracker(
             req_id=new_request.req_id,
             prompt_len=len(new_request.prompt_token_ids),
-            token_ids=new_request.prompt_token_ids[:num_tokens_to_compute].copy(),
+            token_ids=token_ids[:num_tokens_to_compute].copy(),
             allocated_block_ids=unfolded_block_ids,
             num_saved_tokens=lmcache_cached_tokens,
             disagg_spec=disagg_spec,

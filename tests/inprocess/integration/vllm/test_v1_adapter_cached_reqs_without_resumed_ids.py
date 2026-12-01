@@ -1,20 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``build_connector_meta`` with vLLM's ``CachedRequestData`` as of v0.34.
+"""``build_connector_meta`` with each shape of vLLM's ``CachedRequestData``.
 
-vllm-project/vllm#63373 removed ``CachedRequestData.resumed_req_ids``: a
-request resumed after preemption is re-sent in full through
-``scheduled_new_reqs`` instead. The adapter used that field (or the older
-``resumed_from_preemption``) to tell whether a cached request was resumed and
-raised ``AttributeError`` when neither existed, which killed the engine core on
-the first step that scheduled a running request again.
-
-These tests feed ``build_connector_meta`` a running request in each of the
-three shapes and check that the tracker advances, and that the two older
-shapes still take the resumed path.
+NOTE: vLLM >= 0.34 has neither ``resumed_req_ids`` nor
+``resumed_from_preemption``: a cached request then advances its tracker and a
+resumed request arrives in ``scheduled_new_reqs``. The two older shapes still
+take the resumed path.
 """
 
 # Standard
 from types import SimpleNamespace
+from typing import Optional
 
 # Third Party
 import pytest
@@ -57,6 +52,7 @@ def _make_connector(
         REQ_ID: SimpleNamespace(num_computed_tokens=num_computed, all_token_ids=prompt)
     }
     connector.load_specs = {}
+    connector._requests_priority = {}
     connector._block_size = BLOCK_SIZE
     connector._lmcache_chunk_size = CHUNK_SIZE
     connector._discard_partial_chunks = True
@@ -66,10 +62,14 @@ def _make_connector(
     return connector, tracker
 
 
-def _scheduler_output(cached_reqs: SimpleNamespace, num_new_tokens: int):
+def _scheduler_output(
+    cached_reqs: SimpleNamespace,
+    num_new_tokens: int,
+    new_reqs: Optional[list[SimpleNamespace]] = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
         finished_req_ids=set(),
-        scheduled_new_reqs=[],
+        scheduled_new_reqs=new_reqs or [],
         scheduled_cached_reqs=cached_reqs,
         num_scheduled_tokens={REQ_ID: num_new_tokens},
     )
@@ -103,7 +103,7 @@ def test_cached_request_without_resumed_fields_is_not_resumed() -> None:
     ],
 )
 def test_older_cached_request_shapes_still_take_the_resumed_path(
-    resumed_fields: dict,
+    resumed_fields: dict[str, object],
 ) -> None:
     """vLLM < 0.34 reports a resumed request through the cached requests: the
     tracker restarts from the request's tokens and its new blocks."""
@@ -127,3 +127,84 @@ def test_older_cached_request_shapes_still_take_the_resumed_path(
 
     assert tracker.allocated_block_ids == [7, 8, 9, 10]
     assert tracker.token_ids == prompt[:16]
+
+
+def _no_cached_reqs() -> SimpleNamespace:
+    return SimpleNamespace(
+        req_ids=[],
+        new_token_ids=[],
+        new_block_ids=[],
+        num_computed_tokens=[],
+        num_output_tokens=[],
+    )
+
+
+def test_resumed_request_in_new_reqs_keeps_its_generated_tokens() -> None:
+    """vLLM >= 0.34 re-sends a request preempted during decode through
+    ``scheduled_new_reqs``, with the prompt and the generated tokens in
+    ``prefill_token_ids``."""
+    prompt = list(range(100, 116))
+    outputs = list(range(200, 208))
+    all_token_ids = prompt + outputs
+    connector, stale_tracker = _make_connector(prompt, num_computed=16)
+    vllm_request = connector._unfinished_requests[REQ_ID]
+    vllm_request.all_token_ids = all_token_ids
+    # LMCache holds the prompt; the 8 generated tokens are prefilled again.
+    connector.load_specs[REQ_ID] = LoadSpec(
+        vllm_cached_tokens=0, lmcache_cached_tokens=16, can_load=True
+    )
+    resumed = SimpleNamespace(
+        req_id=REQ_ID,
+        prompt_token_ids=prompt,
+        prefill_token_ids=all_token_ids,
+        mm_features=[],
+        sampling_params=None,
+        block_ids=([10, 11, 12, 13, 14, 15],),
+        num_computed_tokens=16,
+    )
+
+    meta = connector.build_connector_meta(
+        _scheduler_output(_no_cached_reqs(), 8, new_reqs=[resumed])
+    )
+
+    tracker = connector._request_trackers[REQ_ID]
+    assert tracker is not stale_tracker
+    assert tracker.prompt_len == 16
+    assert tracker.token_ids == all_token_ids
+    assert tracker.allocated_block_ids == [10, 11, 12, 13, 14, 15]
+    assert [r.token_ids for r in meta.requests] == [all_token_ids]
+
+    # The next step decodes one token: the tracker follows the request.
+    all_token_ids.append(208)
+    vllm_request.num_computed_tokens = 24
+    cached_reqs = SimpleNamespace(
+        req_ids=[REQ_ID],
+        new_token_ids=[[]],
+        new_block_ids=[([16],)],
+        num_computed_tokens=[24],
+        num_output_tokens=[9],
+    )
+    connector.build_connector_meta(_scheduler_output(cached_reqs, 1))
+
+    assert tracker.token_ids == prompt + outputs + [208]
+    assert tracker.allocated_block_ids == [10, 11, 12, 13, 14, 15, 16]
+
+
+def test_new_request_without_prefill_token_ids_uses_the_prompt() -> None:
+    """vLLM < 0.34: ``NewRequestData`` has no ``prefill_token_ids``."""
+    prompt = list(range(100, 116))
+    connector, _ = _make_connector(prompt, num_computed=0)
+    new_req = SimpleNamespace(
+        req_id=REQ_ID,
+        prompt_token_ids=prompt,
+        mm_features=[],
+        sampling_params=None,
+        block_ids=([0, 1],),
+        num_computed_tokens=0,
+    )
+
+    connector.build_connector_meta(
+        _scheduler_output(_no_cached_reqs(), 8, new_reqs=[new_req])
+    )
+
+    assert connector._request_trackers[REQ_ID].token_ids == prompt[:8]
