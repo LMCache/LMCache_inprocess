@@ -18,10 +18,12 @@ class ConnectorClientBase(Generic[NativeClientT]):
         self._client: NativeClientT = native_client
         self._fd = int(self._client.event_fd())  # type: ignore[attr-defined]
         self._closed = False
-        # Held across (submit, register) in the *_sync methods and while
-        # draining completions, so a completion is never drained before its
-        # future is registered.
-        self._submit_lock = threading.RLock()
+        # Held across (submit, register) in the *_sync methods, while draining
+        # completions and while closing, so a completion is never drained
+        # before its future is registered and no future is registered after
+        # the pending ones were failed. submit_* only enqueues the request, so
+        # the lock is never held for long.
+        self._submit_lock = threading.Lock()
         # Keepalive refs prevent buffers passed to native code from being
         # garbage-collected while C++ worker threads still hold raw pointers.
         self._pending: Dict[
@@ -89,6 +91,10 @@ class ConnectorClientBase(Generic[NativeClientT]):
             if not best_effort:
                 raise
 
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            raise RuntimeError("Client closed")
+
     def _register_future_async(
         self, op: str, future_id: int, keepalive: Tuple[Any, ...] = ()
     ) -> asyncio.Future:
@@ -116,6 +122,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
     async def batch_get(self, keys: list[str], bufs: list[memoryview]) -> None:
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
+        self._raise_if_closed()
         future_id = int(self._client.submit_batch_get(keys, bufs))  # type: ignore[attr-defined]
         fut = self._register_future_async("batch_get", future_id, (keys, tuple(bufs)))
         return await fut
@@ -123,11 +130,13 @@ class ConnectorClientBase(Generic[NativeClientT]):
     async def batch_set(self, keys: list[str], bufs: list[memoryview]) -> None:
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
+        self._raise_if_closed()
         future_id = int(self._client.submit_batch_set(keys, bufs))  # type: ignore[attr-defined]
         fut = self._register_future_async("batch_set", future_id, (keys, tuple(bufs)))
         return await fut
 
     async def batch_exists(self, keys: list[str]) -> list[bool]:
+        self._raise_if_closed()
         future_id = int(self._client.submit_batch_exists(keys))  # type: ignore[attr-defined]
         fut = self._register_future_async("batch_exists", future_id)
         return await fut
@@ -149,6 +158,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
         with self._submit_lock:
+            self._raise_if_closed()
             future_id = int(self._client.submit_batch_get(keys, bufs))  # type: ignore[attr-defined]
             fut = self._register_future_sync(
                 "batch_get", future_id, (keys, tuple(bufs))
@@ -159,6 +169,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
         with self._submit_lock:
+            self._raise_if_closed()
             future_id = int(self._client.submit_batch_set(keys, bufs))  # type: ignore[attr-defined]
             fut = self._register_future_sync(
                 "batch_set", future_id, (keys, tuple(bufs))
@@ -167,6 +178,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
 
     def batch_exists_sync(self, keys: list[str]) -> list[bool]:
         with self._submit_lock:
+            self._raise_if_closed()
             future_id = int(self._client.submit_batch_exists(keys))  # type: ignore[attr-defined]
             fut = self._register_future_sync("batch_exists", future_id)
         return fut.result()
@@ -175,7 +187,9 @@ class ConnectorClientBase(Generic[NativeClientT]):
         return self.batch_exists_sync(keys)
 
     def close(self) -> None:
-        if not self._closed:
+        with self._submit_lock:
+            if self._closed:
+                return
             self._shutdown_native(best_effort=True)
             self._fail_all(RuntimeError("Client closed"))
-            self._client.close()  # type: ignore[attr-defined]
+        self._client.close()  # type: ignore[attr-defined]
