@@ -22,9 +22,9 @@ import torch
 
 # First Party
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
-from lmcache.logging import init_logger
 from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.utils import (
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import (
     get_block_size,
     get_dtype,
     get_head_size,
