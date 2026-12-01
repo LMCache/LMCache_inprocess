@@ -1,17 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for the offload server's socket rank in ``VllmServiceFactory``.
+"""CPU-only tests that ``VllmServiceFactory`` keys the offload server socket by
+world rank.
 
-The offload server binds ``engine_<id>_service_offload_lmcache_rpc_port_<100 + rank>``.
-It used the tensor-parallel rank, which is 0 on every worker when the engine
-runs context parallelism with TP=1, so all workers bound the same ipc path. When
-two bound at the same moment one got ``ZMQError: Address already in use``, which
-failed ``LMCacheManager`` init for that worker (degraded mode: every lookup then
-waited for the lookup timeout).
-
-At most one real ``ZMQOffloadServer`` is started per test: closing several live
-servers in one process aborts libzmq (``Assertion failed: pfd.revents & POLLIN``),
-independently of this change. Tests that need one socket per worker record the
-path a server would bind, or bind those paths with plain zmq sockets.
+NOTE: start at most one real ``ZMQOffloadServer`` per test; closing several live
+servers in one process aborts libzmq.
 """
 
 # Standard
@@ -31,11 +23,13 @@ pytest.importorskip("vllm", reason="VllmServiceFactory imports vLLM")
 import vllm.distributed.parallel_state as ps  # noqa: E402
 
 # First Party
+from lmcache.inprocess.integration.vllm import (  # noqa: E402
+    vllm_service_factory as factory_mod,
+)
 from lmcache.inprocess.integration.vllm.vllm_service_factory import (  # noqa: E402
     VllmServiceFactory,
 )
 from lmcache.inprocess.v1.offload_server import zmq_server  # noqa: E402
-from lmcache.integration.vllm import vllm_service_factory as factory_mod  # noqa: E402
 
 NUM_WORKERS = 8
 ENGINE_ID = "test-engine"

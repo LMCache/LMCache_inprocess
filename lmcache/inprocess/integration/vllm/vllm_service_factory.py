@@ -10,6 +10,9 @@ keeping the LMCacheManager agnostic to the serving engine.
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional, Union
 
+# Third Party
+import zmq
+
 if TYPE_CHECKING:
     # Third Party
     from vllm.config import VllmConfig
@@ -285,6 +288,12 @@ class VllmServiceFactory(BaseServiceFactory):
         )
 
     def maybe_create_offload_server(self) -> Optional[ZMQOffloadServer]:
+        """Create the offload server of a worker.
+
+        Returns:
+            The offload server, or None for a non-worker role or when the
+            server could not bind its socket.
+        """
         # Only worker needs offload server
         if self.role != "worker":
             return None
@@ -297,24 +306,27 @@ class VllmServiceFactory(BaseServiceFactory):
 
         self._ensure_engine()
         assert self.lmcache_engine is not None
-        # The socket path is keyed by rank, so the rank must be unique among the
-        # engine's workers. The tensor-parallel rank is not: with context
-        # parallelism and TP=1 every worker has tp_rank 0, they all bind the same
-        # ipc path, and a simultaneous bind fails with EADDRINUSE. Use the
-        # worker's rank in the world group instead.
+        # The socket path must be unique per worker of the engine. The
+        # tensor-parallel rank is not under context parallelism, so use the
+        # rank in the world group.
         try:
             rank = get_world_group().rank_in_group
-        except Exception:
+        except AssertionError:
+            # The world group is not initialized.
             rank = get_tensor_model_parallel_rank()
-        # The offload server is optional: failing to start it must not fail the
+            logger.warning(
+                "World group is not initialized, keying the offload server "
+                "socket by tensor-parallel rank %d",
+                rank,
+            )
+        # The offload server is optional: a bind failure must not fail the
         # whole LMCacheManager (which would put the worker in degraded mode).
         try:
             return ZMQOffloadServer(self.lmcache_engine, rank)
-        except Exception as e:
-            logger.error(
-                "Offload server for rank %s could not start, continuing without it: %s",
+        except zmq.ZMQError:
+            logger.exception(
+                "Offload server for rank %d could not start, continuing without it",
                 rank,
-                e,
             )
             return None
 
