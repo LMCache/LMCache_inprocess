@@ -53,12 +53,12 @@ import pytest  # noqa: E402
 import torch  # noqa: E402
 
 # First Party
+from lmcache.inprocess.utils import CacheEngineKey  # noqa: E402
 from lmcache.inprocess.v1.config import LMCacheEngineConfig  # noqa: E402
 from lmcache.inprocess.v1.metadata import LMCacheMetadata  # noqa: E402
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (  # noqa: E402
     LocalCPUBackend,
 )
-from lmcache.utils import CacheEngineKey  # noqa: E402
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 
 
@@ -131,7 +131,7 @@ def create_test_key(key_id: int = 0) -> CacheEngineKey:
 def async_loop():
     loop = asyncio.new_event_loop()
     # First Party
-    from lmcache.utils import start_loop_in_thread_with_exceptions
+    from lmcache.v1.distributed.utils import start_loop_in_thread_with_exceptions
 
     thread = threading.Thread(
         target=start_loop_in_thread_with_exceptions,
