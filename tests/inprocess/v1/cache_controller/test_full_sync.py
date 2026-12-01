@@ -466,6 +466,28 @@ class TestFullSyncBeforeStorageInit:
         assert worker._get_full_sync_sender() is None
 
     def test_command_skips_without_sender(self):
-        worker = SimpleNamespace(_get_full_sync_sender=lambda: None)
+        calls = []
+        worker = SimpleNamespace(_get_full_sync_sender=lambda: calls.append(1))
 
+        # No running event loop here: starting a sync would raise.
         FullSyncCommand(reason="worker_re_registered").execute(worker)
+
+        assert calls == [1]
+
+    def test_tracker_does_not_wait_for_a_worker_that_skipped(self):
+        tracker, reg = H.create_tracker()
+        H.reg_worker(reg, "i1", 0)
+        H.reg_worker(reg, "i1", 1)
+        tracker.start_sync("i1", 1, "s1", 100, 5)
+
+        # Worker 0 skipped its command and never reports: it is asked again
+        # while need_full_sync_all is set ...
+        assert tracker.should_request_full_sync("i1", 0) == (
+            True,
+            "controller_restart",
+        )
+        # ... and does not hold back freeze exit once worker 1 completes.
+        assert tracker.can_exit_freeze() is False
+        tracker.complete_sync("i1", 1, "s1", 100)
+        assert tracker.can_exit_freeze() is True
+        assert tracker.should_request_full_sync("i1", 0) == (False, None)

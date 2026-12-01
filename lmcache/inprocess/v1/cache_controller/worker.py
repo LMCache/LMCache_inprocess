@@ -337,7 +337,7 @@ class LMCacheWorker:
             logger.error("Error closing req socket: %s", e)
         self._create_req_socket()
 
-    def _get_full_sync_sender(self):
+    def _get_full_sync_sender(self) -> Optional[FullSyncSender]:
         """Lazy initialization of FullSyncSender.
 
         Returns None until the engine has created its storage manager, which
