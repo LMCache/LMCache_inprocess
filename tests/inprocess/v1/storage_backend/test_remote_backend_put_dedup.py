@@ -56,6 +56,10 @@ class WriteConnector(RemoteConnector):
     async def close(self):
         pass
 
+    def remove_sync(self, key) -> bool:
+        self.stored.discard(key)
+        return True
+
     async def _write(self, keys, memory_objs):
         self.writes.append(list(keys))
         self.write_started.set()
@@ -213,30 +217,92 @@ def test_only_new_chunks_of_a_batch_are_written(async_loop):
     assert env.connector.writes == [env.keys[:2], env.keys[2:]]
 
 
-def test_chunk_missing_in_the_remote_store_is_written_again(async_loop):
+def test_chunks_missing_in_the_remote_store_are_written_again(async_loop):
     env = Env(async_loop, TTL)
     env.put()
 
-    # The remote store evicts the second chunk; the next lookup notices.
-    env.connector.stored.discard(env.keys[1])
+    # The remote store evicts two chunks. A lookup stops at the first one.
+    env.connector.stored.difference_update(env.keys[1:])
     num_hit = asyncio.run_coroutine_threadsafe(
         env.backend.batched_async_contains("lookup", env.keys), async_loop
     ).result(timeout=10)
     assert num_hit == 1
     env.put()
 
-    assert env.connector.writes == [env.keys, [env.keys[1]]]
+    assert env.connector.writes == [env.keys, env.keys[1:]]
 
 
 def test_sync_lookup_miss_also_allows_the_write(async_loop):
     env = Env(async_loop, TTL)
     env.put()
 
+    env.connector.stored.difference_update(env.keys[1:])
+    assert env.backend.batched_contains(env.keys) == 1
+    env.put()
+
+    assert env.connector.writes == [env.keys, env.keys[1:]]
+
+
+def test_per_key_lookup_miss_also_allows_the_write(async_loop):
+    env = Env(async_loop, TTL)
+    env.put()
+
+    env.connector.stored.difference_update(env.keys[1:])
+    with patch.object(env.connector, "support_batched_contains", return_value=False):
+        assert env.backend.batched_contains(env.keys) == 1
+    env.put()
+
+    assert env.connector.writes == [env.keys, env.keys[1:]]
+
+
+def test_single_key_lookup_miss_allows_the_write(async_loop):
+    env = Env(async_loop, TTL)
+    env.put()
+
     env.connector.stored.discard(env.keys[0])
-    assert env.backend.batched_contains(env.keys) == 0
+    assert not env.backend.contains(env.keys[0])
     env.put()
 
     assert env.connector.writes == [env.keys, [env.keys[0]]]
+
+
+def test_lookup_miss_keeps_a_write_that_finished_during_the_lookup(async_loop):
+    env = Env(async_loop, TTL)
+
+    def miss_then_write(keys) -> int:
+        # The remote store answers before the write reaches it; the answer is
+        # handled after the write has finished.
+        env.put()
+        return 0
+
+    with patch.object(env.connector, "batched_contains", side_effect=miss_then_write):
+        assert env.backend.batched_contains(env.keys) == 0
+    env.put()
+
+    assert env.connector.writes == [env.keys]
+
+
+def test_removed_chunk_is_written_again(async_loop):
+    env = Env(async_loop, TTL)
+    env.put()
+
+    assert env.backend.remove(env.keys[0])
+    env.put()
+
+    assert env.connector.writes == [env.keys, [env.keys[0]]]
+
+
+def test_chunk_missing_at_read_is_written_again(async_loop):
+    env = Env(async_loop, TTL)
+    env.put()
+
+    # The remote store evicts the chunks after a lookup reported them.
+    env.connector.stored.difference_update(env.keys[:2])
+    assert env.backend.get_blocking(env.keys[0]) is None
+    assert env.backend.batched_get_blocking(env.keys[1:2]) == [None]
+    env.put()
+
+    assert env.connector.writes == [env.keys, env.keys[:2]]
 
 
 def test_failed_write_is_retried(async_loop):
@@ -263,6 +329,41 @@ def test_failed_serialization_does_not_block_later_writes(async_loop):
 
     assert env.connector.writes == [env.keys]
     assert [memory_obj.get_ref_count() for memory_obj in env.memory_objs] == [1, 1, 1]
+
+
+def test_failed_submission_does_not_block_later_writes(async_loop):
+    env = Env(async_loop, TTL)
+
+    def refuse(coro, loop):
+        coro.close()
+        raise RuntimeError("loop is closed")
+
+    with patch.object(
+        remote_backend_module.asyncio, "run_coroutine_threadsafe", side_effect=refuse
+    ):
+        with pytest.raises(RuntimeError):
+            env.put(wait=False)
+    assert not env.backend.put_tasks
+    env.put()
+
+    assert env.connector.writes == [env.keys]
+
+
+def test_remembered_writes_are_ordered_and_expire(async_loop):
+    env = Env(async_loop, TTL)
+    now = remote_backend_module.time.monotonic()
+
+    env.put()
+    # Last chunk first: the size bound drops a suffix before its prefix.
+    assert list(env.backend._recent_puts) == env.keys[::-1]
+
+    other = dumb_cache_engine_key(100)
+    with patch.object(
+        remote_backend_module.time, "monotonic", return_value=now + TTL + 60
+    ):
+        env.backend.batched_submit_put_task([other], env.memory_objs[:1])
+        env.wait_idle()
+    assert list(env.backend._recent_puts) == [other]
 
 
 def test_single_put_honours_the_ttl(async_loop):
