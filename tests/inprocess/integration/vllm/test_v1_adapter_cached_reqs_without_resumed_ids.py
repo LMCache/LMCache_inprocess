@@ -190,6 +190,40 @@ def test_resumed_request_in_new_reqs_keeps_its_generated_tokens() -> None:
     assert tracker.allocated_block_ids == [10, 11, 12, 13, 14, 15, 16]
 
 
+@pytest.mark.parametrize("save_decode_cache", [False, True])
+def test_resumed_request_saves_generated_tokens_only_with_save_decode_cache(
+    save_decode_cache: bool,
+) -> None:
+    prompt = list(range(100, 116))
+    all_token_ids = prompt + list(range(200, 208))
+    connector, _ = _make_connector(prompt, num_computed=16)
+    connector.config.save_decode_cache = save_decode_cache
+    connector._unfinished_requests[REQ_ID].all_token_ids = all_token_ids
+    connector.load_specs[REQ_ID] = LoadSpec(
+        vllm_cached_tokens=0, lmcache_cached_tokens=16, can_load=True
+    )
+    resumed = SimpleNamespace(
+        req_id=REQ_ID,
+        prompt_token_ids=prompt,
+        prefill_token_ids=all_token_ids,
+        mm_features=[],
+        sampling_params=None,
+        block_ids=([10, 11, 12, 13, 14, 15],),
+        num_computed_tokens=16,
+    )
+
+    meta = connector.build_connector_meta(
+        _scheduler_output(_no_cached_reqs(), 8, new_reqs=[resumed])
+    )
+
+    tracker = connector._request_trackers[REQ_ID]
+    assert tracker.is_decode_phase
+    (req_meta,) = meta.requests
+    assert req_meta.save_spec is not None
+    assert req_meta.save_spec.can_save is save_decode_cache
+    assert tracker.num_saved_tokens == (24 if save_decode_cache else 16)
+
+
 def test_new_request_without_prefill_token_ids_uses_the_prompt() -> None:
     """vLLM < 0.34: ``NewRequestData`` has no ``prefill_token_ids``."""
     prompt = list(range(100, 116))
@@ -207,4 +241,6 @@ def test_new_request_without_prefill_token_ids_uses_the_prompt() -> None:
         _scheduler_output(_no_cached_reqs(), 8, new_reqs=[new_req])
     )
 
-    assert connector._request_trackers[REQ_ID].token_ids == prompt[:8]
+    tracker = connector._request_trackers[REQ_ID]
+    assert tracker.token_ids == prompt[:8]
+    assert not tracker.is_decode_phase

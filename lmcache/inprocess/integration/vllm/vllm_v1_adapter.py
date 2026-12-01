@@ -196,7 +196,7 @@ class RequestTracker:
         if token_ids is None:
             token_ids = new_request.prompt_token_ids
 
-        return RequestTracker(
+        tracker = RequestTracker(
             req_id=new_request.req_id,
             prompt_len=len(new_request.prompt_token_ids),
             token_ids=token_ids[:num_tokens_to_compute].copy(),
@@ -209,6 +209,10 @@ class RequestTracker:
             request_configs=request_configs,
             num_lmcache_cached_tokens=lmcache_cached_tokens,
         )
+        # A resumed request that prefills generated tokens is past its prompt:
+        # keep it in decode phase, as it was before preemption.
+        tracker.is_decode_phase = len(tracker.token_ids) > tracker.prompt_len
+        return tracker
 
     def update(
         self,
