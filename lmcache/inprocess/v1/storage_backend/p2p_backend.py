@@ -13,6 +13,7 @@ import zmq.asyncio
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
+from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import (
     BatchedP2PLookupMsg,
     BatchedP2PLookupRetMsg,
@@ -38,8 +39,7 @@ from lmcache.inprocess.v1.transfer_channel.transfer_utils import (
     P2PInitSideMsg,
     P2PInitSideRetMsg,
 )
-from lmcache.logging import init_logger
-from lmcache.utils import CacheEngineKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,

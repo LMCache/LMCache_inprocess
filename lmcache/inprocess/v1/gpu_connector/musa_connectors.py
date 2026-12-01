@@ -11,10 +11,10 @@ from lmcache.inprocess.v1.gpu_connector.gpu_connectors import (
     GPUConnectorInterface,
     VLLMPagedMemGPUConnectorV2,
 )
-from lmcache.logging import init_logger
 from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.kv_format import get_spec_class
-from lmcache.v1.gpu_connector.utils import (
+from lmcache.v1.common.kv_format import get_spec_class
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import (
     DiscoverableKVCache,
     LayoutHints,
     _get_head_size_view,
