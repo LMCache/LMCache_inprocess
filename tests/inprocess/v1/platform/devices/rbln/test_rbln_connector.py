@@ -8,9 +8,8 @@ latent cache ``[num_blocks, block_size, head_size]``.
 """
 
 # Standard
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock
-import sys
 
 # Third Party
 import pytest
@@ -18,6 +17,7 @@ import torch
 
 # First Party
 from lmcache.inprocess.v1 import gpu_connector
+from lmcache.inprocess.v1.gpu_connector import rbln_connector
 from lmcache.inprocess.v1.gpu_connector.rbln_connector import RBLNConnector
 from lmcache.utils import EngineType
 
@@ -288,29 +288,31 @@ def test_batched_moves_slot_mapping_to_host_once(batched: str) -> None:
 
 
 @pytest.fixture
-def fake_torch_rbln(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-    """Stand-in for ``torch_rbln.memory``; records the layout bindings."""
-    memory = MagicMock()
-    package = ModuleType("torch_rbln")
-    package.memory = memory  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "torch_rbln", package)
-    monkeypatch.setitem(sys.modules, "torch_rbln.memory", memory)
-    return memory
+def layout_binding(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Stand-in for ``torch_rbln.memory.set_device_layout_like``."""
+    binding = MagicMock()
+    monkeypatch.setattr(rbln_connector, "set_device_layout_like", binding)
+    return binding
+
+
+def _host_upload_connector(use_mla: bool, kv_caches: list[torch.Tensor]):
+    connector = RBLNConnector.from_metadata(_metadata(use_mla))
+    connector.register_kv_caches(kv_caches)
+    # CPU CI has one real device. Giving the registered device an explicit
+    # index makes host chunks (``cpu``) count as off-device, as on an NPU.
+    connector._device = torch.device("cpu", 0)
+    return connector
 
 
 @pytest.mark.parametrize("use_mla", [False, True])
-def test_host_chunks_go_through_reused_staging(
-    use_mla: bool, fake_torch_rbln: MagicMock
+def test_host_chunks_upload_through_reused_staging(
+    use_mla: bool, layout_binding: MagicMock
 ) -> None:
-    """A host chunk bound for device caches is uploaded into one staging
-    buffer, laid out like the caches outside MLA and reused across chunk
-    sizes; MLA host chunks skip it."""
+    """Host chunks reach the caches intact. Outside MLA they go through one
+    staging buffer, sized for the largest chunk and bound to the cache layout
+    once; MLA host chunks need no layout binding."""
     kv_caches = _kv_caches(use_mla)
-    connector = RBLNConnector.from_metadata(_metadata(use_mla))
-    connector.register_kv_caches(kv_caches)
-    # CPU stands in for the device; an explicit index makes host chunks
-    # (``cpu``) differ from it.
-    connector._device = torch.device("cpu", 0)
+    connector = _host_upload_connector(use_mla, kv_caches)
 
     written = {}
     for num_tokens, first_slot in ((2 * BLOCK_SIZE, 0), (5, 2 * BLOCK_SIZE + 3)):
@@ -331,11 +333,57 @@ def test_host_chunks_go_through_reused_staging(
         assert torch.equal(read.tensor, chunk)
 
     if use_mla:
-        assert connector._staging is None
-        fake_torch_rbln.set_device_layout_like.assert_not_called()
+        layout_binding.assert_not_called()
     else:
-        # Allocated once, for the larger first chunk, bound like cache 0.
-        assert connector._staging is not None
-        assert connector._staging.numel() == connector.get_shape(2 * BLOCK_SIZE).numel()
-        fake_torch_rbln.set_device_layout_like.assert_called_once()
-        assert fake_torch_rbln.set_device_layout_like.call_args.args[1] is kv_caches[0]
+        layout_binding.assert_called_once()
+        staging, layout_ref = layout_binding.call_args.args
+        assert staging.numel() == connector.get_shape(2 * BLOCK_SIZE).numel()
+        assert layout_ref is kv_caches[0]
+
+
+def test_host_upload_needs_torch_rbln(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rbln_connector, "set_device_layout_like", None)
+    kv_caches = _kv_caches()
+    connector = _host_upload_connector(False, kv_caches)
+    chunk = _chunk(torch.zeros(connector.get_shape(BLOCK_SIZE), dtype=torch.float16))
+    with pytest.raises(RuntimeError, match="torch-rbln"):
+        connector.to_gpu(
+            chunk,
+            0,
+            BLOCK_SIZE,
+            slot_mapping=torch.arange(BLOCK_SIZE),
+            kvcaches=kv_caches,
+        )
+
+
+@pytest.mark.parametrize("use_mla", [False, True])
+@pytest.mark.parametrize("vllm_cached", [0, 3, BLOCK_SIZE + 5, 2 * BLOCK_SIZE])
+def test_to_gpu_skips_vllm_cached_prefix(use_mla: bool, vllm_cached: int) -> None:
+    """Tokens vLLM's prefix cache already holds are not written: other
+    requests may be reading those blocks."""
+    sentinel = 7.0
+    kv_caches = _kv_caches(use_mla, fill=sentinel)
+    connector = RBLNConnector.from_metadata(_metadata(use_mla))
+    start, end = BLOCK_SIZE, 3 * BLOCK_SIZE  # the chunk's tokens
+    slot_mapping = torch.arange(4 * BLOCK_SIZE)
+    chunk = torch.randn(connector.get_shape(end - start), dtype=torch.float16)
+
+    connector.to_gpu(
+        _chunk(chunk.clone()),
+        start,
+        end,
+        slot_mapping=slot_mapping,
+        kvcaches=kv_caches,
+        vllm_cached_tokens=start + vllm_cached,
+    )
+
+    read = _chunk(torch.zeros_like(chunk))
+    connector.from_gpu(read, start, end, slot_mapping=slot_mapping)
+    assert torch.all(read.tensor[..., :vllm_cached, :] == sentinel)
+    assert torch.equal(read.tensor[..., vllm_cached:, :], chunk[..., vllm_cached:, :])
+
+
+def test_batched_to_gpu_rejects_layerwise_form() -> None:
+    connector = RBLNConnector.from_metadata(_metadata())
+    with pytest.raises(ValueError, match="layerwise"):
+        connector.batched_to_gpu()
