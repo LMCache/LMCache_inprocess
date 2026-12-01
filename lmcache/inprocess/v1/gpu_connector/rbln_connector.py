@@ -39,11 +39,18 @@ def as_kv_first(kv_cache: torch.Tensor) -> torch.Tensor:
 
     vLLM-RBLN allocates it blocks-first (``[NB, 2, ...]``) by default and
     K/V-first on rbln_triton_ops; the transpose is stride-only. Other caches
-    are returned unchanged. A two-block cache reads as K/V-first.
+    are returned unchanged. A two-block cache (``[2, 2, ...]``) fits both
+    layouts; :meth:`RBLNConnector.register_kv_caches` rejects it.
     """
     if kv_cache.ndim == 6 and kv_cache.shape[1] == 2 and kv_cache.shape[0] != 2:
         return kv_cache.transpose(0, 1)
     return kv_cache
+
+
+def _is_ambiguous_layout(kv_cache: torch.Tensor) -> bool:
+    """A 6-D cache whose first two axes are both 2 is K/V-first or
+    blocks-first with two blocks, and the tensor cannot tell which."""
+    return kv_cache.ndim == 6 and kv_cache.shape[0] == 2 and kv_cache.shape[1] == 2
 
 
 def slot_runs(slots: list[int], block_size: int) -> list[Run]:
@@ -124,6 +131,15 @@ class RBLNConnector(GPUConnectorInterface):
 
     @override
     def get_shape(self, num_tokens: int) -> torch.Size:
+        """Shape of a chunk of ``num_tokens`` tokens.
+
+        Args:
+            num_tokens: Tokens in the chunk.
+
+        Returns:
+            torch.Size: ``[2, L, H, num_tokens, D]``, or
+            ``[1, L, 1, num_tokens, D]`` under MLA.
+        """
         return torch.Size(
             [self.kv_dim, self.num_layers, self.num_kv_heads, num_tokens, self.head_dim]
         )
@@ -133,22 +149,47 @@ class RBLNConnector(GPUConnectorInterface):
     # ------------------------------------------------------------------
 
     def register_kv_caches(self, kv_caches: Sequence[torch.Tensor]) -> None:
-        """Register vLLM's caches in layer order: 6-D (either layout, see
-        :func:`as_kv_first`), or 3-D under MLA."""
+        """Register vLLM's caches, replacing any registered before.
+
+        Args:
+            kv_caches: One cache per layer, in layer order, all on one device:
+                6-D ``[2, NB, NH, 1, BS, HD]`` or blocks-first
+                ``[NB, 2, NH, 1, BS, HD]`` (see :func:`as_kv_first`), or 3-D
+                ``[NB, BS, HD]`` under MLA.
+
+        Raises:
+            ValueError: If the number of caches is not ``num_layers``, a cache
+                has another rank, dtype, head count, head size or a non-1
+                singleton axis, a 6-D cache is ``[2, 2, ...]`` (two blocks:
+                the layout is ambiguous), or the caches span devices.
+        """
         if len(kv_caches) != self.num_layers:
             raise ValueError(
                 f"Expected {self.num_layers} KV caches, got {len(kv_caches)}"
             )
         expected_ndim = 3 if self.use_mla else 6
+        layout = "[NB, BS, HS]" if self.use_mla else "[2, NB, NH, 1, BS, HS]"
+        device = kv_caches[0].device
+        for i, kv in enumerate(kv_caches):
+            if kv.device != device:
+                raise ValueError(
+                    f"KV cache {i} is on {kv.device}, KV cache 0 on {device}"
+                )
+            if not self.use_mla and _is_ambiguous_layout(kv):
+                raise ValueError(
+                    f"KV cache {i} is {tuple(kv.shape)}: with two blocks the "
+                    "K/V-first and blocks-first layouts cannot be told apart; "
+                    "allocate more KV cache blocks"
+                )
         kv_first = [as_kv_first(kv) for kv in kv_caches]
         for i, kv in enumerate(kv_first):
-            heads = 1 if self.use_mla else kv.shape[2]
+            heads = 1 if self.use_mla or kv.ndim != 6 else kv.shape[2]
             if (
                 kv.ndim != expected_ndim
                 or kv.dtype != self.dtype
                 or (heads, kv.shape[-1]) != (self.num_kv_heads, self.head_dim)
+                or (not self.use_mla and kv.shape[3] != 1)
             ):
-                layout = "[NB, BS, HS]" if self.use_mla else "[2, NB, NH, 1, BS, HS]"
                 raise ValueError(
                     f"KV cache {i} is {tuple(kv_caches[i].shape)} {kv.dtype}; "
                     f"expected {layout} {self.dtype} with "
@@ -157,7 +198,9 @@ class RBLNConnector(GPUConnectorInterface):
         self.block_size = kv_first[0].shape[1 if self.use_mla else 4]
         self._kv_caches = kv_first
         self._layout_ref = kv_caches[0]
-        self._device = kv_caches[0].device
+        self._device = device
+        # Any staging buffer is laid out like the previous caches.
+        self._staging = None
         logger.info(
             "Registered %d KV caches on %s, allocated shape=%s, block_size=%d, "
             "dtype=%s",
@@ -169,15 +212,17 @@ class RBLNConnector(GPUConnectorInterface):
         )
 
     def _ensure_ready(self, op: str, kvcaches: Sequence[torch.Tensor] | None) -> None:
-        """Register the engine's layer-ordered ``kvcaches`` on first use: the
-        vLLM adapter passes them to each transfer."""
-        if self._kv_caches:
+        """Register the engine's layer-ordered ``kvcaches``: the vLLM adapter
+        passes them to each transfer. They are registered again when they are
+        not the registered tensors (vLLM reallocated its caches)."""
+        if kvcaches:
+            if kvcaches[0] is not self._layout_ref:
+                self.register_kv_caches(list(kvcaches))
             return
-        if not kvcaches:
+        if not self._kv_caches:
             raise RuntimeError(
                 f"{op}: KV caches not registered — call register_kv_caches first"
             )
-        self.register_kv_caches(list(kvcaches))
 
     # ------------------------------------------------------------------
     # Copies
@@ -204,8 +249,14 @@ class RBLNConnector(GPUConnectorInterface):
 
     def _runs(self, slots: torch.Tensor) -> list[Run]:
         """:func:`slot_runs` of a chunk's slots, skipping the per-token walk
-        when the chunk is whole blocks (the common case)."""
-        assert self.block_size is not None
+        when the chunk is whole blocks (the common case).
+
+        Args:
+            slots: 1-D integer tensor ``[num_tokens]`` of the chunk's global
+                slots (``block * block_size + offset``), on any device.
+        """
+        if self.block_size is None:
+            raise RuntimeError("RBLN KV transfer before the KV caches registered")
         bs = self.block_size
         slots = slots.cpu()
         if (slots < 0).any():
@@ -253,10 +304,20 @@ class RBLNConnector(GPUConnectorInterface):
         return torch.cat(pieces, dim=3) if len(pieces) > 1 else pieces[0]
 
     def _chunk(self, memory_obj: MemoryObj, num_tokens: int) -> torch.Tensor:
-        """``memory_obj``'s tensor viewed as a head-major chunk."""
+        """``memory_obj``'s tensor viewed as a head-major chunk. A view, never
+        a copy, so writes reach ``memory_obj``."""
         if memory_obj.tensor is None:
             raise ValueError("RBLN KV transfer needs a memory object with a tensor")
-        return memory_obj.tensor.reshape(self.get_shape(num_tokens))
+        return memory_obj.tensor.view(self.get_shape(num_tokens))
+
+    @staticmethod
+    def _host_slot_mapping(kwargs: dict) -> dict:
+        """``kwargs`` with ``slot_mapping`` moved to the host once, so the
+        per-chunk slices in a batch do not each sync the device."""
+        slot_mapping = kwargs.get("slot_mapping")
+        if slot_mapping is None or slot_mapping.device.type == "cpu":
+            return kwargs
+        return {**kwargs, "slot_mapping": slot_mapping.cpu()}
 
     # ------------------------------------------------------------------
     # Transfers
@@ -264,8 +325,27 @@ class RBLNConnector(GPUConnectorInterface):
 
     @override
     def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs) -> None:
-        """Copy the KV of tokens ``[start, end)`` into ``memory_obj`` (host or
-        device). Requires ``slot_mapping`` in ``kwargs``."""
+        """Copy the KV of tokens ``[start, end)`` from the caches into
+        ``memory_obj``.
+
+        Args:
+            memory_obj: Destination chunk, on the host or the device; its
+                tensor must be contiguous with ``get_shape(end - start)``
+                elements.
+            start: First token of the chunk in ``slot_mapping``.
+            end: Stop token of the chunk in ``slot_mapping``.
+            **kwargs: ``slot_mapping`` (required): 1-D integer tensor
+                ``[num_total_tokens]`` of global slots
+                (``block * block_size + offset``). ``kvcaches``: the
+                layer-ordered caches, in a layout
+                :meth:`register_kv_caches` takes; registered when they are
+                not the registered ones.
+
+        Raises:
+            ValueError: If ``slot_mapping`` is missing or has a negative slot,
+                ``memory_obj`` has no tensor, or ``kvcaches`` is rejected.
+            RuntimeError: If no caches are passed or registered.
+        """
         slot_mapping = kwargs.get("slot_mapping")
         if slot_mapping is None:
             raise ValueError("slot_mapping is required for RBLN D2H")
@@ -283,8 +363,22 @@ class RBLNConnector(GPUConnectorInterface):
 
     @override
     def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs) -> None:
-        """Copy the KV of tokens ``[start, end)`` from ``memory_obj`` (host or
-        device) into the caches. Requires ``slot_mapping`` in ``kwargs``."""
+        """Copy the KV of tokens ``[start, end)`` from ``memory_obj`` into the
+        caches.
+
+        Args:
+            memory_obj: Source chunk, on the host or the device; its tensor
+                must be contiguous with ``get_shape(end - start)`` elements.
+            start: First token of the chunk in ``slot_mapping``.
+            end: Stop token of the chunk in ``slot_mapping``.
+            **kwargs: ``slot_mapping`` and ``kvcaches``, as in
+                :meth:`from_gpu`.
+
+        Raises:
+            ValueError: If ``slot_mapping`` is missing or has a negative slot,
+                ``memory_obj`` has no tensor, or ``kvcaches`` is rejected.
+            RuntimeError: If no caches are passed or registered.
+        """
         slot_mapping = kwargs.get("slot_mapping")
         if slot_mapping is None:
             raise ValueError("slot_mapping is required for RBLN H2D")
@@ -311,6 +405,21 @@ class RBLNConnector(GPUConnectorInterface):
         ends: list[int],
         **kwargs,
     ) -> None:
+        """:meth:`from_gpu` for each ``(memory_obj, start, end)``.
+
+        Args:
+            memory_objs: One destination chunk per range.
+            starts: First token of each range.
+            ends: Stop token of each range.
+            **kwargs: As in :meth:`from_gpu`; ``slot_mapping`` is moved to the
+                host once for the whole batch.
+
+        Raises:
+            ValueError: As in :meth:`from_gpu`, or if the three lists differ
+                in length.
+            RuntimeError: As in :meth:`from_gpu`.
+        """
+        kwargs = self._host_slot_mapping(kwargs)
         for memory_obj, s, e in zip(memory_objs, starts, ends, strict=True):
             self.from_gpu(memory_obj, s, e, **kwargs)
 
@@ -322,7 +431,25 @@ class RBLNConnector(GPUConnectorInterface):
         ends: list[int] | None = None,
         **kwargs,
     ) -> None:
+        """:meth:`to_gpu` for each ``(memory_obj, start, end)``.
+
+        Does nothing when any of ``memory_objs``, ``starts`` or ``ends`` is
+        ``None`` (the interface defaults; the layerwise form is unsupported).
+
+        Args:
+            memory_objs: One source chunk per range.
+            starts: First token of each range.
+            ends: Stop token of each range.
+            **kwargs: As in :meth:`to_gpu`; ``slot_mapping`` is moved to the
+                host once for the whole batch.
+
+        Raises:
+            ValueError: As in :meth:`to_gpu`, or if the three lists differ in
+                length.
+            RuntimeError: As in :meth:`to_gpu`.
+        """
         if memory_objs is None or starts is None or ends is None:
             return
+        kwargs = self._host_slot_mapping(kwargs)
         for memory_obj, s, e in zip(memory_objs, starts, ends, strict=True):
             self.to_gpu(memory_obj, s, e, **kwargs)

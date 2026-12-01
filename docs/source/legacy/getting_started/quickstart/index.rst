@@ -59,6 +59,13 @@ The LMCache Standalone Starter allows you to run LMCacheEngine as a standalone s
 
 See :ref:`standalone_starter` for more details.
 
+Rebellions RBLN NPUs
+--------------------
+
+The in-process connector also runs on vLLM-RBLN, which serves models on Rebellions RBLN NPUs.
+
+See :ref:`rbln_quickstart` for more details.
+
 Detailed Examples
 -----------------
 
@@ -67,6 +74,7 @@ Detailed Examples
 
    offload_kv_cache
    share_kv_cache
-   disaggregated_prefill 
+   disaggregated_prefill
    multimodality
    standalone_starter
+   rbln
