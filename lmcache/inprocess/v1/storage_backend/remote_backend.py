@@ -29,20 +29,24 @@ from lmcache.v1.memory_management import MemoryObj
 logger = init_logger(__name__)
 
 
+def _per_rank_url(url: str, rank: int) -> str:
+    """Replace "{rank}" in a remote URL with a worker rank.
+
+    Lets each worker use its own remote instance, e.g.
+    ``resp://valkey-{rank}.ns.svc.cluster.local:6379``, when workers only read
+    and write their own chunks.
+
+    Args:
+        url: The configured remote URL.
+        rank: The rank whose chunks the worker reads and writes.
+
+    Returns:
+        The URL with every "{rank}" replaced; unchanged if it has none.
+    """
+    return url.replace("{rank}", str(rank))
+
+
 class RemoteBackend(StorageBackendInterface):
-    @staticmethod
-    def _per_rank_url(url: str, metadata: LMCacheMetadata) -> str:
-        """Replace "{rank}" in the remote URL with this worker's rank (0 if unset).
-
-        Lets each worker use its own remote instance, e.g.
-        ``resp://valkey-{rank}.ns.svc.cluster.local:6379``, when workers only read
-        and write their own chunks. A URL without "{rank}" is returned unchanged.
-        """
-        if "{rank}" in url:
-            rank = getattr(metadata, "worker_id", None)
-            return url.replace("{rank}", str(rank if rank is not None else 0))
-        return url
-
     def __init__(
         self,
         config: LMCacheEngineConfig,
@@ -58,6 +62,16 @@ class RemoteBackend(StorageBackendInterface):
 
         self.plugin_name = plugin_name
 
+        # Precompute MLA mode status
+        self._mla_worker_id_as0_mode = (
+            config.get_extra_config_value(
+                "remote_enable_mla_worker_id_as0", metadata.use_mla
+            )
+            and metadata.use_mla
+            and metadata.world_size > 1
+            and metadata.worker_id != 0
+        )
+
         # Determine if we're using legacy remote_url or new plugin-based approach
         if plugin_name is not None:
             # Using plugin-based approach
@@ -69,7 +83,16 @@ class RemoteBackend(StorageBackendInterface):
                 raise ValueError(
                     "remote_url must be provided when not using plugin_name"
                 )
-            self.remote_url = self._per_rank_url(config.remote_url, metadata)
+            rank = metadata.worker_id
+            if self._mla_worker_id_as0_mode and "{rank}" in config.remote_url:
+                # This worker does not put and reads the chunks of worker 0.
+                logger.warning(
+                    'remote_url has "{rank}" but remote_mla_worker_id_as_0 mode '
+                    "is on: worker %d uses the remote instance of worker 0",
+                    metadata.worker_id,
+                )
+                rank = 0
+            self.remote_url = _per_rank_url(config.remote_url, rank)
 
         self.local_cpu_backend = local_cpu_backend
 
@@ -89,19 +112,10 @@ class RemoteBackend(StorageBackendInterface):
             config.remote_serde, metadata, config
         )
 
-        # Precompute MLA mode status
-        self._mla_worker_id_as0_mode = (
-            config.get_extra_config_value(
-                "remote_enable_mla_worker_id_as0", metadata.use_mla
-            )
-            and metadata.use_mla
-            and metadata.world_size > 1
-            and metadata.worker_id != 0
-        )
         logger.info("metadata=%s", metadata)
         logger.info(
             "Connected to remote storage at %s, remote_mla_worker_id_as_0 mode: %s",
-            config.remote_url,
+            self.remote_url,
             self._mla_worker_id_as0_mode,
         )
 
@@ -158,7 +172,7 @@ class RemoteBackend(StorageBackendInterface):
                     raise ValueError(
                         "remote_url must be provided when not using plugin_name"
                     )
-                url = self._per_rank_url(self.config.remote_url, self.metadata)
+                url = self.remote_url
 
             self.connection = CreateConnector(
                 url,
