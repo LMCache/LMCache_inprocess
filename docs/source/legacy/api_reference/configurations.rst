@@ -374,7 +374,7 @@ Settings for the remote backend (``remote_url``). These configurations are speci
      - Description
    * - remote_put_dedup_ttl_secs
      - 0
-     - Do not write a chunk to the remote store again while a write of the same chunk is in flight, or within this many seconds of a successful one. A lookup that finds the chunk missing in the remote store clears the record, so the chunk is written again. Set it below the remote store's own expiry. 0 disables it.
+     - Do not write a chunk to the remote store again while a write of the same chunk is in flight, or within this many seconds of a successful one. A lookup that misses in the remote store clears the record of the first missing chunk and of every chunk after it, so they are written again; so does a blocking read that finds the chunk missing, and a remove. A chunk the remote store evicted is therefore not written again until one of these notices it. Set it below the remote store's own expiry. 0 disables it.
 
 Nixl (as a storage backend) Configurations
 ------------------------------------------
