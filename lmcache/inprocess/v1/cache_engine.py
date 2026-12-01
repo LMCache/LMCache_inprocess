@@ -885,12 +885,13 @@ class LMCacheEngine:
                             ret_mask,
                         )
 
-                    # if self.gpu_connector has load_stream, self.broadcast_stream is equals
-                    # to self.gpu_connector.load_stream, the broadcast and to_gpu operation
-                    # will execute sequentially within the stream.
-                    # if self.gpu_connector does not have load_stream, self.broadcast_stream
-                    # is created by torch_dev.Stream(), we need to synchronize broadcast
-                    # operation, and then process to_cpu operation.
+                    # if self.gpu_connector has load_stream, self.broadcast_stream is
+                    # equals to self.gpu_connector.load_stream, the broadcast and to_gpu
+                    # operation will execute sequentially within the stream.
+                    # if self.gpu_connector does not have load_stream,
+                    # self.broadcast_stream is created by torch_dev.Stream(), we need
+                    # to synchronize broadcast operation, and then process to_cpu
+                    # operation.
                     if not hasattr(self.gpu_connector, "load_stream"):
                         self.broadcast_stream.synchronize()
 

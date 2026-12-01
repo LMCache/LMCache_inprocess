@@ -100,7 +100,8 @@ def make_engine(event_manager: EventManager) -> LMCacheEngine:
     engine._health_monitor = None
     engine.gpu_connector = MagicMock()
     engine.stats_monitor = MagicMock()
-    engine.stats_monitor.on_retrieve_request.return_value.time_to_retrieve.return_value = 0.0
+    retrieve_stats = engine.stats_monitor.on_retrieve_request.return_value
+    retrieve_stats.time_to_retrieve.return_value = 0.0
     engine.token_database = SimpleNamespace(
         process_tokens=lambda tokens, mask, request_configs: [
             (i * CHUNK, (i + 1) * CHUNK, key(i)) for i in range(len(tokens) // CHUNK)
