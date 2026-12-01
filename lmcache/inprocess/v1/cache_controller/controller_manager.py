@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from typing import Optional, Union
+from typing import Any, Coroutine, Optional, Union
 import asyncio
 import json
 import threading
@@ -340,7 +340,7 @@ class LMCacheControllerManager:
             logger.error("Error checking socket pending status: %s", e)
             return 0
 
-    async def handle_batched_push_request(self, socket) -> Optional[MsgBase]:
+    async def handle_batched_push_request(self, socket) -> None:
         """Receive and dispatch messages on the PULL socket until cancelled.
 
         Each frame is decoded (JSON or MessagePack) and dispatched on its own:
@@ -353,8 +353,10 @@ class LMCacheControllerManager:
         Args:
             socket: The bound ZMQ PULL socket to receive from.
 
-        Returns:
-            Never returns normally; the loop runs until the task is cancelled.
+        Raises:
+            asyncio.CancelledError: When the task is cancelled, which is the
+                only way the loop ends normally.
+            zmq.ZMQError: If receiving from the socket fails.
         """
         while True:
             parts = await socket.recv_multipart()
@@ -374,6 +376,7 @@ class LMCacheControllerManager:
                     except (
                         json.JSONDecodeError,
                         UnicodeDecodeError,
+                        RecursionError,
                         msgspec.DecodeError,
                         msgspec.ValidationError,
                     ) as e:
@@ -404,6 +407,24 @@ class LMCacheControllerManager:
                         logger.exception(
                             "Error handling PULL message %s", type(msg).__name__
                         )
+
+    async def _reply_error(self, socket, identity: Optional[bytes], error: str) -> None:
+        """Reply to a ROUTER request with an ErrorMsg.
+
+        Args:
+            socket: The ROUTER socket the request came from.
+            identity: The identity frame of the request, None if the request
+                had none (no reply is sent).
+            error: The error text.
+        """
+        if identity is None:
+            return
+        try:
+            await socket.send_multipart(
+                [identity, b"", msgspec.msgpack.encode(ErrorMsg(error=error))]
+            )
+        except zmq.ZMQError:
+            logger.exception("Failed to send the error reply")
 
     async def handle_batched_req_request(self, socket) -> Optional[MsgBase]:
         """Handle requests on ROUTER socket.
@@ -450,19 +471,11 @@ class LMCacheControllerManager:
                         await socket.send_multipart(
                             [identity, b"", msgspec.msgpack.encode(err_msg)]
                         )
-                except (
-                    json.JSONDecodeError,
-                    msgspec.DecodeError,
-                    msgspec.ValidationError,
-                    zmq.ZMQError,
-                ) as e:
+                except Exception as e:
+                    # An undecodable frame or a failing handler costs one
+                    # request, not the loop: workers could no longer register.
                     logger.error("Error handling request message: %s", e, exc_info=True)
-                    err_msg = ErrorMsg(error=str(e))
-                    # Try to reply with error if we have identity
-                    if identity is not None:
-                        await socket.send_multipart(
-                            [identity, b"", msgspec.msgpack.encode(err_msg)]
-                        )
+                    await self._reply_error(socket, identity, str(e))
 
     async def handle_heartbeat_request(self, socket) -> None:
         """Handle heartbeat requests on dedicated ROUTER socket.
@@ -513,21 +526,14 @@ class LMCacheControllerManager:
                         await socket.send_multipart(
                             [identity, b"", msgspec.msgpack.encode(err_msg)]
                         )
-                except (
-                    json.JSONDecodeError,
-                    msgspec.DecodeError,
-                    msgspec.ValidationError,
-                    zmq.ZMQError,
-                ) as e:
+                except Exception as e:
+                    # An undecodable frame or a failing handler costs one
+                    # heartbeat, not the loop: the health check would then
+                    # deregister every worker.
                     logger.error(
                         "Error handling heartbeat request: %s", e, exc_info=True
                     )
-                    err_msg = ErrorMsg(error=str(e))
-                    # Try to reply with error if we have identity
-                    if identity is not None:
-                        await socket.send_multipart(
-                            [identity, b"", msgspec.msgpack.encode(err_msg)]
-                        )
+                    await self._reply_error(socket, identity, str(e))
 
     async def health_check(self):
         while True:
@@ -576,9 +582,25 @@ class LMCacheControllerManager:
         logger.info("Starting pull request handler on %s", self.controller_urls["pull"])
         tasks.append(self.handle_batched_push_request(self.controller_pull_socket))
         await asyncio.gather(
-            *tasks,
+            *(self._log_loop_exit(task) for task in tasks),
             return_exceptions=True,
         )
+
+    @staticmethod
+    async def _log_loop_exit(loop_coro: Coroutine[Any, Any, Any]) -> None:
+        """Run a receive loop and log the exception that ends it.
+
+        Args:
+            loop_coro: The receive loop to run.
+        """
+        try:
+            await loop_coro
+        except Exception:
+            logger.exception(
+                "Controller loop %s ended unexpectedly",
+                getattr(loop_coro, "__qualname__", loop_coro),
+            )
+            raise
 
     def close(self):
         """Clean up all resources owned by the controller manager."""
