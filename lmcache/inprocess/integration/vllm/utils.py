@@ -46,6 +46,9 @@ logger = init_logger(__name__)
 _config_instance: Optional[LMCacheEngineConfig] = None
 _config_lock = threading.Lock()
 
+# Set on a config object once set_dp_rank_controller_identity has changed it.
+_DP_IDENTITY_APPLIED_ATTR = "_dp_rank_controller_identity_applied"
+
 
 def _vllm_local_device_index(parallel_config: Any) -> int:
     """Return the device index vLLM binds this worker to on a single node.
@@ -238,48 +241,59 @@ def validate_mla_config(config: LMCacheEngineConfig, use_mla: bool) -> None:
         )
 
 
-def set_dp_rank_controller_identity(config, vllm_config) -> None:
+def set_dp_rank_controller_identity(
+    config: LMCacheEngineConfig, vllm_config: "VllmConfig"
+) -> None:
     """Give each vLLM data-parallel engine its own controller identity.
 
-    Every DP engine's TP world starts at rank 0, so without this all DP
-    engines on a host bind ``lmcache_worker_ports[worker_id]`` (the same
-    port) and, with a configured ``lmcache_instance_id``, register the same
-    ``(instance_id, worker_id)`` with the controller. Each DP engine now uses
-    ``<lmcache_instance_id>-dp<rank>`` and the ports starting at index
-    ``local_dp_rank * world_size`` (the list is rotated, so the per-worker
-    port selection in the cache controller worker is unchanged). Nothing
-    changes without data parallelism.
+    With the controller enabled and data parallelism, ``lmcache_instance_id``
+    becomes ``<id>-dp<rank>`` and ``lmcache_worker_ports`` is rotated to start
+    at ``local_dp_rank * ports_per_engine``, where ``ports_per_engine`` is the
+    number of workers of one engine that bind a port
+    (``config.get_lmcache_worker_ids``). No-op otherwise, and applied once per
+    config object.
+
+    Args:
+        config: The engine configuration; modified in place.
+        vllm_config: The vLLM configuration of this engine. The data-parallel
+            rank is read from the ``_dp<rank>`` suffix of
+            ``kv_transfer_config.engine_id`` when present, else from
+            ``parallel_config.data_parallel_rank``. The port offset uses
+            ``parallel_config.data_parallel_rank_local``.
+
+    Raises:
+        ValueError: If vLLM did not set ``data_parallel_rank_local``, or
+            ``lmcache_worker_ports`` has too few ports for this engine.
     """
     parallel_config = vllm_config.parallel_config
-    dp_size = getattr(parallel_config, "data_parallel_size", 1) or 1
-    if dp_size <= 1 or not config.lmcache_instance_id:
+    if not config.enable_controller or parallel_config.data_parallel_size <= 1:
+        return
+    if getattr(config, _DP_IDENTITY_APPLIED_ATTR, False):
         return
     ktc = getattr(vllm_config, "kv_transfer_config", None)
     # vLLM appends _dp<rank> to engine_id for DP engines (MultiConnector
     # passes it on to its children).
     match = re.search(r"_dp(\d+)$", str(getattr(ktc, "engine_id", "") or ""))
     dp_rank = int(match.group(1)) if match else parallel_config.data_parallel_rank
-    suffix = f"-dp{dp_rank}"
-    if config.lmcache_instance_id.endswith(suffix):
-        return  # already applied in this process (the config is a singleton)
-    config.lmcache_instance_id = f"{config.lmcache_instance_id}{suffix}"
-    ports = list(config.lmcache_worker_ports or [])
-    if not ports:
-        return
-    local_dp_rank = getattr(parallel_config, "data_parallel_rank_local", None)
+    local_dp_rank = parallel_config.data_parallel_rank_local
     if local_dp_rank is None:
-        local_dp_rank = dp_rank
-    world_size = parallel_config.world_size
-    local_dp_size = (
-        getattr(parallel_config, "data_parallel_size_local", None) or dp_size
-    )
-    if len(ports) < local_dp_size * world_size:
-        logger.warning(
-            "lmcache_worker_ports has %d port(s) for %d data-parallel engine(s) "
-            "x %d worker(s) on this host; ports will be shared",
-            len(ports),
-            local_dp_size,
-            world_size,
+        raise ValueError(
+            "parallel_config.data_parallel_rank_local is not set; it is needed "
+            "to select lmcache_worker_ports for a data-parallel engine"
         )
-    start = (local_dp_rank * world_size) % len(ports)
+    ports = list(config.lmcache_worker_ports or [])
+    ports_per_engine = len(
+        config.get_lmcache_worker_ids(
+            mla_enabled(vllm_config.model_config), parallel_config.world_size
+        )
+    )
+    start = local_dp_rank * ports_per_engine
+    if len(ports) < start + ports_per_engine:
+        raise ValueError(
+            f"lmcache_worker_ports must have at least {start + ports_per_engine} "
+            f"port(s) for local data-parallel rank {local_dp_rank} "
+            f"({ports_per_engine} port(s) per engine), got {len(ports)}"
+        )
+    config.lmcache_instance_id = f"{config.lmcache_instance_id}-dp{dp_rank}"
     config.lmcache_worker_ports = ports[start:] + ports[:start]
+    setattr(config, _DP_IDENTITY_APPLIED_ATTR, True)
