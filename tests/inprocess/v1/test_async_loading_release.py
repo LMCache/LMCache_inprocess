@@ -10,13 +10,15 @@ the request finishes:
 - an object served from the local CPU cache loses the cache's own reference and
   is freed while still in ``hot_cache``, so a later hit reads reused memory.
 
-The objects below count pins and references; the release loop at the end of
-``LMCacheEngine.retrieve()`` is reproduced as written there.
+The objects below count pins and references; ``LMCacheEngine.retrieve()`` runs
+with a recording GPU connector.
 """
 
 # Standard
+from collections.abc import Callable, Generator
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 import asyncio
 
 # Third Party
@@ -24,10 +26,10 @@ import pytest
 import torch
 
 # First Party
+from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
-from lmcache.utils import CacheEngineKey
 
 CHUNK = 256
 
@@ -78,7 +80,7 @@ def key(i: int) -> CacheEngineKey:
 
 
 @pytest.fixture
-def loop():
+def loop() -> Generator[asyncio.AbstractEventLoop, None, None]:
     loop = asyncio.new_event_loop()
     yield loop
     loop.close()
@@ -91,6 +93,14 @@ def make_engine(event_manager: EventManager) -> LMCacheEngine:
     engine.async_loading = True
     engine.lookup_pins = {}
     engine.storage_manager = None
+    engine.save_only_first_rank = False
+    engine.remove_after_retrieve = False
+    engine.kvcache_check_log_enabled = False
+    engine._init_failed = False
+    engine._health_monitor = None
+    engine.gpu_connector = MagicMock()
+    engine.stats_monitor = MagicMock()
+    engine.stats_monitor.on_retrieve_request.return_value.time_to_retrieve.return_value = 0.0
     engine.token_database = SimpleNamespace(
         process_tokens=lambda tokens, mask, request_configs: [
             (i * CHUNK, (i + 1) * CHUNK, key(i)) for i in range(len(tokens) // CHUNK)
@@ -99,7 +109,12 @@ def make_engine(event_manager: EventManager) -> LMCacheEngine:
     return engine
 
 
-def add_done_loading_event(em, loop, req_id, result) -> asyncio.Future:
+def add_done_loading_event(
+    em: EventManager,
+    loop: asyncio.AbstractEventLoop,
+    req_id: str,
+    result: list[list[tuple[CacheEngineKey, CountingMemoryObj]]],
+) -> asyncio.Future:
     fut = loop.create_future()
     fut.set_result(result)
     em.add_event(EventType.LOADING, req_id, fut)
@@ -108,18 +123,10 @@ def add_done_loading_event(em, loop, req_id, result) -> asyncio.Future:
 
 
 def retrieve(engine: LMCacheEngine, num_chunks: int, req_id: str = "req") -> None:
-    tokens = list(range(num_chunks * CHUNK))
-    ret_mask = torch.zeros(len(tokens), dtype=torch.bool)
-    chunks, _ = engine._async_process_tokens_internal(
-        tokens, None, ret_mask, req_id=req_id
-    )
-    for _, memory_obj, _, _ in chunks:  # as at the end of LMCacheEngine.retrieve()
-        if engine.async_loading and memory_obj.is_pinned:
-            memory_obj.unpin()
-        memory_obj.ref_count_down()
+    engine.retrieve(list(range(num_chunks * CHUNK)), req_id=req_id)
 
 
-def assert_released_once(objs) -> None:
+def assert_released_once(objs: list[CountingMemoryObj]) -> None:
     for obj in objs:
         assert not obj.went_negative, f"{obj.name} released twice"
         if obj.in_cache:
@@ -134,7 +141,9 @@ def assert_released_once(objs) -> None:
 
 
 @pytest.mark.parametrize("make_obj", [local_cpu_hit, p2p_hit])
-def test_retrieved_objects_are_released_once(loop, make_obj):
+def test_retrieved_objects_are_released_once(
+    loop: asyncio.AbstractEventLoop, make_obj: Callable[[int], CountingMemoryObj]
+) -> None:
     em = EventManager()
     objs = [make_obj(i) for i in range(3)]
     add_done_loading_event(em, loop, "req", [[(key(i), o) for i, o in enumerate(objs)]])
@@ -147,7 +156,26 @@ def test_retrieved_objects_are_released_once(loop, make_obj):
     assert em.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
 
 
-def test_unused_prefetched_objects_return_pin_and_ref(loop):
+@pytest.mark.parametrize("make_obj", [local_cpu_hit, p2p_hit])
+def test_objects_are_released_once_when_the_gpu_copy_raises(
+    loop: asyncio.AbstractEventLoop, make_obj: Callable[[int], CountingMemoryObj]
+) -> None:
+    em = EventManager()
+    objs = [make_obj(i) for i in range(3)]
+    add_done_loading_event(em, loop, "req", [[(key(i), o) for i, o in enumerate(objs)]])
+    engine = make_engine(em)
+    engine.gpu_connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+
+    with pytest.raises(RuntimeError, match="copy failed"):
+        retrieve(engine, 3)
+    engine.lookup_unpin("req")
+
+    assert_released_once(objs)
+
+
+def test_unused_prefetched_objects_return_pin_and_ref(
+    loop: asyncio.AbstractEventLoop,
+) -> None:
     em = EventManager()
     objs = [local_cpu_hit(0), local_cpu_hit(1), p2p_hit(2)]
     add_done_loading_event(em, loop, "req", [[(key(i), o) for i, o in enumerate(objs)]])
@@ -159,7 +187,9 @@ def test_unused_prefetched_objects_return_pin_and_ref(loop):
     assert_released_once(objs)
 
 
-def test_never_retrieved_prefetch_is_released_by_cleanup(loop):
+def test_never_retrieved_prefetch_is_released_by_cleanup(
+    loop: asyncio.AbstractEventLoop,
+) -> None:
     em = EventManager()
     objs = [local_cpu_hit(0), p2p_hit(1)]
     add_done_loading_event(em, loop, "req", [[(key(i), o) for i, o in enumerate(objs)]])
@@ -170,7 +200,9 @@ def test_never_retrieved_prefetch_is_released_by_cleanup(loop):
     assert_released_once(objs)
 
 
-def test_prefetch_gap_releases_dropped_objects_once(loop):
+def test_prefetch_gap_releases_dropped_objects_once(
+    loop: asyncio.AbstractEventLoop,
+) -> None:
     # tier 0 expected 2 chunks but returned 1, so tier 1 cannot be used
     objs = [local_cpu_hit(0), p2p_hit(2), p2p_hit(3)]
     res = [[(key(0), objs[0])], [(key(2), objs[1]), (key(3), objs[2])]]

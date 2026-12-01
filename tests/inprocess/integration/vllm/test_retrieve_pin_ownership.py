@@ -627,3 +627,40 @@ def test_remove_after_retrieve_preserves_pd_ref_cleanup(
     assert remove_spy.call_args_list == [call(key) for key in cache_case.keys]
     _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=0)
     assert not engine.lookup_pins
+
+
+def test_async_retrieve_releases_its_objects_when_the_gpu_copy_raises(
+    cache_case: _CacheCase,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed async retrieve returns the prefetch pins and references.
+
+    The retrieve consumes the prefetch event, so the request's later
+    ``lookup_unpin`` has nothing left to release for it.
+
+    Args:
+        cache_case: Three CPU objects returned through a real completed event.
+        caplog: Captures double-unpin and double-free warnings.
+    """
+    engine = cache_case.engine
+    engine.async_loading = True
+    caplog.set_level(logging.WARNING, logger="lmcache")
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _assert_counts(prefetched, [1, 1, 1], refs=2)
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+
+    with pytest.raises(RuntimeError, match="copy failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    engine.lookup_unpin("A")
+
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+        EventStatus.NOT_FOUND
+    )
+    assert "Double unpin" not in caplog.text
+    assert "is negative" not in caplog.text
