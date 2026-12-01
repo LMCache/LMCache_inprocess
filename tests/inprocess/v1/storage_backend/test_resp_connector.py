@@ -10,7 +10,7 @@ These tests verify the RESP protocol client implementation, including:
 """
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
@@ -24,12 +24,13 @@ import pytest
 import torch
 
 # First Party
+from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.connector import CreateConnector
-from lmcache.inprocess.v1.storage_backend.job_executor.pq_executor import (
-    AsyncPQExecutor,
+from lmcache.inprocess.v1.storage_backend.connector.redis_connector import (
+    RESPConnector,
 )
 from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
 from tests.inprocess.conftest import MockRESPClient
@@ -309,123 +310,206 @@ def test_resp_connector_batch_operations(
         close_asyncio_loop(async_loop, async_thread)
 
 
-def _abandon_prefetch(connector, keys, async_loop, async_thread, prepare=None):
-    """Start a prefetch, let its caller time out, then let the job finish.
-
-    The remote read is held back until the caller has given up. ``prepare``
-    runs on the loop before the prefetch is submitted; without it the caller
-    gives up only once the read has started. Returns the chunks the connector
-    allocated.
-    """
-    # CreateConnector wraps the RESP connector for metrics.
-    resp_connector = connector._connector
-    local_backend = resp_connector.local_cpu_backend
-    allocated = []
-    real_allocate = local_backend.allocate
-
-    def recording_allocate(*args, **kwargs):
-        memory_obj = real_allocate(*args, **kwargs)
-        allocated.append(memory_obj)
-        return memory_obj
-
-    read_started = asyncio.Event()
-    release_read = asyncio.Event()
-    real_batch_get = resp_connector.client.batch_get
-
-    async def held_batch_get(key_strs, bufs):
-        read_started.set()
-        await release_read.wait()
-        return await real_batch_get(key_strs, bufs)
-
-    async def scenario():
-        if prepare is not None:
-            await prepare()
-        waiter = asyncio.ensure_future(
-            connector.batched_get_non_blocking("lookup", keys)
-        )
-        if prepare is None:
-            await asyncio.wait_for(read_started.wait(), 5.0)
-        with pytest.raises(asyncio.TimeoutError):
-            # RemoteBackend.batched_get_non_blocking waits the same way.
-            await asyncio.wait_for(waiter, 0.05)
-        release_read.set()
-        # Let the queued job run to its end.
-        for _ in range(20):
-            await asyncio.sleep(0.01)
-
-    with (
-        patch.object(local_backend, "allocate", recording_allocate),
-        patch.object(resp_connector.client, "batch_get", held_batch_get),
-    ):
-        future = asyncio.run_coroutine_threadsafe(scenario(), async_loop)
-        _wait_for_future(future, "abandoned prefetch", async_loop, async_thread)
-    return allocated
+@pytest.fixture
+def resp_connector(
+    local_backend: LocalCPUBackend,
+) -> Iterator[tuple[RESPConnector, asyncio.AbstractEventLoop, threading.Thread]]:
+    """A RESP connector on its own event loop, shut down after the test."""
+    async_loop, async_thread = init_asyncio_loop()
+    connector = RESPConnector("mock.local", 0, async_loop, local_backend)
+    try:
+        yield connector, async_loop, async_thread
+    finally:
+        connector.pq_executor.shutdown(wait=False)
+        connector.client.close()
+        close_asyncio_loop(async_loop, async_thread)
 
 
-def _store_chunks(connector, local_backend, keys, async_loop, async_thread):
-    memory_objs = []
-    for _ in keys:
-        memory_obj = local_backend.allocate(
-            torch.Size([2, 32, 256, 1024]), torch.bfloat16
-        )
-        memory_obj.ref_count_up()
-        memory_objs.append(memory_obj)
+def _allocated_bytes(local_backend: LocalCPUBackend) -> int:
+    return local_backend.memory_allocator.allocator.total_allocated_size
+
+
+async def _wait_for_allocated_bytes(
+    local_backend: LocalCPUBackend, expected: int
+) -> int:
+    """Give the queued jobs up to a second to bring the allocator to expected."""
+    for _ in range(100):
+        if _allocated_bytes(local_backend) == expected:
+            break
+        await asyncio.sleep(0.01)
+    return _allocated_bytes(local_backend)
+
+
+def _store_chunks(
+    connector: RESPConnector,
+    local_backend: LocalCPUBackend,
+    keys: list[CacheEngineKey],
+    async_loop: asyncio.AbstractEventLoop,
+    async_thread: threading.Thread,
+) -> int:
+    """Put one chunk per key; return the allocator usage once they are freed."""
+    memory_objs = [
+        local_backend.allocate(torch.Size([2, 32, 256, 1024]), torch.bfloat16)
+        for _ in keys
+    ]
     future = asyncio.run_coroutine_threadsafe(
         connector.batched_put(keys, memory_objs), async_loop
     )
     _wait_for_future(future, "batched_put", async_loop, async_thread)
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
+    return _allocated_bytes(local_backend)
 
 
 def test_resp_prefetch_releases_chunks_after_caller_timeout(
-    resp_url, local_backend, resp_config
-):
-    """A prefetch that completes after its caller timed out frees its chunks."""
-    async_loop, async_thread = init_asyncio_loop()
-    try:
-        connector = CreateConnector(resp_url, async_loop, local_backend, resp_config)
-        keys = [dumb_cache_engine_key(i) for i in range(3)]
-        _store_chunks(connector, local_backend, keys, async_loop, async_thread)
+    resp_connector: tuple[RESPConnector, asyncio.AbstractEventLoop, threading.Thread],
+    local_backend: LocalCPUBackend,
+) -> None:
+    """A prefetch that completes after its caller timed out frees its chunks.
 
-        allocated = _abandon_prefetch(connector, keys, async_loop, async_thread)
+    More callers time out than the executor has workers, and a later get
+    still completes.
+    """
+    connector, async_loop, async_thread = resp_connector
+    keys = [dumb_cache_engine_key(i) for i in range(3)]
+    baseline = _store_chunks(connector, local_backend, keys, async_loop, async_thread)
+    real_batch_get: Callable[..., Awaitable[Any]] = connector.client.batch_get
 
-        assert len(allocated) == len(keys)
-        assert [memory_obj.get_ref_count() for memory_obj in allocated] == [0, 0, 0]
-    finally:
-        close_asyncio_loop(async_loop, async_thread)
+    async def scenario() -> list[Any]:
+        read_started = asyncio.Event()
+        release_read = asyncio.Event()
+
+        async def held_batch_get(key_strs: list[str], bufs: list[memoryview]) -> Any:
+            read_started.set()
+            await release_read.wait()
+            return await real_batch_get(key_strs, bufs)
+
+        with patch.object(connector.client, "batch_get", held_batch_get):
+            for _ in range(connector.pq_executor.max_workers + 1):
+                read_started.clear()
+                release_read.clear()
+                waiter = asyncio.ensure_future(
+                    connector.batched_get_non_blocking("lookup", keys)
+                )
+                await asyncio.wait_for(read_started.wait(), 5.0)
+                assert _allocated_bytes(local_backend) > baseline
+                with pytest.raises(asyncio.TimeoutError):
+                    # RemoteBackend.batched_get_non_blocking waits the same way.
+                    await asyncio.wait_for(waiter, 0.05)
+                release_read.set()
+                assert (
+                    await _wait_for_allocated_bytes(local_backend, baseline) == baseline
+                )
+        return await asyncio.wait_for(connector.batched_get(keys), 5.0)
+
+    future = asyncio.run_coroutine_threadsafe(scenario(), async_loop)
+    memory_objs = _wait_for_future(
+        future, "abandoned prefetch", async_loop, async_thread
+    )
+    assert len(memory_objs) == len(keys)
+    assert all(memory_obj is not None for memory_obj in memory_objs)
 
 
-def test_resp_prefetch_abandoned_in_queue_allocates_nothing(
-    resp_url, local_backend, resp_config
-):
+def test_resp_prefetch_abandoned_in_queue_reads_nothing(
+    resp_connector: tuple[RESPConnector, asyncio.AbstractEventLoop, threading.Thread],
+    local_backend: LocalCPUBackend,
+) -> None:
     """A prefetch still queued when its caller timed out does not run at all."""
-    async_loop, async_thread = init_asyncio_loop()
-    try:
-        connector = CreateConnector(resp_url, async_loop, local_backend, resp_config)
-        keys = [dumb_cache_engine_key(i) for i in range(3)]
-        _store_chunks(connector, local_backend, keys, async_loop, async_thread)
+    connector, async_loop, async_thread = resp_connector
+    keys = [dumb_cache_engine_key(i) for i in range(3)]
+    baseline = _store_chunks(connector, local_backend, keys, async_loop, async_thread)
+    real_batch_get: Callable[..., Awaitable[Any]] = connector.client.batch_get
+    num_reads = 0
 
-        # One worker, busy with another job until the caller has given up.
-        pq_executor = AsyncPQExecutor(async_loop, max_workers=1)
-        connector._connector.pq_executor = pq_executor
-        release_worker = asyncio.Event()
-        busy_job = None
+    async def counting_batch_get(key_strs: list[str], bufs: list[memoryview]) -> Any:
+        nonlocal num_reads
+        num_reads += 1
+        return await real_batch_get(key_strs, bufs)
 
-        async def occupy_worker():
-            nonlocal busy_job
-            busy_job = asyncio.ensure_future(
-                pq_executor.submit_job(release_worker.wait, priority=0)
+    async def scenario() -> list[Any]:
+        # Every worker is busy until the caller has given up.
+        release_workers = asyncio.Event()
+        busy_jobs = [
+            asyncio.ensure_future(
+                connector.pq_executor.submit_job(release_workers.wait, priority=0)
             )
-            await asyncio.sleep(0.01)
-            async_loop.call_later(0.1, release_worker.set)
+            for _ in range(connector.pq_executor.max_workers)
+        ]
+        await asyncio.sleep(0.01)
+        with patch.object(connector.client, "batch_get", counting_batch_get):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    connector.batched_get_non_blocking("lookup", keys), 0.05
+                )
+            release_workers.set()
+            await asyncio.gather(*busy_jobs)
+            # Queued behind the abandoned prefetch, which has the higher priority.
+            memory_objs = await asyncio.wait_for(connector.batched_get(keys), 5.0)
+        return memory_objs
 
-        allocated = _abandon_prefetch(
-            connector, keys, async_loop, async_thread, prepare=occupy_worker
-        )
+    future = asyncio.run_coroutine_threadsafe(scenario(), async_loop)
+    memory_objs = _wait_for_future(future, "queued prefetch", async_loop, async_thread)
+    assert num_reads == 1
+    assert len(memory_objs) == len(keys)
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
+    assert _allocated_bytes(local_backend) == baseline
 
-        assert busy_job is not None and busy_job.done()
-        assert allocated == []
-    finally:
-        close_asyncio_loop(async_loop, async_thread)
+
+def test_resp_prefetch_releases_chunks_when_cancelled_at_completion(
+    resp_connector: tuple[RESPConnector, asyncio.AbstractEventLoop, threading.Thread],
+    local_backend: LocalCPUBackend,
+) -> None:
+    """A caller cancelled after the read finished, before it resumed, frees them."""
+    connector, async_loop, async_thread = resp_connector
+    keys = [dumb_cache_engine_key(i) for i in range(3)]
+    baseline = _store_chunks(connector, local_backend, keys, async_loop, async_thread)
+    real_batch_get: Callable[..., Awaitable[Any]] = connector.client.batch_get
+
+    async def scenario() -> int:
+        waiter: asyncio.Future[Any]
+
+        async def finishing_batch_get(
+            key_strs: list[str], bufs: list[memoryview]
+        ) -> Any:
+            result = await real_batch_get(key_strs, bufs)
+            # Runs before the caller is woken up with the result.
+            async_loop.call_soon(waiter.cancel)
+            return result
+
+        with patch.object(connector.client, "batch_get", finishing_batch_get):
+            waiter = asyncio.ensure_future(
+                connector.batched_get_non_blocking("lookup", keys)
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            return await _wait_for_allocated_bytes(local_backend, baseline)
+
+    future = asyncio.run_coroutine_threadsafe(scenario(), async_loop)
+    allocated = _wait_for_future(future, "cancelled prefetch", async_loop, async_thread)
+    assert allocated == baseline
+
+
+def test_resp_prefetch_releases_chunks_when_read_fails(
+    resp_connector: tuple[RESPConnector, asyncio.AbstractEventLoop, threading.Thread],
+    local_backend: LocalCPUBackend,
+) -> None:
+    """A read that raises frees the chunks it allocated."""
+    connector, async_loop, async_thread = resp_connector
+    keys = [dumb_cache_engine_key(i) for i in range(3)]
+    baseline = _store_chunks(connector, local_backend, keys, async_loop, async_thread)
+
+    async def failing_batch_get(key_strs: list[str], bufs: list[memoryview]) -> None:
+        raise RuntimeError("connection reset")
+
+    async def scenario() -> None:
+        with patch.object(connector.client, "batch_get", failing_batch_get):
+            with pytest.raises(RuntimeError, match="connection reset"):
+                await connector.batched_get_non_blocking("lookup", keys)
+
+    future = asyncio.run_coroutine_threadsafe(scenario(), async_loop)
+    _wait_for_future(future, "failing prefetch", async_loop, async_thread)
+    assert _allocated_bytes(local_backend) == baseline
 
 
 def test_resp_connector_different_chunk_sizes(resp_url, autorelease_v1):

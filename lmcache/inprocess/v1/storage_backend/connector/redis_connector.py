@@ -149,13 +149,20 @@ class RESPConnector(RemoteConnector):
             )
             for _ in keys
         ]
-        recv_bufs = [
-            memory_obj.byte_array
-            if isinstance(memory_obj.byte_array, memoryview)
-            else memoryview(memory_obj.byte_array)
-            for memory_obj in memory_objs
-        ]
-        await self.client.batch_get(key_strs, recv_bufs)
+        try:
+            recv_bufs = [
+                memory_obj.byte_array
+                if isinstance(memory_obj.byte_array, memoryview)
+                else memoryview(memory_obj.byte_array)
+                for memory_obj in memory_objs
+            ]
+            await self.client.batch_get(key_strs, recv_bufs)
+        except Exception:
+            # nobody receives the chunks of a failed read
+            for memory_obj in memory_objs:
+                if memory_obj is not None:
+                    memory_obj.ref_count_down()
+            raise
         return memory_objs
 
     async def batched_get(
@@ -223,29 +230,37 @@ class RESPConnector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
-        # The caller waits with a timeout. When it gives up, only its wait is
-        # cancelled: the job stays queued, runs later, and nobody is left to
-        # release the chunks it allocated in the local CPU backend.
+        """Prefetch the chunks of the keys at prefetch priority.
+
+        Cancelling this call, as a caller that waits with a timeout does,
+        drops the request: a read that has not started is skipped, and the
+        chunks of a read that completes afterwards are released.
+        """
         abandoned = False
 
         async def fetch(keys: List[CacheEngineKey]) -> List[Optional[MemoryObj]]:
             if abandoned:
                 return []
-            memory_objs = await self._batched_get(keys)
-            if abandoned:
-                for memory_obj in memory_objs:
-                    if memory_obj is not None:
-                        memory_obj.ref_count_down()
-                return []
-            return memory_objs
+            return await self._batched_get(keys)
 
+        def release_chunks(job: "asyncio.Future[List[Optional[MemoryObj]]]") -> None:
+            if job.cancelled() or job.exception() is not None:
+                return
+            for memory_obj in job.result():
+                if memory_obj is not None:
+                    memory_obj.ref_count_down()
+
+        # prefetch priority
+        job = asyncio.ensure_future(
+            self.pq_executor.submit_job(fetch, keys=keys, priority=Priorities.PREFETCH)
+        )
         try:
-            # prefetch priority
-            return await self.pq_executor.submit_job(
-                fetch, keys=keys, priority=Priorities.PREFETCH
-            )
+            # The job is shielded: cancelling the future the executor resolves
+            # would make its worker fail on the result.
+            return await asyncio.shield(job)
         except asyncio.CancelledError:
             abandoned = True
+            job.add_done_callback(release_chunks)
             raise
 
     # TODO
