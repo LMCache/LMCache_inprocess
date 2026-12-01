@@ -65,14 +65,6 @@ class RESPConnector(RemoteConnector):
 
         self.client = RESPClient(host, port, num_threads, loop, username, password)
         self.pq_executor = AsyncPQExecutor(loop)
-        # With remote_prefetch_write_back the local CPU backend is full by
-        # design. A prefetch must then not wait for memory: it runs on the
-        # storage event loop, and the wait would stall every lookup.
-        self._prefetch_waits_for_memory = not bool(
-            local_cpu_backend.config.get_extra_config_value(
-                "remote_prefetch_write_back", False
-            )
-        )
 
     async def _exists(self, key: CacheEngineKey) -> bool:
         return await self.client.exists(key.to_string())
@@ -158,19 +150,20 @@ class RESPConnector(RemoteConnector):
                 busy_loop=wait_for_memory,
             )
             if memory_obj is None:
-                # No memory without waiting: a miss for the whole batch.
-                for allocated in memory_objs:
-                    allocated.ref_count_down()
-                return [None] * len(keys)
+                # No memory without waiting: a miss from this key on.
+                break
             memory_objs.append(memory_obj)
+        num_missed = len(keys) - len(memory_objs)
+        if not memory_objs:
+            return [None] * num_missed
         recv_bufs = [
             memory_obj.byte_array
             if isinstance(memory_obj.byte_array, memoryview)
             else memoryview(memory_obj.byte_array)
             for memory_obj in memory_objs
         ]
-        await self.client.batch_get(key_strs, recv_bufs)
-        return memory_objs
+        await self.client.batch_get(key_strs[: len(memory_objs)], recv_bufs)
+        return memory_objs + [None] * num_missed
 
     async def batched_get(
         self, keys: List[CacheEngineKey]
@@ -237,11 +230,14 @@ class RESPConnector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
+        # With remote_prefetch_write_back the local CPU backend is full by
+        # design. A prefetch must then not wait for memory: it runs on the
+        # storage event loop, and the wait would stall every lookup.
         # prefetch priority
         return await self.pq_executor.submit_job(
             self._batched_get,
             keys=keys,
-            wait_for_memory=self._prefetch_waits_for_memory,
+            wait_for_memory=not self.local_cpu_backend.keeps_remote_prefetch(),
             priority=Priorities.PREFETCH,
         )
 

@@ -139,6 +139,17 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 self.keys_in_request.append(key)
             return True
 
+    def keeps_remote_prefetch(self) -> bool:
+        """
+        Whether a chunk prefetched from the remote store is kept in the hot
+        cache (``remote_prefetch_write_back``). The hot cache can be switched
+        at runtime, so this is asked for every prefetch. The remote backend and
+        its connector both go by this answer.
+        """
+        return self.use_hot and bool(
+            self.config.get_extra_config_value("remote_prefetch_write_back", False)
+        )
+
     def touch_cache(self):
         # flip the order of the keys in the request
         with self.cpu_lock:

@@ -309,7 +309,8 @@ def test_resp_connector_batch_operations(
 def test_resp_prefetch_does_not_wait_for_memory_with_write_back(
     resp_url, autorelease_v1
 ):
-    """With remote_prefetch_write_back a prefetch without free memory is a miss."""
+    """With remote_prefetch_write_back a prefetch stops at the first chunk it
+    finds no free memory for, without waiting."""
     config = LMCacheEngineConfig.from_defaults(
         extra_config={
             "save_chunk_meta": False,
@@ -326,10 +327,37 @@ def test_resp_prefetch_does_not_wait_for_memory_with_write_back(
             CreateConnector(resp_url, async_loop, local_backend, config)
         )
         keys = [dumb_cache_engine_key(i) for i in range(3)]
+        stored = [
+            local_backend.allocate(torch.Size([2, 32, 256, 1024]), torch.bfloat16)
+            for _ in keys
+        ]
+        for memory_obj in stored:
+            # batched_put releases one reference.
+            memory_obj.ref_count_up()
+        future = asyncio.run_coroutine_threadsafe(
+            connector.batched_put(keys, stored), async_loop
+        )
+        _wait_for_future(future, "batched_put", async_loop, async_thread)
 
-        allocated = []
         busy_loops = []
         real_allocate = local_backend.allocate
+
+        def no_memory(*args, busy_loop=True, **kwargs):
+            busy_loops.append(busy_loop)
+            return None
+
+        with patch.object(local_backend, "allocate", no_memory):
+            future = asyncio.run_coroutine_threadsafe(
+                connector.batched_get_non_blocking("lookup", keys), async_loop
+            )
+            memory_objs = _wait_for_future(
+                future, "batched_get_non_blocking", async_loop, async_thread
+            )
+        assert memory_objs == [None, None, None]
+        assert busy_loops == [False]
+
+        allocated = []
+        busy_loops.clear()
 
         def one_chunk_left(*args, busy_loop=True, **kwargs):
             busy_loops.append(busy_loop)
@@ -346,9 +374,71 @@ def test_resp_prefetch_does_not_wait_for_memory_with_write_back(
                 future, "batched_get_non_blocking", async_loop, async_thread
             )
 
-        assert memory_objs == [None, None, None]
+        # The chunk that got memory is fetched; the rest is a miss.
+        assert memory_objs == [allocated[0], None, None]
         assert busy_loops == [False, False]
-        assert allocated[0].get_ref_count() == 0
+        check_mem_obj_equal([memory_objs[0]], [stored[0]])
+        memory_objs[0].ref_count_down()
+        for memory_obj in stored:
+            memory_obj.ref_count_down()
+    finally:
+        close_asyncio_loop(async_loop, async_thread)
+        local_backend.close()
+
+
+def test_resp_prefetch_waits_for_memory_while_the_hot_cache_is_off(
+    resp_url, autorelease_v1
+):
+    """remote_prefetch_write_back has no effect on the allocation while the
+    hot cache is off: there is nothing to keep, and nothing to evict."""
+    config = LMCacheEngineConfig.from_defaults(
+        extra_config={
+            "save_chunk_meta": False,
+            "resp_num_threads": 4,
+            "remote_prefetch_write_back": True,
+        }
+    )
+    local_backend = _create_local_cpu_backend(
+        PinMemoryAllocator(1024 * 1024 * 1024), config=config
+    )
+    async_loop, async_thread = init_asyncio_loop()
+    try:
+        connector = autorelease_v1(
+            CreateConnector(resp_url, async_loop, local_backend, config)
+        )
+        keys = [dumb_cache_engine_key(i) for i in range(2)]
+        stored = [
+            local_backend.allocate(torch.Size([2, 32, 256, 1024]), torch.bfloat16)
+            for _ in keys
+        ]
+        for memory_obj in stored:
+            # batched_put releases one reference.
+            memory_obj.ref_count_up()
+        future = asyncio.run_coroutine_threadsafe(
+            connector.batched_put(keys, stored), async_loop
+        )
+        _wait_for_future(future, "batched_put", async_loop, async_thread)
+
+        busy_loops = []
+        real_allocate = local_backend.allocate
+
+        def record(*args, busy_loop=True, **kwargs):
+            busy_loops.append(busy_loop)
+            return real_allocate(*args, busy_loop=busy_loop, **kwargs)
+
+        local_backend.use_hot = False
+        with patch.object(local_backend, "allocate", record):
+            future = asyncio.run_coroutine_threadsafe(
+                connector.batched_get_non_blocking("lookup", keys), async_loop
+            )
+            memory_objs = _wait_for_future(
+                future, "batched_get_non_blocking", async_loop, async_thread
+            )
+
+        assert busy_loops == [True, True]
+        assert None not in memory_objs
+        for memory_obj in memory_objs + stored:
+            memory_obj.ref_count_down()
     finally:
         close_asyncio_loop(async_loop, async_thread)
         local_backend.close()
