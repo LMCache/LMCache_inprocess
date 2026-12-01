@@ -223,3 +223,64 @@ def test_prefetch_gap_releases_dropped_objects_once(
     engine.lookup_unpin("req")
 
     assert_released_once(objs)
+
+
+def test_prefetch_result_is_trimmed_before_the_event_is_done(
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    # cleanup_memory_objs() may pop a done event from another thread, so the
+    # event must not be done while released objects are still in its result.
+    objs = [local_cpu_hit(0), p2p_hit(2)]
+    res = [[(key(0), objs[0])], [(key(2), objs[1])]]
+    storage_manager = StorageManager.__new__(StorageManager)
+    event_manager = EventManager()
+    storage_manager.event_manager = event_manager
+    storage_manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=lambda *args: None
+    )
+    fut = loop.create_future()
+    fut.set_result(res)
+    event_manager.add_event(EventType.LOADING, "req", fut)
+    status_at_release: list[EventStatus] = []
+    released = objs[1]
+    ref_count_down = released.ref_count_down
+
+    def recording_ref_count_down() -> None:
+        status_at_release.append(
+            event_manager.get_event_status(EventType.LOADING, "req")
+        )
+        ref_count_down()
+
+    released.ref_count_down = recording_ref_count_down  # type: ignore[method-assign]
+
+    storage_manager.prefetch_all_done_callback(
+        fut, "req", [0, 256, 512, 768], [2, 1], keys_per_chunk=1
+    )
+
+    assert status_at_release == [EventStatus.ONGOING]
+    assert event_manager.get_event_status(EventType.LOADING, "req") == EventStatus.DONE
+    assert res == [[(key(0), objs[0])], []]
+
+
+def test_failed_prefetch_still_marks_the_event_done(
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    storage_manager = StorageManager.__new__(StorageManager)
+    event_manager = EventManager()
+    storage_manager.event_manager = event_manager
+    storage_manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=lambda *args: None
+    )
+    fut = loop.create_future()
+    fut.set_exception(RuntimeError("prefetch failed"))
+    event_manager.add_event(EventType.LOADING, "req", fut)
+
+    with pytest.raises(RuntimeError, match="prefetch failed"):
+        storage_manager.prefetch_all_done_callback(fut, "req", [0, 256], [1])
+
+    # ... so the request's cleanup can drop it.
+    assert event_manager.get_event_status(EventType.LOADING, "req") == EventStatus.DONE
+    make_engine(event_manager).lookup_unpin("req")
+    assert event_manager.get_event_status(EventType.LOADING, "req") == (
+        EventStatus.NOT_FOUND
+    )

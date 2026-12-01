@@ -572,10 +572,14 @@ class StorageManager:
             convert each tier's per-key result count back to chunk units.
         """
         assert self.async_lookup_server is not None
-        self.event_manager.update_event_status(
-            EventType.LOADING, lookup_id, status=EventStatus.DONE
-        )
-        res = task.result()
+        try:
+            res = task.result()
+        except BaseException:
+            # Nothing to trim: let cleanup_memory_objs() find and drop the event.
+            self.event_manager.update_event_status(
+                EventType.LOADING, lookup_id, status=EventStatus.DONE
+            )
+            raise
 
         # Calculate total retrieved chunks across all tiers based on actual results
         # from batched_get_non_blocking, not the batched_async_contains results.
@@ -651,6 +655,13 @@ class StorageManager:
                         mem_obj.ref_count_down()
                     subsequent_tier.clear()
                 break
+
+        # Mark the event done only now: cleanup_memory_objs() may pop a done
+        # event from another thread, and must not read the result while the
+        # objects released above are still in it.
+        self.event_manager.update_event_status(
+            EventType.LOADING, lookup_id, status=EventStatus.DONE
+        )
 
         retrieved_length = cum_chunk_lengths_total[total_retrieved_chunks]
         logger.info(
