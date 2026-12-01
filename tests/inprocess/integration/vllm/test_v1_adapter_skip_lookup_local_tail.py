@@ -1,19 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``skip_lookup_local_tail_tokens``: no lookup for a prompt vLLM already holds.
-
-Before it schedules a request, vLLM asks the connector how many tokens beyond
-its own prefix-cache hit could be loaded. The connector answers with a lookup,
-and with async loading the scheduler waits for it. When vLLM's prefix cache
-already holds all of the prompt but a short tail, the lookup can add at most
-that tail.
-
-With the option set, such a request is not looked up: the connector reports no
-external tokens and records the whole chunks of the locally cached prefix as
-already stored, so that the save path stores only what follows them.
-"""
+"""Tests for ``skip_lookup_local_tail_tokens``: a request with a short tail
+after a vLLM prefix-cache hit is not looked up."""
 
 # Standard
 from types import SimpleNamespace
+from typing import Any, Optional
 
 # Third Party
 import pytest
@@ -46,11 +37,40 @@ class _LookupClient:
         self.lookups.append(lookup_id)
         return self.hit_tokens
 
+    def clear_lookup_status(self, lookup_id: str) -> None:
+        pass
+
+
+class _AsyncLookupClient:
+    """Keeps the per-request state of the async lookup client: a lookup is
+    in progress (``None``) until ``answer`` gives its result."""
+
+    def __init__(self) -> None:
+        self.reqs_status: dict[str, Optional[int]] = {}
+        self.lookups: list[str] = []
+
+    def lookup_cache(self, lookup_id: str) -> Optional[int]:
+        if lookup_id not in self.reqs_status:
+            self.reqs_status[lookup_id] = None
+            return -1
+        return self.reqs_status[lookup_id]
+
+    def lookup(self, token_ids, lookup_id: str, request_configs=None) -> None:
+        self.lookups.append(lookup_id)
+        return None
+
+    def answer(self, lookup_id: str, hit_tokens: int) -> None:
+        self.reqs_status[lookup_id] = hit_tokens
+
+    def clear_lookup_status(self, lookup_id: str) -> None:
+        self.reqs_status.pop(lookup_id, None)
+
 
 def _make_connector(
-    skip_tail_tokens: int, hit_tokens: int = 0
-) -> tuple[LMCacheConnectorV1Impl, _LookupClient]:
-    client = _LookupClient(hit_tokens)
+    skip_tail_tokens: int, hit_tokens: int = 0, client=None
+) -> tuple[LMCacheConnectorV1Impl, Any]:
+    if client is None:
+        client = _LookupClient(hit_tokens)
     connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
     # ``lookup_client`` is a read-only property backed by ``self._manager``.
     connector._manager = SimpleNamespace(  # type: ignore[assignment]
@@ -98,6 +118,47 @@ def test_short_tail_after_a_local_hit_is_not_looked_up() -> None:
     assert load_spec.can_load is False
     # The priority a lookup would have recorded is still there for the save.
     assert connector._requests_priority[REQ_ID] == 3
+
+
+def test_repeated_call_for_a_skipped_request_gives_the_same_answer() -> None:
+    """vLLM asks again when it could not schedule the request."""
+    client = _AsyncLookupClient()
+    connector, _ = _make_connector(skip_tail_tokens=512, client=client)
+    request = _request(num_tokens=1500, priority=3)
+
+    assert connector.get_num_new_matched_tokens(request, 1200) == 0
+    load_spec = connector.load_specs[REQ_ID]
+    request.priority = 7
+    assert connector.get_num_new_matched_tokens(request, 1200) == 0
+
+    assert client.lookups == []
+    # Nothing is left in the lookup client for a later call to wait on.
+    assert client.reqs_status == {}
+    assert connector.load_specs[REQ_ID] == load_spec
+    assert connector._requests_priority[REQ_ID] == 3
+
+
+def test_lookup_in_progress_is_not_abandoned() -> None:
+    """A request looked up before vLLM's prefix cache held its prompt goes on
+    with that lookup, whose result the workers keep memory for."""
+    client = _AsyncLookupClient()
+    connector, _ = _make_connector(skip_tail_tokens=512, client=client)
+    request = _request(num_tokens=1500)
+
+    # Nothing in vLLM's prefix cache yet: the lookup starts.
+    assert connector.get_num_new_matched_tokens(request, 0) is None
+    # Another request filled the prefix cache; the tail is now short.
+    assert connector.get_num_new_matched_tokens(request, 1200) is None
+    assert REQ_ID not in connector.load_specs
+
+    client.answer(REQ_ID, 1280)
+    assert connector.get_num_new_matched_tokens(request, 1200) == 80
+
+    assert client.lookups == [REQ_ID]
+    assert client.reqs_status == {REQ_ID: 1280}
+    load_spec = connector.load_specs[REQ_ID]
+    assert load_spec.vllm_cached_tokens == 1200
+    assert load_spec.lmcache_cached_tokens == 1280
 
 
 @pytest.mark.parametrize(

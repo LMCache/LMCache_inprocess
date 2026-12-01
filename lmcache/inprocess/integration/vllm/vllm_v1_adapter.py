@@ -1409,26 +1409,6 @@ class LMCacheConnectorV1Impl:
             return 0
 
         if (
-            num_computed_tokens > 0
-            and request.num_tokens - num_computed_tokens
-            <= self._skip_lookup_local_tail_tokens
-        ):
-            # vLLM's prefix cache holds all of the prompt but a short tail, so
-            # a lookup could add at most that tail, while the scheduler would
-            # wait for its answer. Report no external tokens. The save path
-            # skips the chunks before the tail, which the count recorded here
-            # tells it: that count must sit on a chunk boundary.
-            self._requests_priority.setdefault(req_id, getattr(request, "priority", 0))
-            self.load_specs[req_id] = LoadSpec(
-                vllm_cached_tokens=num_computed_tokens,
-                lmcache_cached_tokens=num_computed_tokens
-                // self._lmcache_chunk_size
-                * self._lmcache_chunk_size,
-                can_load=False,
-            )
-            return 0
-
-        if (
             num_external_hit_tokens := self.lookup_client.lookup_cache(lookup_id=req_id)
         ) != -1:
             # -1 means no result cached
@@ -1438,6 +1418,30 @@ class LMCacheConnectorV1Impl:
                 num_external_hit_tokens,
                 req_id,
             )
+        elif (
+            num_computed_tokens > 0
+            and request.num_tokens - num_computed_tokens
+            <= self._skip_lookup_local_tail_tokens
+        ):
+            # vLLM's prefix cache holds all of the prompt but a short tail, so
+            # a lookup could add at most that tail, while the scheduler would
+            # wait for its answer. Report no external tokens. The save path
+            # skips the chunks before the tail, which the count recorded here
+            # tells it: that count must sit on a chunk boundary.
+            # NOTE: only a request without a lookup gets here. One whose
+            # lookup is in progress or answered goes on with it: the workers
+            # hold memory for it until its result is consumed.
+            # lookup_cache may have registered the request; no lookup follows.
+            self.lookup_client.clear_lookup_status(req_id)
+            self._requests_priority.setdefault(req_id, getattr(request, "priority", 0))
+            self.load_specs[req_id] = LoadSpec(
+                vllm_cached_tokens=num_computed_tokens,
+                lmcache_cached_tokens=num_computed_tokens
+                // self._lmcache_chunk_size
+                * self._lmcache_chunk_size,
+                can_load=False,
+            )
+            return 0
         else:
             logger.debug("Looking up cache for the first time for request %s!", req_id)
             self._requests_priority[req_id] = getattr(request, "priority", 0)
