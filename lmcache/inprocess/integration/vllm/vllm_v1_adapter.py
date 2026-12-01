@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from array import array
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import math
@@ -101,12 +101,19 @@ class DisaggSpec:
 tmp_disagg_tracker: dict[str, DisaggSpec] = {}
 
 
-def token_ids_buffer(token_ids, stop: Optional[int] = None) -> array:
-    """``token_ids[:stop]`` as an int32 array.
+def token_ids_buffer(
+    token_ids: Union[Sequence[int], array], stop: Optional[int] = None
+) -> array:
+    """Copy ``token_ids[:stop]`` into an int32 array.
 
-    One buffer to copy and to pickle, where a list is one Python int per
-    token. vLLM's own token buffer (an ``array`` subclass whose slices are
-    lists) is copied without going through Python ints.
+    Args:
+        token_ids: the token ids: a list, an int32 array, or vLLM's own token
+            buffer (an ``array`` subclass whose slices are lists), which is
+            copied without going through Python ints.
+        stop: the number of leading ids to copy. None copies all of them.
+
+    Returns:
+        A new ``array('i')`` with the ids, independent of ``token_ids``.
     """
     if isinstance(token_ids, array) and token_ids.typecode == "i":
         return array.__getitem__(token_ids, slice(0, stop))
@@ -230,14 +237,15 @@ class RequestTracker:
         preempted: bool = False,
         lmcache_cached_tokens: int = 0,
         vllm_cached_tokens: int = 0,
-        all_token_ids: Optional[list[int]] = None,
+        all_token_ids: Optional[Union[Sequence[int], array]] = None,
     ) -> None:
         """Update the request tracker when a running request is
         scheduled again
 
         vllm_cached_tokens: the number of tokens that are cached in vLLM
         is only used for preempted requests
-        all_token_ids: the full token list from the vLLM request, used to
+        all_token_ids: the full token ids from the vLLM request (a list, or
+        vLLM's token buffer when the tracker holds an int32 array), used to
         restore token_ids for preempted requests to ensure chunk keys match
         """
 
@@ -1737,7 +1745,11 @@ class LMCacheConnectorV1Impl:
                         f"Preempted request {req.req_id} not found "
                         "in _unfinished_requests"
                     )
-                    all_token_ids = list(vllm_request.all_token_ids)
+                    all_token_ids = (
+                        vllm_request.all_token_ids
+                        if isinstance(request_tracker.token_ids, array)
+                        else list(vllm_request.all_token_ids)
+                    )
 
                 request_tracker.update(
                     req.new_token_ids,
@@ -1864,7 +1876,13 @@ class LMCacheConnectorV1Impl:
 
             # Pass all_token_ids for preempted requests to restore
             # token_ids correctly for chunk key computation
-            all_token_ids = list(request.all_token_ids) if preempted else None
+            all_token_ids = None
+            if preempted:
+                all_token_ids = (
+                    request.all_token_ids
+                    if isinstance(request_tracker.token_ids, array)
+                    else list(request.all_token_ids)
+                )
 
             request_tracker.update(
                 new_token_ids,

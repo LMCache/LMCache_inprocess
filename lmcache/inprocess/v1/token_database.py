@@ -13,6 +13,7 @@ TODO(baoloongmao): Move this to vllm_v1_adapter to decouple from vLLM
 
 # Standard
 from array import array
+from collections import OrderedDict
 from hashlib import blake2b
 from typing import Any, Iterable, List, Optional, Tuple, Union
 import abc
@@ -34,7 +35,7 @@ logger = init_logger(__name__)
 NONE_HASH = 0
 
 # Entries of the memo of chunk hashes of int32 token buffers (see _hash_tokens);
-# it is emptied when full.
+# when it is full, the least recently used entry makes room for a new one.
 _BUFFER_CHUNK_HASHES_MAX = 200_000
 
 
@@ -95,7 +96,9 @@ class TokenDatabase(metaclass=abc.ABCMeta):
         self.hash_func = self._get_vllm_hash_func(hash_algorithm)
 
         # (previous hash, digest of the chunk's int32 bytes) -> chunk hash
-        self._buffer_chunk_hashes: dict[tuple[Optional[int], bytes], int] = {}
+        self._buffer_chunk_hashes: OrderedDict[tuple[Optional[int], bytes], int] = (
+            OrderedDict()
+        )
 
         # Initialize NONE_HASH (vLLM >= PR#20511)
         # NOTE: For centralized cache sharing, ensure PYTHONHASHSEED is
@@ -207,7 +210,7 @@ class TokenDatabase(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def process_tokens(
         self,
-        tokens: Optional[Union[torch.Tensor, List[int]]] = None,
+        tokens: Optional[Union[torch.Tensor, List[int], array]] = None,
         hashes: Optional[List[int]] = None,
         offsets: Optional[List[int]] = None,
         mask: Optional[torch.Tensor] = None,
@@ -216,7 +219,8 @@ class TokenDatabase(metaclass=abc.ABCMeta):
     ) -> Iterable[ProcessTokensResult]:
         """Process the tokens and return the corresponding cache engine keys.
 
-        :param Optional[Union[torch.Tensor, List[int]]] tokens: The tokens to process.
+        :param Optional[Union[torch.Tensor, List[int], array]] tokens: The
+            tokens to process.
 
         :param Optional[List[int]] hashes: The hashes to process. If provided,
             it will be used instead of tokens to generate cache engine keys.
@@ -282,16 +286,18 @@ class TokenDatabase(metaclass=abc.ABCMeta):
         prefix_hash: Optional[int] = None,
         extra_keys: Optional[list[Any]] = None,
     ) -> int:
-        # Token ids that arrive as an int32 buffer hash to what the same ids
-        # hash to as a list. Requests that share a prefix share its chunks,
-        # and a buffer is cheap to recognise, so a chunk seen before (same
-        # previous hash, same ids) takes its hash from a memo instead of
-        # turning 'chunk_size' ids into Python ints again.
+        # NOTE: an int32 buffer hashes like the same ids as a list. A chunk
+        # seen before (same previous hash, same ids) takes its hash from a memo.
         memo_key = None
-        if isinstance(tokens, array) and extra_keys is None:
-            memo_key = (prefix_hash, blake2b(tokens.tobytes(), digest_size=16).digest())
+        if isinstance(tokens, array) and tokens.typecode == "i" and extra_keys is None:
+            memo_key = (prefix_hash, blake2b(tokens, digest_size=16).digest())
             cached_hash = self._buffer_chunk_hashes.get(memo_key)
             if cached_hash is not None:
+                try:
+                    self._buffer_chunk_hashes.move_to_end(memo_key)
+                except KeyError:
+                    # Another thread dropped the entry meanwhile
+                    pass
                 return cached_hash
 
         if isinstance(tokens, torch.Tensor):
@@ -316,9 +322,10 @@ class TokenDatabase(metaclass=abc.ABCMeta):
             self.hash_func((canon_prefix, canon_tokens, canon_extra))
         )
         if memo_key is not None:
-            if len(self._buffer_chunk_hashes) >= _BUFFER_CHUNK_HASHES_MAX:
-                self._buffer_chunk_hashes.clear()
             self._buffer_chunk_hashes[memo_key] = chunk_hash
+            if len(self._buffer_chunk_hashes) > _BUFFER_CHUNK_HASHES_MAX:
+                # Drop the least recently used entry
+                self._buffer_chunk_hashes.popitem(last=False)
         return chunk_hash
 
 
@@ -360,8 +367,8 @@ class ChunkedTokenDatabase(TokenDatabase):
 
     def _chunk_tokens(
         self,
-        tokens: Union[torch.Tensor, List[int]],
-    ) -> Iterable[Union[torch.Tensor, List[int]]]:
+        tokens: Union[torch.Tensor, List[int], array],
+    ) -> Iterable[Union[torch.Tensor, List[int], array]]:
         """
         Chunk the tokens into chunks of size self.chunk_size.
 
@@ -384,7 +391,7 @@ class ChunkedTokenDatabase(TokenDatabase):
 
     def _prefix_hash(
         self,
-        token_chunks: Iterable[Union[torch.Tensor, List[int]]],
+        token_chunks: Iterable[Union[torch.Tensor, List[int], array]],
     ) -> Iterable[int]:
         prefix_hash = self._get_init_hash()
         for token_chunk in token_chunks:
@@ -394,7 +401,7 @@ class ChunkedTokenDatabase(TokenDatabase):
     @_lmcache_nvtx_annotate
     def process_tokens(
         self,
-        tokens: Optional[Union[torch.Tensor, List[int]]] = None,
+        tokens: Optional[Union[torch.Tensor, List[int], array]] = None,
         hashes: Optional[List[int]] = None,
         offsets: Optional[List[int]] = None,
         mask: Optional[torch.Tensor] = None,
@@ -403,7 +410,8 @@ class ChunkedTokenDatabase(TokenDatabase):
     ) -> Iterable[ProcessTokensResult]:
         """Process the tokens/hashes and return the corresponding cache engine keys.
 
-        :param Optional[Union[torch.Tensor, List[int]]] tokens: The tokens to process.
+        :param Optional[Union[torch.Tensor, List[int], array]] tokens: The
+            tokens to process.
 
         :param Optional[List[int]] hashes: The hashes to process. If provided,
             it will be used instead of tokens to generate cache engine keys.

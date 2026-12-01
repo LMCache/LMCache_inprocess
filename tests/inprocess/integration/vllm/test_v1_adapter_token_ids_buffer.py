@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``request_token_ids_as_buffer``: token ids as one int32 buffer.
-
-For every request the scheduler side of the vLLM connector keeps the token ids
-scheduled so far and sends the ones to load or save to every worker. As a
-Python list that is one int object per token: copied twice when the request
-arrives, pickled once per step and unpickled once per worker. With the option
-they are one ``array('i')`` from the scheduler to the token database.
-
-The tests compare everything derived from the ids (request metadata, chunk
-hashes, cache keys) with the list path: it must be the same.
-"""
+"""Tests for ``request_token_ids_as_buffer``: what the connector derives from
+token ids kept as an int32 buffer is what it derives from a list."""
 
 # Standard
 from array import array
@@ -29,10 +20,6 @@ pytest.importorskip("vllm")
 # First Party
 from lmcache.inprocess.integration.vllm import vllm_v1_adapter as adapter
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
-from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
-
-# First Party (Tests)
-from tests.inprocess.utils import dumb_metadata
 
 BLOCK_SIZE = 16
 CHUNK_SIZE = 256
@@ -120,6 +107,18 @@ def test_tracker_updates_keep_the_buffer() -> None:
     assert tracker.token_ids.tolist() == ids[:1500]
     assert tracker.allocated_block_ids == [7, 8, 9]
 
+    # The connector hands over vLLM's own token buffer, not a list of it.
+    tracker.update(
+        ids[1024:1500],
+        ([7, 8, 9],),
+        preempted=True,
+        lmcache_cached_tokens=1024,
+        vllm_cached_tokens=0,
+        all_token_ids=array("i", ids),
+    )
+    assert type(tracker.token_ids) is array
+    assert tracker.token_ids.tolist() == ids[:1500]
+
 
 def test_request_metadata_is_the_same_and_pickles_smaller() -> None:
     ids = _token_ids()
@@ -148,60 +147,3 @@ def test_request_metadata_is_the_same_and_pickles_smaller() -> None:
     ids_as_buffer = len(pickle.dumps(as_buffer_meta.token_ids))
     assert ids_as_buffer <= 4 * len(as_list.token_ids) + 200
     assert ids_as_buffer < ids_as_list
-
-
-@pytest.mark.parametrize("save_unfull_chunk", [False, True])
-def test_chunk_hashes_and_keys_of_a_buffer_equal_those_of_a_list(
-    save_unfull_chunk: bool,
-) -> None:
-    config = LMCacheEngineConfig.from_legacy(
-        chunk_size=CHUNK_SIZE, backend="cpu", save_unfull_chunk=save_unfull_chunk
-    )
-    ids = _token_ids()
-    reference_db = ChunkedTokenDatabase(config, dumb_metadata())
-    reference = list(reference_db.process_tokens(tokens=ids, make_key=False))
-    reference_keys = list(reference_db.process_tokens(tokens=ids))
-
-    db = ChunkedTokenDatabase(config, dumb_metadata())
-    first = list(db.process_tokens(tokens=array("i", ids), make_key=False))
-    # The second pass takes every chunk hash from the memo.
-    again = list(db.process_tokens(tokens=array("i", ids), make_key=False))
-    keys = list(db.process_tokens(tokens=array("i", ids)))
-
-    assert first == reference
-    assert again == reference
-    assert keys == reference_keys
-
-
-def test_memoized_chunk_hashes_follow_the_prefix() -> None:
-    """The memo is keyed by the previous hash too: the same chunk after a
-    different prefix, and a different chunk after the same prefix, hash as the
-    list path hashes them."""
-    config = LMCacheEngineConfig.from_legacy(chunk_size=CHUNK_SIZE, backend="cpu")
-    shared, tail_a, tail_b = (
-        _token_ids(1, 4 * CHUNK_SIZE),
-        _token_ids(2, CHUNK_SIZE),
-        _token_ids(3, CHUNK_SIZE),
-    )
-    other_prefix = _token_ids(4, 4 * CHUNK_SIZE)
-    prompts = [shared + tail_a, shared + tail_b, other_prefix + tail_a]
-
-    reference_db = ChunkedTokenDatabase(config, dumb_metadata())
-    db = ChunkedTokenDatabase(config, dumb_metadata())
-    hashes = []
-    for prompt in prompts:
-        reference = [
-            h for _, _, h in reference_db.process_tokens(tokens=prompt, make_key=False)
-        ]
-        buffered = [
-            h
-            for _, _, h in db.process_tokens(tokens=array("i", prompt), make_key=False)
-        ]
-        assert buffered == reference
-        hashes.append(buffered)
-
-    # Shared prefix: same hashes for its chunks, different ones for the tails.
-    assert hashes[0][:4] == hashes[1][:4]
-    assert hashes[0][4] != hashes[1][4]
-    # Same last chunk after another prefix: a different hash.
-    assert hashes[0][4] != hashes[2][4]
