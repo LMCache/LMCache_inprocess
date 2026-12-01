@@ -513,12 +513,16 @@ class MooncakestoreConnector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
-        """Non-blocking batched get through :meth:`batched_get`.
+        """Get the keys with a single :meth:`batched_get` call.
 
-        The base implementation gathers one :meth:`get` per key, which this
-        connector does not support, so every async load failed and recomputed.
-        Returns the consecutive prefix of hits and releases anything retrieved
-        after the first miss, as the base implementation does.
+        Args:
+            lookup_id: Identifier for this lookup operation (unused).
+            keys: List of keys to get.
+
+        Returns:
+            The consecutive hits from the first key up to the first miss, owned
+            by the caller; empty if the first key misses. Objects retrieved
+            after the first miss are released.
         """
         results = await self.batched_get(keys)
         memory_objs: List[MemoryObj] = []
@@ -596,9 +600,24 @@ class MooncakestoreConnector(RemoteConnector):
         try:
             # Single RPC call for multiple chunks
             logger.debug("Calling batch_get_into with %d keys", len(key_strs))
-            bytes_read_list = await asyncio.to_thread(
-                self.store.batch_get_into, key_strs, buffer_ptrs, buffer_sizes
+            read_task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self.store.batch_get_into, key_strs, buffer_ptrs, buffer_sizes
+                )
             )
+            try:
+                # Shielded: cancelling this coroutine (e.g. a caller's timeout)
+                # does not stop the read, which keeps writing into the buffers.
+                bytes_read_list = await asyncio.shield(read_task)
+            except asyncio.CancelledError:
+                # Release the buffers only once the read is done with them
+                read_task.add_done_callback(
+                    lambda task: self._release_after_cancelled_read(
+                        task,
+                        [memory_objs[i] for i in valid_idx],
+                    )
+                )
+                raise
             logger.debug("batch_get_into returned: %s", bytes_read_list)
 
             # Assemble the final result list
@@ -629,6 +648,25 @@ class MooncakestoreConnector(RemoteConnector):
             for i in valid_idx:
                 memory_objs[i].ref_count_down()  # type: ignore
             return [None] * len(keys)
+
+    @staticmethod
+    def _release_after_cancelled_read(
+        read_task: "asyncio.Future[Any]", memory_objs: List[MemoryObj]
+    ) -> None:
+        """Release the buffers of a batch_get_into call whose caller was cancelled.
+
+        Args:
+            read_task: The finished read.
+            memory_objs: The buffers the read was given.
+        """
+        if read_task.cancelled():
+            # The read thread may still be writing: keep the buffers
+            return
+        exc = read_task.exception()
+        if exc is not None:
+            logger.warning("batch_get_into failed after cancellation: %s", exc)
+        for memory_obj in memory_objs:
+            memory_obj.ref_count_down()
 
     async def _batch_get_buffer(
         self, keys: List[CacheEngineKey]
