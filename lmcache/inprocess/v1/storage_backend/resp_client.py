@@ -102,6 +102,12 @@ class RESPClient:
                                 fut.set_result(list(result_bools))
                             else:
                                 fut.set_result([])
+                        elif op == "batch_get":
+                            # per-key GET results (False: buffer not filled)
+                            if result_bools is not None:
+                                fut.set_result(list(result_bools))
+                            else:
+                                fut.set_result([])
                         else:
                             fut.set_result(None)
                     else:
@@ -170,14 +176,20 @@ class RESPClient:
         fut = self._register_future_sync("exists", future_id)
         return fut.result()
 
-    async def batch_get(self, keys: list[str], bufs: list[memoryview]) -> None:
+    async def batch_get(self, keys: list[str], bufs: list[memoryview]) -> list[bool]:
+        """Read each key into its buffer.
+
+        Returns:
+            One bool per key. False means the read of that key failed (for
+            example the key does not exist) and its buffer was not filled.
+        """
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
         future_id = int(self._client.submit_batch_get(keys, bufs))
         fut = self._register_future_async("batch_get", future_id)
         return await fut
 
-    def batch_get_sync(self, keys: list[str], bufs: list[memoryview]) -> None:
+    def batch_get_sync(self, keys: list[str], bufs: list[memoryview]) -> list[bool]:
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
         future_id = int(self._client.submit_batch_get(keys, bufs))

@@ -90,8 +90,9 @@ class RESPConnector(RemoteConnector):
         if not isinstance(recv_buf, memoryview):
             recv_buf = memoryview(recv_buf)
         results = await self.client.get(key_str, recv_buf)
-        # key not found: the buffer was never filled
-        if isinstance(results, list) and results and not results[0]:
+        # the read failed (e.g. key not found): the buffer was never filled
+        if not results[0]:
+            logger.debug("RESP GET missed key %s", key_str)
             memory_obj.ref_count_down()
             return None
         return memory_obj
@@ -160,12 +161,16 @@ class RESPConnector(RemoteConnector):
             for memory_obj in memory_objs
         ]
         results = await self.client.batch_get(key_strs, recv_bufs)
-        # keys not found were never filled: release them, return None
-        if isinstance(results, list):
-            for i, ok in enumerate(results):
-                if not ok and memory_objs[i] is not None:
-                    memory_objs[i].ref_count_down()
-                    memory_objs[i] = None
+        # keys that failed (e.g. not found) were never filled:
+        # release them, return None
+        num_missed = 0
+        for i, ok in enumerate(results):
+            if not ok:
+                memory_objs[i].ref_count_down()
+                memory_objs[i] = None
+                num_missed += 1
+        if num_missed:
+            logger.debug("RESP batched GET missed %d of %d keys", num_missed, len(keys))
         return memory_objs
 
     async def batched_get(

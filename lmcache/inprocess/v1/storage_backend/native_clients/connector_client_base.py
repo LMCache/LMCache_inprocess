@@ -58,9 +58,12 @@ class ConnectorClientBase(Generic[NativeClientT]):
                                 fut.set_result(list(result_bools))
                             else:
                                 fut.set_result([])
-                        elif op in ("batch_get", "get") and result_bools is not None:
-                            # per-key GET results (False: key not found)
-                            fut.set_result(list(result_bools))
+                        elif op == "batch_get":
+                            # per-key GET results (False: buffer not filled)
+                            if result_bools is not None:
+                                fut.set_result(list(result_bools))
+                            else:
+                                fut.set_result([])
                         else:
                             fut.set_result(None)
                     else:
@@ -97,7 +100,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
         self._pending[int(future_id)] = (fut, op, keepalive)
         return fut
 
-    async def get(self, key: str, buf: memoryview) -> Optional[list[bool]]:
+    async def get(self, key: str, buf: memoryview) -> list[bool]:
         return await self.batch_get([key], [buf])
 
     async def set(self, key: str, buf: memoryview) -> None:
@@ -107,9 +110,13 @@ class ConnectorClientBase(Generic[NativeClientT]):
         results = await self.batch_exists([key])
         return results[0]
 
-    async def batch_get(
-        self, keys: list[str], bufs: list[memoryview]
-    ) -> Optional[list[bool]]:
+    async def batch_get(self, keys: list[str], bufs: list[memoryview]) -> list[bool]:
+        """Read each key into its buffer.
+
+        Returns:
+            One bool per key. False means the read of that key failed (for
+            example the key does not exist) and its buffer was not filled.
+        """
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
         future_id = int(self._client.submit_batch_get(keys, bufs))  # type: ignore[attr-defined]
@@ -131,7 +138,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
     async def batched_exists(self, keys: list[str]) -> list[bool]:
         return await self.batch_exists(keys)
 
-    def get_sync(self, key: str, buf: memoryview) -> Optional[list[bool]]:
+    def get_sync(self, key: str, buf: memoryview) -> list[bool]:
         return self.batch_get_sync([key], [buf])
 
     def set_sync(self, key: str, buf: memoryview) -> None:
@@ -141,9 +148,7 @@ class ConnectorClientBase(Generic[NativeClientT]):
         results = self.batch_exists_sync([key])
         return results[0]
 
-    def batch_get_sync(
-        self, keys: list[str], bufs: list[memoryview]
-    ) -> Optional[list[bool]]:
+    def batch_get_sync(self, keys: list[str], bufs: list[memoryview]) -> list[bool]:
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
         future_id = int(self._client.submit_batch_get(keys, bufs))  # type: ignore[attr-defined]

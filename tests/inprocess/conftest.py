@@ -317,23 +317,23 @@ class MockRESPClient:
             arr = np.asarray(view, dtype=np.uint8, copy=False)
             arr.flat[:n] = np.frombuffer(data, dtype=np.uint8, count=n)
 
-    async def get(self, key: str, buf: memoryview) -> None:
-        data = self._store.get(key)
-        if data is None:
-            raise RuntimeError("key not found")
-        self._copy_into_buf(buf, data)
+    async def get(self, key: str, buf: memoryview) -> list[bool]:
+        return await self.batch_get([key], [buf])
 
     async def set(self, key: str, buf: memoryview) -> None:
         self._store[key] = bytes(buf.cast("B"))
 
-    async def batch_get(self, keys: list, bufs: list) -> None:
+    async def batch_get(self, keys: list, bufs: list) -> list[bool]:
+        """Return one bool per key; False leaves the buffer unfilled."""
         if len(keys) != len(bufs):
             raise ValueError("keys and bufs length mismatch")
+        results = []
         for k, b in zip(keys, bufs, strict=False):
             data = self._store.get(k)
-            if data is None:
-                raise RuntimeError("key not found")
-            self._copy_into_buf(b, data)
+            if data is not None:
+                self._copy_into_buf(b, data)
+            results.append(data is not None)
+        return results
 
     async def batch_set(self, keys: list, bufs: list) -> None:
         if len(keys) != len(bufs):
