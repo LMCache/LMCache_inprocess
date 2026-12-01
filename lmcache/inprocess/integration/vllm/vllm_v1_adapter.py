@@ -1634,6 +1634,10 @@ class LMCacheConnectorV1Impl:
         if self.lookup_client is None:
             return LMCacheConnectorMetadata()
 
+        # vLLM builds the connector metadata once, at the end of each
+        # scheduling pass.
+        self.lookup_client.end_scheduling_pass()
+
         force_skip_save = self.kv_role == "kv_consumer" or self.force_skip_save
 
         meta = LMCacheConnectorMetadata()

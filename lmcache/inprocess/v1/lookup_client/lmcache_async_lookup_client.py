@@ -12,6 +12,7 @@ import zmq
 # First Party
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config_base import _to_bool
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
@@ -28,11 +29,6 @@ from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
-# With lookup_backoff_once_per_pass, a backoff is skipped when the previous one
-# ended less than this many seconds ago: the call belongs to the same
-# scheduling pass, which has already waited.
-_SAME_PASS_WINDOW_SECS = 0.002
-
 
 # NOTE(Jiayi): Prefetch could load extra redundant cache if multiple
 # workers has different hit tokens.
@@ -47,7 +43,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
     - lookup_backoff_once_per_pass:
         the scheduler polls every waiting request in each scheduling pass,
         and by default waits lookup_backoff_time for each of them. If true,
-        it waits once per pass, default False.
+        it waits at most once between two end_scheduling_pass() calls,
+        default False.
     - lookup_server_worker_ids:
         is a config to control create lookup server on some workers.
         if mla is not enabled, default is [];
@@ -167,21 +164,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.lookup_backoff_time = float(
                 config.extra_config.get("lookup_backoff_time", self.lookup_backoff_time)
             )
-        self.backoff_once_per_pass = bool(
+        self.backoff_once_per_pass = _to_bool(
             config.get_extra_config_value("lookup_backoff_once_per_pass", False)
         )
-        # time.monotonic() at the end of the last backoff
-        self._last_backoff_end = 0.0
-
-    def _backoff(self) -> None:
-        """Wait before the scheduler polls again, at most once per pass."""
-        if (
-            self.backoff_once_per_pass
-            and time.monotonic() - self._last_backoff_end < _SAME_PASS_WINDOW_SECS
-        ):
-            return
-        time.sleep(self.lookup_backoff_time)
-        self._last_backoff_end = time.monotonic()
+        # Whether the current scheduling pass has already waited
+        self._backed_off_this_pass = False
 
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
         """
@@ -286,6 +273,17 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
     def cancel_lookup(self, lookup_id: str) -> None:
         """Mark lookup as aborted. Cleanup will happen after task finishes."""
         self.aborted_lookups.add(lookup_id)
+
+    def end_scheduling_pass(self) -> None:
+        self._backed_off_this_pass = False
+
+    def _backoff(self) -> None:
+        """Wait before the scheduler polls again, at most once per pass."""
+        if self.backoff_once_per_pass:
+            if self._backed_off_this_pass:
+                return
+            self._backed_off_this_pass = True
+        time.sleep(self.lookup_backoff_time)
 
     def _cleanup_finished_aborted_lookups(self) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""

@@ -75,3 +75,11 @@ class LookupClientInterface(metaclass=abc.ABCMeta):
             lookup_id: The lookup ID whose status needs to be cleared.
         """
         return
+
+    def end_scheduling_pass(self) -> None:
+        """
+        Tell the client that a scheduling pass is over: the scheduler has
+        made its lookup and lookup_cache calls for this pass, and the next
+        call belongs to a new pass. The integration calls it once per pass.
+        """
+        return

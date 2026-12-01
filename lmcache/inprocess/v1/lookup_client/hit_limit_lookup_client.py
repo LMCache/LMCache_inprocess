@@ -87,6 +87,9 @@ class HitLimitLookupClient(LookupClientInterface):
     def clear_lookup_status(self, lookup_id: str) -> None:
         self.actual_lookup_client.clear_lookup_status(lookup_id)
 
+    def end_scheduling_pass(self) -> None:
+        self.actual_lookup_client.end_scheduling_pass()
+
     def supports_producer_reuse(self) -> bool:
         return self.actual_lookup_client.supports_producer_reuse()
 
