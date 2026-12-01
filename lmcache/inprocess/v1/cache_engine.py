@@ -195,6 +195,11 @@ class LMCacheEngine:
         self.store_location = config.store_location
         self.retrieve_locations = config.retrieve_locations
 
+        # Opt-in: a store skips the chunks the local CPU backend already holds
+        self.store_skip_chunks_in_local_cpu = bool(
+            config.get_extra_config_value("store_skip_chunks_in_local_cpu", False)
+        )
+
         self.num_layers = metadata.kv_shape[0]
         self.fmt = None
         if self.use_layerwise:
@@ -478,11 +483,13 @@ class LMCacheEngine:
         # Opt-in: a chunk the local CPU backend already holds is not copied
         # from the GPU again. Other backends are not given the chunk by this
         # request either, so this only applies when the store targets all
-        # backends or the local CPU backend alone.
+        # backends or the local CPU backend alone. The check does not pin the
+        # chunk: one evicted right after it is not stored by this request.
         held_chunks_backend = None
-        if self.config.get_extra_config_value(
-            "store_skip_chunks_in_local_cpu", False
-        ) and self.store_location in (None, "LocalCPUBackend"):
+        if self.store_skip_chunks_in_local_cpu and self.store_location in (
+            None,
+            "LocalCPUBackend",
+        ):
             held_chunks_backend = self.storage_manager.storage_backends.get(
                 "LocalCPUBackend"
             )
@@ -578,6 +585,8 @@ class LMCacheEngine:
 
         # memory_objs might be empty, directly return to avoid sending tokens
         if not memory_objs:
+            # Finish the request, or its stats entry is kept forever.
+            self.stats_monitor.on_store_finished(store_stats, 0)
             return
 
         with store_stats.profile_from_gpu():
