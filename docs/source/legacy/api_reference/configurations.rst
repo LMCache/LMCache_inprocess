@@ -374,7 +374,7 @@ Settings for the remote backend (``remote_url``). These configurations are speci
      - Description
    * - remote_prefetch_write_back
      - false
-     - With ``enable_async_loading``, keep the chunks that a lookup prefetches from the remote store in the local CPU backend, so that later lookups for the same prefix read them from memory instead of fetching them again. Requires ``local_cpu: true``. A prefetch that finds no free local CPU memory without waiting counts as a miss (RESP connector).
+     - With ``enable_async_loading``, keep the chunks that a lookup prefetches from the remote store in the local CPU backend, so that later lookups for the same prefix read them from memory instead of fetching them again. Applies while the local CPU hot cache is on (``local_cpu: true``); while it is off the option has no effect, and a warning is logged if it is off at startup. With the RESP connector, such a prefetch does not wait for free local CPU memory: the first chunk that gets no memory without waiting, and the chunks after it, count as a miss.
 
 Nixl (as a storage backend) Configurations
 ------------------------------------------

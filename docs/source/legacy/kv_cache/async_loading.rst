@@ -107,6 +107,15 @@ Benefits
     - **Backpressure & Deadlock Avoidance**: ``AsyncSerializer`` with a weighted semaphore caps concurrent chunk retrievals based on allocator budget, preventing starvation or allocator lockups.
     - **Graceful Miss Path**: Immediate response with ``None`` hit tokens when nothing is retrievable; worker returns quickly without stalling the scheduler.
 
+Keeping prefetched chunks in the local CPU backend
+--------------------------------------------------
+
+By default, a chunk prefetched from the remote backend is released once the request that looked it up has loaded it, so every lookup for the same prefix fetches it again.
+With ``remote_prefetch_write_back: true`` in ``extra_config``, the prefetched chunks are also kept in the local CPU backend, and later lookups for the same prefix read them from memory.
+
+- The option applies while the local CPU hot cache is on (``local_cpu: true``). While it is off, prefetch behaves as without the option.
+- With the RESP connector (``resp://`` remote URL), such a prefetch does not wait for free local CPU memory: if the memory for a chunk cannot be had without waiting, that chunk and the ones after it count as a miss and are recomputed.
+
 Comparison with vLLM Load Failure Recovery feature
 ---------------------------------------------------
 
