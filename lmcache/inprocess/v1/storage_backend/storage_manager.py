@@ -1876,24 +1876,17 @@ class StorageManager:
 
     @_locked_tier_state
     def abort_tier_load(self, lookup_id: str, epoch: int = 0) -> bool:
-        """Drop a queued GET. A GET already running is released when it finishes.
+        """Cancel a tier lookup or queued GET, deferring cleanup of active reads.
 
-        A lookup whose metadata contains is still running is recorded and
-        returns True. That coroutine unpins and does not start a GET. A storage
-        manager that never built the tier queue leaves cleanup to the caller.
-        An id that is neither open nor queued returns False so a finished
-        prefetch is still released.
-
-        A non-zero ``epoch`` only cancels that attempt. A newer lookup with the
-        same id is left alone, and this returns True so the caller does not
-        release the newer LOADING event.
+        A nonzero epoch targets only that attempt. Return True when the
+        cancellation is handled without caller cleanup; False leaves completed
+        prefetch cleanup to the caller.
         """
         queue = getattr(self, "tier_queue", None)
         if queue is None:
             return False
         if int(epoch) != 0:
             return self._abort_one_epoch(lookup_id, int(epoch))
-        current = int(self._tier_epoch_inflight.get(lookup_id, 0))
         job = queue.drop_if_waiting(lookup_id)
         if job is not None:
             self._unpin_tier_load(job)
@@ -1901,10 +1894,16 @@ class StorageManager:
             return True
         if queue.is_reading(lookup_id):
             reading = queue.reading_epoch(lookup_id)
-            self._tier_abort[lookup_id] = current if reading is None else reading
+            self._tier_abort[lookup_id] = (
+                int(self._tier_epoch_inflight.get(lookup_id, 0))
+                if reading is None
+                else reading
+            )
             return False
         if lookup_id in self._tier_open:
-            self._tier_abort[lookup_id] = current
+            self._tier_abort[lookup_id] = int(
+                self._tier_epoch_inflight.get(lookup_id, 0)
+            )
             return True
         self._tier_abort.pop(lookup_id, None)
         return False
