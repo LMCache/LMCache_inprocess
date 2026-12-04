@@ -419,6 +419,8 @@ class P2PBackend(StorageBackendInterface):
 
             remote_mem_indexes = msg.mem_indexes
             keys = [CacheEngineKey.from_string(key) for key in msg.keys]
+            if len(remote_mem_indexes) != len(keys):
+                raise ValueError("P2P keys and remote indexes have different lengths")
 
             # TODO(Jiayi): Optimally, there's no need to use async call
             # for some backends (e.g., local cpu) as there's overhead for
@@ -434,14 +436,20 @@ class P2PBackend(StorageBackendInterface):
                 keys=keys[:num_hit_chunks],
             )
 
+            if len(mem_objs) != num_hit_chunks:
+                raise RuntimeError("P2P local lookup and read counts differ")
             channel_transfer_spec = {
                 "receiver_id": receiver_id,
                 "remote_indexes": remote_mem_indexes[:num_hit_chunks],
             }
-            await self.transfer_channel.async_batched_write(
+            written = await self.transfer_channel.async_batched_write(
                 objects=mem_objs,
                 transfer_spec=channel_transfer_spec,
             )
+            if written != num_hit_chunks:
+                raise RuntimeError(
+                    f"P2P transfer wrote {written} of {num_hit_chunks} objects"
+                )
 
             return BatchedLookupAndGetRetMsg(num_hit_chunks=num_hit_chunks)
         except Exception as e:
