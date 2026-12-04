@@ -54,6 +54,16 @@ class CpuLookupPinLease:
     active: bool = True
 
 
+@dataclass(eq=False)
+class CpuTransferredPin:
+    backend: "LocalCPUBackend"
+    memory_obj: MemoryObj
+    active: bool = False
+
+    def release(self) -> None:
+        self.backend.release_transferred_pin(self)
+
+
 def _configured_preload_gib(config: LMCacheEngineConfig) -> float:
     value = float(config.preload_pool_size)
     if not math.isfinite(value) or value < 0:
@@ -220,7 +230,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # assumption: only one request is looked up at a time
         # (only one worker per cache engine)
         self.keys_in_request: List[CacheEngineKey] = []
-        self._lookup_pin_leases: dict[int, list[CpuLookupPinLease]] = {}
+        self._lookup_pin_leases: dict[
+            int, list[Union[CpuLookupPinLease, CpuTransferredPin]]
+        ] = {}
         self._deferred_removals: dict[CacheEngineKey, MemoryObj] = {}
 
         # Batched message sender for controller communication
@@ -405,18 +417,18 @@ class LocalCPUBackend(AllocatorBackendInterface):
         return mem_objs
 
     def _finish_lookup_lease_locked(
-        self, lease: CpuLookupPinLease, *, release_pin: bool
+        self, lease: Union[CpuLookupPinLease, CpuTransferredPin], *, release_pin: bool
     ) -> None:
         if not lease.active:
             return
+        if release_pin:
+            lease.memory_obj.unpin()
         lease.active = False
         owner_id = id(lease.memory_obj)
         leases = self._lookup_pin_leases[owner_id]
         leases.remove(lease)
         if not leases:
             del self._lookup_pin_leases[owner_id]
-        if release_pin:
-            lease.memory_obj.unpin()
 
     def release_lookup_pin_lease(self, leases: list[CpuLookupPinLease]) -> None:
         with self.cpu_lock:
@@ -425,6 +437,22 @@ class LocalCPUBackend(AllocatorBackendInterface):
                     self._finish_lookup_lease_locked(lease, release_pin=True)
                 except Exception:
                     logger.warning("Failed to release CPU lookup pin", exc_info=True)
+
+    def bind_transferred_pin(
+        self, key: CacheEngineKey, memory_obj: MemoryObj
+    ) -> CpuTransferredPin:
+        """Track a prefetch pin if its original CPU cache entry still exists."""
+        with self.cpu_lock:
+            active = self.hot_cache.get(key) is memory_obj and memory_obj.is_pinned
+            lease = CpuTransferredPin(self, memory_obj, active)
+            if active:
+                self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
+            return lease
+
+    def release_transferred_pin(self, lease: CpuTransferredPin) -> None:
+        """Release only this transferred pin, unless force removal invalidated it."""
+        with self.cpu_lock:
+            self._finish_lookup_lease_locked(lease, release_pin=True)
 
     async def batched_async_contains_with_pin_lease(
         self, lookup_id: str, keys: List[CacheEngineKey]

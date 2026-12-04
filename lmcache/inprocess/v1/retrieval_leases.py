@@ -5,7 +5,11 @@ from contextlib import contextmanager
 from threading import Condition, RLock, get_ident
 from typing import Any
 
-from lmcache.inprocess.v1.event_manager import EventType, prefetch_owns_pin
+from lmcache.inprocess.v1.event_manager import (
+    PREFETCH_PIN_OWNERSHIP_ATTR,
+    EventType,
+    prefetch_owns_pin,
+)
 
 
 class RetrievalLeases:
@@ -23,7 +27,7 @@ class RetrievalLeases:
         self._closing = False
         self._readers = 0
         self._reader_threads: dict[int, int] = {}
-        self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, bool], ...]] = {}
+        self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, Any], ...]] = {}
         self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
         self._retiring_remove: dict[tuple[str, int], Any] = {}
         self._pending: dict[tuple[str, int], list[bool]] = {}
@@ -154,7 +158,7 @@ class RetrievalLeases:
                 raise
             return tuple((key, obj) for key, obj, _ in entries)
 
-    def take_or_borrow(self, event_manager, req_id: str, epoch: int):
+    def take_or_borrow(self, event_manager, req_id: str, epoch: int, pin_binder=None):
         """Take a completed event once, then lend its retained results."""
         with self._lock:
             key = (req_id, epoch)
@@ -167,11 +171,18 @@ class RetrievalLeases:
                 if future is None:
                     return None
                 tiers = future.result()
-                self._entries[key] = tuple(
+                entries = [
                     (item_key, obj, prefetch_owns_pin(future, item_key))
                     for tier in tiers
                     for item_key, obj in tier
-                )
+                ]
+                self._entries[key] = tuple(entries)
+                ownership = getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
+                if pin_binder is not None:
+                    for index, (item_key, obj, owns_pin) in enumerate(entries):
+                        if item_key in ownership and owns_pin:
+                            entries[index] = (item_key, obj, pin_binder(item_key, obj))
+                            self._entries[key] = tuple(entries)
             return self.borrow(req_id, epoch)
 
     def retire_or_abandon(self, event_manager, req_id: str, epoch: int, remove=None):
@@ -217,7 +228,11 @@ class RetrievalLeases:
                         continue
                 if owns_pin:
                     try:
-                        obj.unpin()
+                        release = getattr(owns_pin, "release", None)
+                        if callable(release):
+                            release()
+                        else:
+                            obj.unpin()
                         item[1] = False
                     except Exception as exc:
                         failures.append(exc)

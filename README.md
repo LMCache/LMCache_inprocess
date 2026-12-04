@@ -38,6 +38,8 @@ Waiting for tracked work uses `blocking_timeout_secs`; a timeout keeps storage
 open and allows close to be retried after the work finishes.
 In the test path, CPU-tier removal waits for independent pins; direct object
 unpins outside the engine/backend may delay removal until the next recheck.
+Claimed CPU prefetch pins are tracked by object identity so a force removal
+can invalidate the old pin without consuming a later holder's pin.
 Close refuses to destroy storage while a registered CPU removal remains pinned;
 other untracked pins and concurrent operations are not covered by this guard.
 Controlled tests of the actual PD remove methods show different sync/async

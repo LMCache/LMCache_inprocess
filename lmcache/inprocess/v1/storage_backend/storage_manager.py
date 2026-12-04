@@ -1887,6 +1887,12 @@ class StorageManager:
             if backend_name == "LocalCPUBackend" or backend_name == "LocalDiskBackend":
                 backend.touch_cache()
 
+    def bind_cpu_prefetch_pin(self, key: CacheEngineKey, memory_obj: MemoryObj):
+        """Bind transferred CPU pin ownership to the specific cache object."""
+        backend = self.storage_backends.get("LocalCPUBackend")
+        bind = getattr(backend, "bind_transferred_pin", None)
+        return bind(key, memory_obj) if callable(bind) else False
+
     def remove_retrieved_if_owned(
         self,
         key: CacheEngineKey,

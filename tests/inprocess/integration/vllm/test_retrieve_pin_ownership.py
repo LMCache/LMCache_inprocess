@@ -957,6 +957,90 @@ def test_repeatable_lease_removes_cpu_entries_without_other_pins(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=0)
 
 
+@pytest.mark.parametrize("cleanup", ["unpin", "cancel"])
+@pytest.mark.parametrize("force_before_claim", [False, True])
+def test_claimed_cpu_pin_invalidation_preserves_later_owner(
+    cache_case, cleanup, force_before_claim
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key, old = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", [key]))
+    _complete_prefetch(engine, [(key, prefetched[0])])
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {key: True})
+    if not force_before_claim:
+        assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    old.ref_count_up()  # Independent holder of the detached object.
+    assert backend.remove(key, force=True)
+    old.pin()  # A later independent pin must not be consumed by the old lease.
+    replacement = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    with backend.cpu_lock:
+        backend.hot_cache[key] = replacement
+    if force_before_claim:
+        assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    if cleanup == "unpin":
+        engine.lookup_unpin("A")
+    else:
+        engine.cleanup_memory_objs("A")
+    assert old.metadata.pin_count == 1 and old.get_ref_count() == 1
+    assert backend.hot_cache[key] is replacement and replacement.get_ref_count() == 1
+    old.unpin()
+    old.ref_count_down()
+    assert backend.remove(key, force=True)
+    assert replacement.get_ref_count() == 0
+
+
+def test_claimed_cpu_pin_handle_is_removed_after_normal_retirement(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", [key]))
+    _complete_prefetch(engine, [(key, prefetched[0])])
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {key: True})
+    assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    assert len(backend._lookup_pin_leases[id(obj)]) == 1
+    engine.lookup_unpin("A")
+    assert id(obj) not in backend._lookup_pin_leases
+    assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 0
+
+
+def test_claimed_cpu_pin_release_can_retry_after_failure(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", [key]))
+    _complete_prefetch(engine, [(key, prefetched[0])])
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {key: True})
+    assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    original = obj.unpin
+    attempts = 0
+
+    def fail_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("unpin failed")
+        original()
+
+    monkeypatch.setattr(obj, "unpin", fail_once)
+    with pytest.raises(RuntimeError, match="Failed to retire"):
+        engine.lookup_unpin("A")
+    assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 2
+    assert backend._lookup_pin_leases[id(obj)][0].active
+    engine.lookup_unpin("A")
+    assert obj.metadata.pin_count == 0 and obj.get_ref_count() == 1
+    assert id(obj) not in backend._lookup_pin_leases
+
+
 def test_cpu_deferred_removal_reaps_after_direct_unpin(cache_case):
     backend = cache_case.backend
     key, obj = cache_case.keys[0], cache_case.memory_objs[0]

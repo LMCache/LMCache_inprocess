@@ -2096,6 +2096,9 @@ class LMCacheEngine:
                     self.event_manager,
                     kwargs["req_id"],
                     int(kwargs.get("lookup_epoch") or 0),
+                    pin_binder=getattr(
+                        self.storage_manager, "bind_cpu_prefetch_pin", None
+                    ),
                 )
                 if borrowed is None:
                     return [], 0
