@@ -165,9 +165,20 @@ On metadata lookup completion the worker now removes the in-flight epoch only
 if it still belongs to that attempt. Tests cover 1,000 hit and miss IDs and
 an older same-ID lookup finishing while a newer lookup remains active; related
 regressions passed 206 tests with vLLM/device stubs. Ruff, Python compilation,
-source/wheel builds and package checks passed. Concurrent generations can
-still race when publishing results; early cancellation records, process
-faults and real devices remain open. Local only; not pushed.
+source/wheel builds and package checks passed. The overlapping lookup result
+case is addressed below; early cancellation records, process faults and real
+devices remain open. Local only; not pushed.
+
+### Overlapping metadata lookups
+
+The worker retains the newest epoch while older same-ID metadata lookups are
+still running. A stale result cannot replace a newer queued result, and releases
+only pins acquired by that stale lookup. Controlled tests cover two completion
+orders, hits and misses, pin on/off, and distinct IDs; related regressions
+passed 215 tests with vLLM/device stubs. Ruff, Python compilation, source/wheel
+builds and package checks passed. Object replacement between lookup and unpin,
+duplicate same-epoch requests, restart and real-device behavior remain open.
+Local only; not pushed.
 
 ### Unused asynchronous prefetch
 

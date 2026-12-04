@@ -116,6 +116,7 @@ def test_cancel_waits_for_metadata_queue_publication():
     manager._tier_cancelled = {}
     manager._tier_open = set()
     manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
     manager.tier_queue = TierWorkerQueue()
     manager.event_manager = EventManager()
     manager.async_lookup_server = SimpleNamespace(

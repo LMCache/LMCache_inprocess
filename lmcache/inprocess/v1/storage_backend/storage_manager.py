@@ -295,6 +295,7 @@ class StorageManager:
         self._tier_cancelled: dict[str, set[int]] = {}
         self._tier_open: set[str] = set()
         self._tier_epoch_inflight: dict[str, int] = {}
+        self._tier_active_epochs: dict[str, set[int]] = {}
         self._tier_drain_task: Optional[asyncio.Task] = None
         self._tier_drain_again = False
         # An empty drain records the smallest waiting prefix here. A later
@@ -914,6 +915,11 @@ class StorageManager:
 
             if defer:
                 with self._tier_state_lock:
+                    if self._tier_epoch_inflight.get(lookup_id) != epoch:
+                        if pin:
+                            self._unpin_deferred(deferred_tiers)
+                        self._consume_tier_abort(lookup_id, epoch)
+                        return
                     if self._abort_matches(lookup_id, epoch):
                         self._unpin_deferred(deferred_tiers)
                         self._consume_tier_abort(lookup_id, epoch)
@@ -998,7 +1004,13 @@ class StorageManager:
         finally:
             if split:
                 with self._tier_state_lock:
+                    active = self._tier_active_epochs.get(lookup_id)
+                    if active is not None:
+                        active.discard(epoch)
                     if self._tier_epoch_inflight.get(lookup_id) == epoch:
+                        self._tier_open.discard(lookup_id)
+                    if not active:
+                        self._tier_active_epochs.pop(lookup_id, None)
                         self._tier_epoch_inflight.pop(lookup_id, None)
                         self._tier_open.discard(lookup_id)
 
@@ -1370,8 +1382,11 @@ class StorageManager:
                     reading = reading_epoch(lookup_id)
             if stale is not None and stale != epoch and stale != reading:
                 self._tier_abort.pop(lookup_id, None)
-        self._tier_epoch_inflight[lookup_id] = epoch
-        self._tier_open.add(lookup_id)
+        self._tier_active_epochs.setdefault(lookup_id, set()).add(epoch)
+        current = self._tier_epoch_inflight.get(lookup_id)
+        if current is None or epoch >= current:
+            self._tier_epoch_inflight[lookup_id] = epoch
+            self._tier_open.add(lookup_id)
 
     @_locked_tier_state
     def _abort_matches(self, lookup_id: str, epoch: int) -> bool:

@@ -331,6 +331,7 @@ def _manager(split: bool, backend: _Backend):
     manager._tier_cancelled = {}
     manager._tier_open = set()
     manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
     manager.loop = SimpleNamespace(is_running=lambda: False)
     manager.get_active_storage_backends = lambda search_range=None: [("disk", backend)]
     return manager
