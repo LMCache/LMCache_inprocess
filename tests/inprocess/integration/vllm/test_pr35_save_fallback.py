@@ -12,6 +12,7 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
 )
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+from lmcache.inprocess.v1.storage_backend.pd_backend import PDBackend
 from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
 
 
@@ -193,3 +194,66 @@ def test_blending_skips_fixed_chunk_admission_budget():
     )
     assert connector._pre_evict_save_batch([], layerwise=False) is None
     connector.lmcache_engine.pre_evict_for_save.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["pd", "cpu_disabled", "single_pool", "split_disabled", "known_zero", "known_one"],
+)
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_real_admission_engine_preserves_adapter_save_fallback(mode, layerwise):
+    request = SimpleNamespace(
+        req_id="request",
+        token_ids=[1, 2, 3, 4],
+        slot_mapping=torch.arange(4),
+        save_spec=SaveSpec(skip_leading_tokens=0, can_save=True),
+        is_last_prefill=True,
+        disagg_spec=None,
+        request_configs=None,
+    )
+    metadata = LMCacheConnectorMetadata(requests=[request])
+    if mode == "pd":
+        backend = PDBackend.__new__(PDBackend)
+    else:
+        backend = LocalCPUBackend.__new__(LocalCPUBackend)
+        backend.use_hot = mode != "cpu_disabled"
+        backend._split_pools = mode != "single_pool"
+        backend.aligned_store_slot_bytes = MagicMock(return_value=4)
+        backend.ensure_free_chunks = MagicMock(return_value=int(mode == "known_one"))
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.config = SimpleNamespace(
+        split_metadata_lookup=mode != "split_disabled", enable_async_loading=True
+    )
+    engine.storage_manager = SimpleNamespace(allocator_backend=backend)
+    engine.lookup_unpin = MagicMock()
+    engine.store = MagicMock()
+    engine.store_layer = MagicMock(side_effect=lambda *args, **kwargs: iter([None]))
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._parent = SimpleNamespace(
+        _connector_metadata=metadata, _get_connector_metadata=lambda: metadata
+    )
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector.kv_role = "kv_both"
+    connector.use_layerwise = layerwise
+    connector.enable_blending = False
+    connector.config = SimpleNamespace(pd_bidirectional=False)
+    connector.num_layers = 1
+    connector._lmcache_chunk_size = 4
+    connector.device = "cpu"
+    connector.kv_caches = {"layer0": torch.zeros(1)}
+    connector._layerwise_save_storers = {}
+    if layerwise:
+        connector.save_kv_layer("layer0", torch.zeros(1), None)
+        store = engine.store_layer
+    else:
+        connector.wait_for_save()
+        store = engine.store
+    if mode == "known_zero":
+        store.assert_not_called()
+    else:
+        store.assert_called_once()
+        assert store.call_args.kwargs["drop_on_alloc_miss"] is (mode == "known_one")
+    if mode in ("known_zero", "known_one"):
+        backend.ensure_free_chunks.assert_called_once()
+    elif mode != "pd":
+        backend.ensure_free_chunks.assert_not_called()

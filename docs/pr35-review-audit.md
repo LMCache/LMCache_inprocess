@@ -8,7 +8,7 @@
 
 | 序号 | 邮件级别 | 原评审主题 | 线索与下一步 |
 | --- | --- | --- | --- |
-| 1 | blocker | Unconditional pre-evict/drop drops every store when pre_evict_for_save returns 0 (PD, Maru, local_cpu off, hidden free list) | 保存准入不可用时的回退计划 |
+| 1 | blocker | Unconditional pre-evict/drop drops every store when pre_evict_for_save returns 0 (PD, Maru, local_cpu off, hidden free list) | 保存准入不可用时的回退计划；适配器与实际引擎准入方法的受控组合测试见 [验证计划](pr35-save-fallback-integration-plan.md)，真实 PD/GPU 未验证 |
 | 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | 未消费预取的结束清理计划；注意力元数据缺失时的预取清理计划 |
 | 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | PR #35 与上游 main 整合计划 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | tier 查询和读取交接的线程同步计划 |
