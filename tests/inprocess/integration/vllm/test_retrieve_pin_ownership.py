@@ -4373,3 +4373,127 @@ def test_repeated_borrowed_reference_failure_is_retained(
         failing["value"] = False
         engine._repeat_retrieval_leases = None
         backend.unpin(key)
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("hits", [1, 2])
+def test_p2p_repeat_through_engine_and_storage_manager(
+    cache_case, monkeypatch, split, hits
+):
+    # Third Party
+    import msgspec
+
+    # First Party
+    from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        BatchedLookupAndGetRetMsg,
+    )
+    from tests.inprocess.v1.storage_backend.test_p2p_lookup_lease import make_peer
+
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.split_metadata_lookup = split
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    response = SimpleNamespace(send_response_to_scheduler=MagicMock())
+    engine.post_init(async_lookup_server=response)
+    manager = engine.storage_manager
+    cpu = manager.storage_backends["LocalCPUBackend"]
+    peer = make_peer()
+    peer.config = SimpleNamespace(save_unfull_chunk=False)
+    peer.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.KV_T2D
+    peer.local_cpu_backend = cpu
+    peer.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objects: list(range(len(objects)))
+    )
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+
+    async def controller(_message):
+        return BatchedP2PLookupRetMsg(layout_info=[("remote", "cpu", 2, "peer")])
+
+    sent = []
+
+    class Socket:
+        async def send(self, message):
+            sent.append(message)
+
+        async def recv(self):
+            return msgspec.msgpack.encode(
+                BatchedLookupAndGetRetMsg(num_hit_chunks=hits)
+            )
+
+    peer.lmcache_worker = SimpleNamespace(async_put_and_wait_msg=controller)
+    peer.target_peer_info_mapping = {
+        "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+    }
+    manager.storage_backends["P2PBackend"] = peer
+    allocated = []
+    allocate = cpu.allocate
+
+    def recording_allocate(*args, **kwargs):
+        obj = allocate(*args, **kwargs)
+        if obj is not None:
+            allocated.append(obj)
+        return obj
+
+    monkeypatch.setattr(cpu, "allocate", recording_allocate)
+    cache_case.connector.batched_to_gpu.reset_mock()
+    epoch = 9 if split else 0
+    try:
+        engine.async_lookup_and_prefetch(
+            "A",
+            tokens=cache_case.tokens[: 2 * CHUNK_SIZE],
+            search_range=["P2PBackend"],
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        masks = [
+            engine.retrieve(
+                cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+            )
+            for _ in range(2)
+        ]
+        assert (
+            masks[0].tolist()
+            == masks[1].tolist()
+            == [True] * (hits * CHUNK_SIZE) + [False] * ((2 - hits) * CHUNK_SIZE)
+        )
+        assert cache_case.connector.batched_to_gpu.call_count == 2
+        for transfer in cache_case.connector.batched_to_gpu.call_args_list:
+            assert transfer.args[0] == allocated[:hits]
+        assert len(sent) == 1
+        engine.lookup_unpin("A", epoch=epoch)
+        assert len(allocated) == 2
+        assert [obj.get_ref_count() for obj in allocated] == [0, 0]
+        assert [obj.metadata.pin_count for obj in allocated] == [0, 0]
+        assert not peer.lookup_id_to_peer_mapping
+    finally:
+        manager.storage_backends.pop("P2PBackend", None)
+        engine.close()

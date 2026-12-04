@@ -174,7 +174,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   the latest release-retry regression passed 341 tests. Full pre-commit,
   compilation and package checks passed locally. Cancellation reads its current
   epoch only when needed and documents its return value. CPU pre-eviction tests
-  follow the corresponding source directory. Failed CPU lookup pin rollbacks
+  follow the corresponding source directory. Controlled P2P tests now cover
+  the engine-to-storage-manager repeat-read path. Failed CPU lookup pin rollbacks
   are retained for retry without affecting independently held pins; disk lookup
   pin rollbacks and failed disk prefetch buffer releases use the same retry
   mechanism, including preparation failures and cancelled reads. A backend

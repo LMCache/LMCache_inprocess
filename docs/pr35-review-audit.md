@@ -24,7 +24,7 @@
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理及调度端代次、部分响应指标已实现；仍需核查异常及长期运行边界，见 [计划](pr35-scheduler-metrics-plan.md) |
 | 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
-| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，其他后端仍未完成 |
+| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，P2P 的引擎、管理器及后端调用链已通过本机受控测试，但默认配置、真实网络和其他后端仍未完成 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | 保存中途分配失败回滚与事件计划 |
 | 19 | minor | Other in-flight containers need the same safeguard | 已过滤旧协议未知/完成后的迟到响应，并跟踪部分发送；同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，仍需核对其他容器 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。相关异常与资源回归 73 项通过；不能据此声称全部代码中的异常都已逐处核查 |
