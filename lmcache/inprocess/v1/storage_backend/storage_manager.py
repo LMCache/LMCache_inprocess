@@ -950,6 +950,7 @@ class StorageManager:
                         tier_expected_chunks=list(tier_expected_chunks),
                         keys_per_chunk=keys_per_chunk,
                         epoch=epoch,
+                        owns_lookup_pins=pin,
                     )
                     accepted, replaced = self.tier_queue.note_lookup(
                         lookup_id, hit_tokens, load
@@ -1448,6 +1449,8 @@ class StorageManager:
                     )
 
     def _unpin_tier_load(self, load: TierLoad) -> None:
+        if not load.owns_lookup_pins:
+            return
         for backend, keys, _num_hit_chunks, _cum in load.tiers:
             unpin = getattr(backend, "unpin", None)
             if not callable(unpin):

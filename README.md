@@ -202,6 +202,16 @@ source/wheel builds and package checks passed. Resources acquired internally by
 a failing backend, object replacement and recovery from a failed unpin remain
 open. Local only; not pushed.
 
+### Waiting lookup pin ownership
+
+Queued tier lookups record whether they acquired lookup pins. Cancelling or
+replacing a `pin=False` lookup no longer unpins another holder's CPU object.
+Real LocalCPUBackend tests cover both pin settings and replacement order;
+related regressions passed 232 tests. Ruff, Python compilation, source/wheel
+builds and package checks passed. Pin ownership after GET, replacement of an
+object under the same key, backend failures and real devices remain open.
+Local only; not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or

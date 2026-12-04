@@ -123,6 +123,7 @@ class TierLoad:
     tier_expected_chunks: list[int]
     keys_per_chunk: int
     epoch: int = 0
+    owns_lookup_pins: bool = True
 
 
 class TierWorkerQueue:
