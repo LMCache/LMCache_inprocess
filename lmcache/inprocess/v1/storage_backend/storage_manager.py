@@ -1488,6 +1488,7 @@ class StorageManager:
                         lookup_lease,
                     )
                 )
+            all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
         except BaseException:
             try:
                 for task in loading_tasks:
@@ -1505,7 +1506,6 @@ class StorageManager:
                         tracker.finish_background()
             raise
 
-        all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
         setattr(all_done, LOADING_EPOCH_ATTR, int(load.epoch))
         setattr(
             all_done,
