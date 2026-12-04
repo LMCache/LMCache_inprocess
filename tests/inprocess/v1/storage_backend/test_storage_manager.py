@@ -52,6 +52,7 @@ class MockMemoryObj:
         self.obj_id = obj_id
         self.ref_count = 1
         self.ref_count_down_called = False
+        self.is_pinned = False
 
     def ref_count_down(self):
         self.ref_count -= 1

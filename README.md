@@ -208,3 +208,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：分层查询预登记后如协程创建或调度失败，回滚本次代次并保留同请求的其他活动代次；相关状态、清理和调度回归 260 项通过。未匹配取消记录的 TTL/容量边界、真实 GPU/vLLM 和 RDMA 仍需进一步验证或处理。
 
 - 本次修正：较新代次调度失败后保留隔离标记，防止仍运行的旧代次重新发布过时结果；真实异步交错测试验证旧 pin 归还，相关回归 261 项通过。真实 GPU/vLLM、RDMA 和取消记录容量边界仍未完成验证。
+
+- 本次完成：补全上游存储回调测试对象的未 pin 状态接口；磁盘读写、预取、取消、关闭和 StorageManager 回归 177 项通过。预取 pin 释放异常后的引用清理与重试仍需核查；真实 GPU/vLLM、RDMA 未验证。
