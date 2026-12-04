@@ -658,3 +658,80 @@ def test_split_partial_launch_failure_releases_close_count():
         manager.close()
 
     asyncio.run(run())
+
+
+def test_engine_close_retries_unconsumed_legacy_prefetch():
+    import asyncio
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+
+    manager = _manager(False, _Backend(0))
+    manager._prefetch_lifecycle_lock = threading.Lock()
+    manager._prefetch_inflight = 0
+    manager._prefetch_closing = False
+    manager._prefetch_release_queue = PrefetchReleaseQueue()
+    backend = MagicMock()
+    manager.storage_backends = {"backend": backend}
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.event_manager = EventManager()
+    engine._reclaim_failed_transfers = MagicMock(return_value=True)
+    engine.hidden_state_store = None
+    engine.lmcache_worker = None
+    obj = MagicMock(is_pinned=True)
+    obj.unpin.side_effect = [RuntimeError("unpin"), RuntimeError("unpin"), None]
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        engine.event_manager.add_event(EventType.LOADING, "r", future)
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "r", EventStatus.DONE
+        )
+        with pytest.raises(RuntimeError, match="failed prefetch releases"):
+            engine.close()
+        assert manager._prefetch_release_queue.pending_count() == 1
+        backend.close.assert_not_called()
+        obj.ref_count_down.assert_not_called()
+        engine.close()
+        assert manager._prefetch_release_queue.pending_count() == 0
+        obj.ref_count_down.assert_called_once_with()
+        backend.close.assert_called_once_with()
+    finally:
+        loop.close()
+
+
+def test_engine_close_preserves_done_prefetch_while_query_is_active():
+    import asyncio
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+
+    manager = _manager(False, _Backend(0))
+    manager._prefetch_lifecycle_lock = threading.Lock()
+    manager._prefetch_inflight = 0
+    manager._prefetch_closing = False
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.event_manager = EventManager()
+    obj = MagicMock(is_pinned=False)
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        engine.event_manager.add_event(EventType.LOADING, "r", future)
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "r", EventStatus.DONE
+        )
+        assert manager.begin_prefetch_query()
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            engine.close()
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "r")
+            == EventStatus.DONE
+        )
+        obj.ref_count_down.assert_not_called()
+        manager.finish_prefetch_query()
+    finally:
+        loop.close()

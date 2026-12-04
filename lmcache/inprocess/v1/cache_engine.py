@@ -2044,6 +2044,8 @@ class LMCacheEngine:
         """Close the cache engine and free all the resources"""
         logger.info("Closing LMCacheEngine...")
 
+        storage = getattr(self, "storage_manager", None)
+        events = getattr(self, "event_manager", None)
         leases = getattr(self, "_repeat_retrieval_leases", None)
         if leases is not None:
             storage_loop = getattr(self.storage_manager, "loop", None)
@@ -2070,6 +2072,14 @@ class LMCacheEngine:
                 EventType.LOADING, EventStatus.ONGOING
             ):
                 raise RuntimeError("Cannot close while prefetch events are ongoing")
+
+        begin_shutdown = getattr(storage, "begin_prefetch_shutdown", None)
+        if callable(begin_shutdown):
+            begin_shutdown()
+        if isinstance(events, EventManager) and events.get_events_count_by_status(
+            EventType.LOADING, EventStatus.ONGOING
+        ):
+            raise RuntimeError("Cannot close while prefetch events are ongoing")
 
         if not self._reclaim_failed_transfers():
             raise RuntimeError(
@@ -2100,6 +2110,19 @@ class LMCacheEngine:
                 ]
                 epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
                 leases.retire_detached(lookup_id, epoch, entries)
+        elif isinstance(events, EventManager):
+            release = getattr(storage, "release_prefetch_result", None)
+            if callable(release):
+                while event := events.pop_next_done(EventType.LOADING):
+                    _, future = event
+                    try:
+                        tiers = future.result()
+                    except Exception:
+                        logger.warning(
+                            "Completed prefetch failed during close", exc_info=True
+                        )
+                        continue
+                    release(tiers, future)
 
         retry_prefetch = getattr(self.storage_manager, "retry_prefetch_releases", None)
         if callable(retry_prefetch) and retry_prefetch() is False:

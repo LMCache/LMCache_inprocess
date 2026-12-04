@@ -1718,17 +1718,17 @@ class StorageManager:
                     group = asyncio.gather(*loading_tasks, return_exceptions=True)
 
                     def finish_failed(_):
-                        if tracker is not None:
-                            tracker.finish_background()
                         if retained:
                             self.finish_prefetch_query()
+                        if tracker is not None:
+                            tracker.finish_background()
 
                     group.add_done_callback(finish_failed)
                 else:
-                    if tracker is not None:
-                        tracker.finish_background()
                     if retained:
                         self.finish_prefetch_query()
+                    if tracker is not None:
+                        tracker.finish_background()
             raise
 
         setattr(all_done, LOADING_EPOCH_ATTR, int(load.epoch))
@@ -1761,10 +1761,10 @@ class StorageManager:
                     epoch=load.epoch,
                 )
             finally:
-                if tracker is not None:
-                    tracker.finish_background()
                 if retained:
                     self.finish_prefetch_query()
+                if tracker is not None:
+                    tracker.finish_background()
 
         all_done.add_done_callback(finish_tier)
         try:
@@ -2689,7 +2689,7 @@ class StorageManager:
                 raise RuntimeError("Unbalanced prefetch query lifecycle")
             self._prefetch_inflight -= 1
 
-    def _begin_prefetch_shutdown(self) -> None:
+    def begin_prefetch_shutdown(self) -> None:
         lock = getattr(self, "_prefetch_lifecycle_lock", None)
         if lock is None:
             return
@@ -2709,7 +2709,7 @@ class StorageManager:
 
     def _close_locked(self) -> None:
         logger.info("Closing StorageManager...")
-        self._begin_prefetch_shutdown()
+        self.begin_prefetch_shutdown()
         queue = getattr(self, "tier_queue", None)
         if (
             self._split_metadata_lookup_enabled()
