@@ -65,7 +65,7 @@ server.close()
 def wait_for_file(path, process, timeout=30):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if path.exists():
+        if path.exists() and path.stat().st_size > 0:
             return
         assert process.poll() is None, "worker exited before producing expected file"
         time.sleep(0.01)

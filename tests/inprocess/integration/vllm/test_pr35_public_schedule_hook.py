@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import threading
 
 import pytest
+import zmq
 
 from lmcache.inprocess.integration.vllm.lmcache_connector_v1 import (
     LMCacheConnectorV1Dynamic,
@@ -330,3 +331,37 @@ def test_legacy_failed_cleanup_keeps_id_reserved_until_retry():
     client._cleanup_finished_aborted_lookups(nonblocking=True)
     assert "skip" not in client.reqs_status
     assert "skip" not in client.aborted_lookups
+
+
+def test_split_send_timeout_is_stable_miss_without_affecting_other_request():
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.lock = threading.Lock()
+    client.tier_admission = TierAdmission()
+    client._tier_epoch = {}
+    client._tier_parts = {}
+    client.world_size = 2
+    first = MagicMock()
+    second = MagicMock(side_effect=zmq.Again())
+    client.push_sockets = [SimpleNamespace(send=first), SimpleNamespace(send=second)]
+    client.token_database = SimpleNamespace(
+        process_tokens=lambda _tokens, make_key: [(0, 4, 123)]
+    )
+    impl = make_impl(client)
+    req = request("failed")
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.lookup_phase("failed") == "miss"
+    assert client.tier_admission.inflight() == 0
+    assert first.call_count == 2  # query and best-effort cleanup
+    assert second.call_count == 2
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert first.call_count == 2
+    second.side_effect = None
+    assert impl.get_num_new_matched_tokens(request("other"), 0) is None
+    assert client.lookup_phase("other") == "pending"
+
+
+def test_split_other_submission_errors_are_not_hidden():
+    client = Client()
+    client.submit_lookup = MagicMock(side_effect=ValueError("broken"))
+    with pytest.raises(ValueError, match="broken"):
+        make_impl(client).get_num_new_matched_tokens(request("req"), 0)

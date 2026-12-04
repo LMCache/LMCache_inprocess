@@ -92,3 +92,13 @@ vLLM 0.33 调度器调用连接器后才检查 `skip_reading_prefix_cache`。先
 结果：实际客户端 PUSH socket 由发送线程设置有限发送超时，可用 extra_config 正整数 `lookup_zmq_send_timeout_ms` 配置，默认 1000 毫秒；实际 ZMQ IPC 不可达 worker 测试用 IMMEDIATE 强制暴露超时，确认向调用者抛出 `zmq.Again`，发送和接收线程正常退出。默认 ZMQ 可能先将消息缓存在本机，成功发送不证明远端收到；长时间故障、并发队列、混合版本和真实 vLLM/GPU 未验证。
 
 验证：关联回归 197 项通过；Ruff、Python compileall、源码包与 wheel 构建及 twine 检查通过。发送超时会向上层抛出异常，实际 vLLM 对该异常的处理及恢复仍需端到端验证。
+
+## 分层查询发送超时后的调度回退计划
+
+检查发现分层 hook 的 submit_lookup 在 ZMQ 发送超时时撤销代次并尝试旧代 cleanup，但 zmq.Again 会继续抛到 vLLM 调度器。只针对这一可识别的发送超时，在调度入口将该请求稳定标记为 miss，让本次及后续调度重新计算；其他程序错误继续抛出。使用真实 TierAdmission 与真实 submit_lookup、可控 socket 和真实不可达 ZMQ worker 分别验证状态、超时异常、cleanup 尝试、重复调用和其他请求，运行关联回归、编译构建、记录 README 并本地提交。旧协议可能部分发送且没有可区分代次，其异常与清理单独审查，不能宣称已修复；worker 断连后清理送达和真实 vLLM/GPU 仍未验证。
+
+结果：分层查询 ZMQ 发送超时会在 hook 回退到稳定 miss；真实客户端通过不可达 IPC 测试，以及受控两 worker 测试中部分发送后对各 worker 尝试旧代 cleanup、窗口释放、重复请求不再发送、其他请求可继续。其他异常仍向调用者抛出。worker 故障时 cleanup 可能发送失败，旧协议发送超时处理和真实 vLLM/GPU 尚未完成或验证。
+
+测试修正：跨进程记录文件可能已创建但尚未写入，等待条件改为文件非空再读取，避免将写入过程误判为 cleanup 缺失。
+
+验证：修正跨进程测试写入竞态后，关联回归 200 项通过；Ruff、Python 编译、源码包与 wheel 构建及 twine 检查通过。

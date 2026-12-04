@@ -122,7 +122,8 @@ Completed locally: late legacy lookup responses trigger cleanup through the
 same worker socket dispatcher used by queries; request IDs remain reserved
 while cleanup sends are pending or retrying. Worker PUSH sends have a finite
 timeout (default 1000 ms), configurable with the positive integer extra config
-`lookup_zmq_send_timeout_ms`; a timeout is reported to the caller. CPU tests
+`lookup_zmq_send_timeout_ms`; split lookup send timeouts fall back to a cache
+miss for that request, while the legacy client still reports the exception. CPU tests
 include a real client
 and a separate local ZeroMQ worker process with a stub storage engine.
 

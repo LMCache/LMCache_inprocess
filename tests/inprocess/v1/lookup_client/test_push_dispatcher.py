@@ -155,7 +155,10 @@ def test_client_rejects_invalid_send_timeout(timeout):
         LMCacheAsyncLookupClient(config, None)
 
 
-def test_actual_client_send_timeout_and_close_when_worker_unreachable(monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_actual_client_send_timeout_and_close_when_worker_unreachable(
+    monkeypatch, split
+):
     import lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client as module
 
     original_get_socket = module.get_zmq_socket
@@ -172,7 +175,10 @@ def test_actual_client_send_timeout_and_close_when_worker_unreachable(monkeypatc
 
     monkeypatch.setattr(module, "get_zmq_socket", socket_with_unreachable_worker)
     config = LMCacheEngineConfig.from_defaults(
-        chunk_size=4, extra_config={"lookup_zmq_send_timeout_ms": 100}
+        chunk_size=4,
+        enable_async_loading=split,
+        split_metadata_lookup=split,
+        extra_config={"lookup_zmq_send_timeout_ms": 100},
     )
     metadata = LMCacheMetadata(
         model_name="test_model",
@@ -189,8 +195,19 @@ def test_actual_client_send_timeout_and_close_when_worker_unreachable(monkeypatc
     sender = client._push_dispatcher._thread
     start = time.monotonic()
     try:
-        with pytest.raises(zmq.Again):
-            client.submit_lookup([1, 2, 3, 4], "req")
+        if split:
+            from tests.inprocess.integration.vllm import (
+                test_pr35_public_schedule_hook as hooks,
+            )
+
+            impl = hooks.make_impl(client)
+            req = hooks.request("req")
+            assert impl.get_num_new_matched_tokens(req, 0) == 0
+            assert client.lookup_phase("req") == "miss"
+            assert impl.get_num_new_matched_tokens(req, 0) == 0
+        else:
+            with pytest.raises(zmq.Again):
+                client.submit_lookup([1, 2, 3, 4], "req")
         assert time.monotonic() - start < 3
     finally:
         client.close()

@@ -3,6 +3,8 @@
 
 from typing import Any, Callable, Optional
 
+import zmq
+
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
     PHASE_MISS,
@@ -68,4 +70,13 @@ def offer_request_lookup(
     if prepared is None:
         return False
     token_ids, request_configs = prepared
-    return bool(submit(token_ids, lookup_id=req_id, request_configs=request_configs))
+    try:
+        return bool(
+            submit(token_ids, lookup_id=req_id, request_configs=request_configs)
+        )
+    except zmq.Again:
+        # submit_lookup has already retired its own failed generation and
+        # attempted worker cleanup. Keep the fallback stable until request end.
+        logger.warning("Lookup send timed out for request %s; recomputing", req_id)
+        admission.mark_unoffered_miss(req_id)
+        return False
