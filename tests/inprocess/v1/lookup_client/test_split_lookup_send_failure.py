@@ -25,6 +25,10 @@ def make_client():
     client.tier_admission = TierAdmission()
     client._tier_epoch = {}
     client._tier_parts = {}
+    client.reqs_status = {}
+    client.first_lookup_time = {}
+    client.res_for_each_worker = {}
+    client.aborted_lookups = set()
     client.world_size = 2
     client.push_sockets = [SimpleNamespace(send=MagicMock()) for _ in range(2)]
     client.token_database = SimpleNamespace(
@@ -266,3 +270,55 @@ def test_scheduler_tier_metrics_recover_after_send_failure():
     assert client._tier_metrics["epochs"].set.call_args_list[0].args == (1,)
     client._tier_metrics["epochs"].set.assert_called_with(0)
     client._tier_metrics["partial_responses"].set.assert_called_with(0)
+
+
+def test_legacy_ignores_untracked_and_duplicate_responses():
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status = {}
+    client.first_lookup_time = {}
+    client.res_for_each_worker = {}
+    client.aborted_lookups = set()
+    assert client.submit_lookup([1, 2, 3, 4], "active")
+    messages = iter(
+        [
+            LookupResponseMsg("unknown", 8),
+            LookupResponseMsg("active", 8),
+            LookupResponseMsg("active", 4),
+            LookupResponseMsg("active", 2),
+        ]
+    )
+
+    def recv(copy=False):
+        try:
+            return msgspec.msgpack.encode(next(messages))
+        except StopIteration:
+            client.running = False
+            raise zmq.Again() from None
+
+    client.pull_socket = SimpleNamespace(recv=recv)
+    client.running = True
+    client.process_responses_from_workers()
+    assert client.reqs_status == {"active": 4}
+    assert client.res_for_each_worker == {}
+
+
+def test_legacy_clear_discards_partial_responses():
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status = {"r": None}
+    client.first_lookup_time = {"r": 0}
+    client.res_for_each_worker = {"r": [8]}
+    client.clear_lookup_status("r")
+    assert not client.reqs_status
+    assert not client.res_for_each_worker
+
+
+def test_direct_legacy_preparation_failure_removes_registration():
+    client = make_client()
+    client.tier_admission = None
+    client.token_database.process_tokens = MagicMock(side_effect=ValueError("hash"))
+    with pytest.raises(ValueError, match="hash"):
+        client.submit_lookup([1], "r")
+    assert "r" not in client.reqs_status
+    assert "r" not in client.first_lookup_time

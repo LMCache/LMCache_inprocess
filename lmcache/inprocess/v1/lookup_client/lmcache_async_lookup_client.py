@@ -261,6 +261,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 epoch = self.tier_admission.generation(lookup_id)
                 self._tier_epoch[lookup_id] = epoch
                 self._publish_tier_metrics_locked()
+        else:
+            # A caller may submit directly without calling lookup_cache first.
+            # Register before sending so a fast response is not mistaken for
+            # an unsolicited or already retired request.
+            with self.lock:
+                if lookup_id not in self.reqs_status:
+                    self.reqs_status[lookup_id] = None
+                    self.first_lookup_time[lookup_id] = time.time()
 
         attempted_send = False
         sent_ranks: list[int] = []
@@ -286,6 +294,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 self.push_sockets[i].send(msg_buf, copy=False)
                 sent_ranks.append(i)
         except Exception as exc:
+            if self.tier_admission is None and not attempted_send:
+                with self.lock:
+                    self.reqs_status.pop(lookup_id, None)
+                    self.first_lookup_time.pop(lookup_id, None)
+                    self.res_for_each_worker.pop(lookup_id, None)
             if (
                 self.tier_admission is None
                 and attempted_send
@@ -388,6 +401,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     continue
 
                 with self.lock:
+                    if (
+                        lookup_id not in self.reqs_status
+                        or self.reqs_status[lookup_id] is not None
+                    ):
+                        logger.debug(
+                            "Ignoring untracked or completed lookup %s", lookup_id
+                        )
+                        continue
                     if lookup_id not in self.res_for_each_worker:
                         self.res_for_each_worker[lookup_id] = [res]
                     else:
@@ -440,6 +461,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 return
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
+            getattr(self, "res_for_each_worker", {}).pop(lookup_id, None)
             self._tier_parts = {
                 key: value
                 for key, value in self._tier_parts.items()
@@ -500,6 +522,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         with self.lock:
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
+            getattr(self, "res_for_each_worker", {}).pop(lookup_id, None)
             self.aborted_lookups.discard(lookup_id)
             self._legacy_retiring.discard(lookup_id)
             getattr(self, "_legacy_partial_ranks", {}).pop(lookup_id, None)
