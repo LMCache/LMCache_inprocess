@@ -4958,3 +4958,25 @@ def test_split_start_failure_preserves_remote_independent_pin(cache_case, monkey
     asyncio.run(run())
     assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
     assert cache_case.backend.unpin(key)
+
+
+@pytest.mark.parametrize("num_layers", [2, 4])
+@pytest.mark.parametrize("empty_input", [False, True])
+def test_layerwise_empty_lookup_returns_mask_without_gpu_transfer(
+    cache_case, monkeypatch, num_layers, empty_input
+):
+    engine = cache_case.engine
+    engine.num_layers = num_layers
+    tokens = [] if empty_input else cache_case.tokens
+    monkeypatch.setattr(
+        engine.storage_manager, "contains", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    cache_case.connector.batched_to_gpu.reset_mock()
+
+    steps = list(engine.retrieve_layer(tokens, req_id="missing"))
+
+    assert len(steps) == num_layers + 2
+    assert all(step is None for step in steps[:-1])
+    assert steps[-1].tolist() == [False] * len(tokens)
+    cache_case.connector.batched_to_gpu.assert_not_called()
