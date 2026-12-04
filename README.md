@@ -16,7 +16,9 @@ an already-started read owned until completion. Controlled tests also cover
 aggregate cancellation, GET runtime failure, and CPU pin ownership during
 failure. Exceptionally exiting workers attempt to reclaim undelivered buffers;
 if a buffer cannot be unpinned, its reference is retained and a warning is
-logged. Tests use CPU memory objects and backend substitutes. Non-CPU backend pin ownership, production worker and
+logged. Non-standard thread exceptions are reported to the awaiting caller
+without terminating the priority worker; the original cause is retained.
+Tests use CPU memory objects and backend substitutes. Non-CPU backend pin ownership, production worker and
 whole-loop shutdown, synchronous lookup-pin ownership, real vLLM and GPU
 behavior remain unverified.
 

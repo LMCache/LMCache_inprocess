@@ -4,6 +4,7 @@ import threading
 
 import pytest
 
+from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskWorker
 from tests.inprocess.utils import create_test_memory_obj
 from tests.inprocess.v1.storage_backend.test_disk_prefetch_prefix import (
     _backend,
@@ -79,6 +80,47 @@ def test_cancelled_disk_read_retains_buffers_until_completion(outcome):
         asyncio.run(run())
     finally:
         release_thread.set()
+        meta.unpin()
+        while memory.is_pinned:
+            memory.unpin()
+        while memory.get_ref_count():
+            memory.ref_count_down()
+
+
+def test_real_worker_reports_base_exception_and_accepts_next_job():
+    class WorkerAbort(BaseException):
+        pass
+
+    key, meta = _key(400), _meta("path")
+    meta.pin()
+    memory = create_test_memory_obj()
+    memory.ref_count_up()
+    memory.pin()
+    backend = _backend({key: meta}, [memory])
+    backend.read_file.side_effect = WorkerAbort("injected")
+
+    async def run():
+        worker = LocalDiskWorker(asyncio.get_running_loop(), max_workers=1)
+        backend.disk_worker = worker
+        try:
+            with pytest.raises(RuntimeError, match="worker terminated") as error:
+                await asyncio.wait_for(backend.batched_get_non_blocking("r", [key]), 3)
+            assert isinstance(error.value.__cause__, WorkerAbort)
+            assert memory.get_ref_count() == 1
+            assert memory.metadata.pin_count == 1
+            assert meta.pin_count == 1
+            assert (
+                await asyncio.wait_for(
+                    worker.submit_task("prefetch", lambda: "still running"), 3
+                )
+                == "still running"
+            )
+        finally:
+            await asyncio.wait_for(worker.executor.shutdown_async(), 3)
+
+    try:
+        asyncio.run(run())
+    finally:
         meta.unpin()
         while memory.is_pinned:
             memory.unpin()

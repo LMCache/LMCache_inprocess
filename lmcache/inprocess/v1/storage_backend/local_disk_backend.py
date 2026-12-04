@@ -722,7 +722,14 @@ class LocalDiskBackend(StorageBackendInterface):
 
         def execute_read(**kwargs):
             started.set()
-            return self.batched_async_load_bytes_from_disk(**kwargs)
+            try:
+                return self.batched_async_load_bytes_from_disk(**kwargs)
+            except Exception:
+                raise
+            except BaseException as exc:
+                # The priority executor forwards Exception to its awaiter, but
+                # a BaseException would otherwise terminate its worker task.
+                raise RuntimeError("Disk prefetch worker terminated") from exc
 
         try:
             return await self.disk_worker.submit_task(
