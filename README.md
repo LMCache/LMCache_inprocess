@@ -191,6 +191,17 @@ Ruff, Python compilation, source/wheel builds and package checks passed.
 Object replacement, repeated messages, restarts and real-device paths remain
 open. This change is local and not pushed.
 
+### Deferred lookup failure cleanup
+
+If a later tier lookup fails or is cancelled before queue ownership is
+transferred, earlier acquired pins are released and the matching cancellation
+record is removed. Once queued, pins remain with the queue even if scheduling
+fails. Tests also cover independent pins and one failed unpin; related
+regressions passed 228 tests with vLLM/device stubs. Ruff, Python compilation,
+source/wheel builds and package checks passed. Resources acquired internally by
+a failing backend, object replacement and recovery from a failed unpin remain
+open. Local only; not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or

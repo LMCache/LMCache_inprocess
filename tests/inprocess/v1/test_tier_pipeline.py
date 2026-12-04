@@ -718,7 +718,8 @@ def test_detach_restores_schedule_after_the_last_impl():
     assert Scheduler.schedule is original
 
 
-def test_lookup_while_reading_unpins_and_acks_miss():
+@pytest.mark.parametrize("pin", [False, True])
+def test_lookup_while_reading_unpins_and_acks_miss(pin):
     backend = _Backend(1)
     manager = _manager(True, backend)
     old_key = object()
@@ -735,11 +736,11 @@ def test_lookup_while_reading_unpins_and_acks_miss():
     new_key = object()
     asyncio.run(
         manager.async_lookup_and_prefetch(
-            "r", keys=[new_key], cum_chunk_lengths=[0, 4], epoch=2
+            "r", keys=[new_key], cum_chunk_lengths=[0, 4], epoch=2, pin=pin
         )
     )
     assert backend.gets == 0
-    assert backend.unpinned == [new_key]
+    assert backend.unpinned == ([new_key] if pin else [])
     assert manager.tier_queue.is_reading("r") is True
     assert manager.async_lookup_server.responses == [("r", 0, "lookup")]
     assert manager.async_lookup_server.epochs == [2]

@@ -832,12 +832,13 @@ class StorageManager:
                     # Cleanup arrived before this attempt was marked open.
                     return
                 self._track_tier_lookup(lookup_id, epoch)
+        deferred_tiers: list[tuple[Any, list[CacheEngineKey], int, list[int]]] = []
+        deferred_owned = split
         try:
             if split and self._abort_matches(lookup_id, epoch):
                 self._consume_tier_abort(lookup_id, epoch)
                 return
             defer = self._split_metadata_lookup_enabled()
-            deferred_tiers: list[tuple[Any, list[CacheEngineKey], int, list[int]]] = []
             for backend_name, backend in self.get_active_storage_backends(
                 search_range=search_range
             ):
@@ -918,16 +919,19 @@ class StorageManager:
                     if self._tier_epoch_inflight.get(lookup_id) != epoch:
                         if pin:
                             self._unpin_deferred(deferred_tiers)
+                        deferred_owned = False
                         self._consume_cancelled_epoch(lookup_id, epoch)
                         self._consume_tier_abort(lookup_id, epoch)
                         return
                     if self._consume_cancelled_epoch(lookup_id, epoch):
                         if pin:
                             self._unpin_deferred(deferred_tiers)
+                        deferred_owned = False
                         return
                     if self._abort_matches(lookup_id, epoch):
                         if pin:
                             self._unpin_deferred(deferred_tiers)
+                        deferred_owned = False
                         self._consume_tier_abort(lookup_id, epoch)
                         return
                     hit_tokens = (
@@ -950,10 +954,14 @@ class StorageManager:
                     accepted, replaced = self.tier_queue.note_lookup(
                         lookup_id, hit_tokens, load
                     )
+                    if accepted:
+                        deferred_owned = False
                     if replaced is not None:
                         self._unpin_tier_load(replaced)
                     if not accepted:
-                        self._unpin_deferred(deferred_tiers)
+                        if pin:
+                            self._unpin_deferred(deferred_tiers)
+                        deferred_owned = False
                         self._send_tier_ack(lookup_id, 0, "lookup", epoch)
                         return
                     self._send_tier_ack(lookup_id, hit_tokens, "lookup", epoch)
@@ -1007,6 +1015,14 @@ class StorageManager:
                     epoch=epoch,
                 )
             )
+        except BaseException:
+            if split:
+                if pin and deferred_owned:
+                    self._unpin_deferred(deferred_tiers)
+                with self._tier_state_lock:
+                    self._consume_cancelled_epoch(lookup_id, epoch)
+                    self._consume_tier_abort(lookup_id, epoch)
+            raise
         finally:
             if split:
                 with self._tier_state_lock:
@@ -1424,7 +1440,12 @@ class StorageManager:
             if not callable(unpin):
                 continue
             for key in keys:
-                unpin(key)
+                try:
+                    unpin(key)
+                except Exception:
+                    logger.warning(
+                        "Failed to release deferred pin %s", key, exc_info=True
+                    )
 
     def _unpin_tier_load(self, load: TierLoad) -> None:
         for backend, keys, _num_hit_chunks, _cum in load.tiers:
