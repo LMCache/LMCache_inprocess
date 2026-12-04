@@ -238,3 +238,9 @@ PD receiver 使用 `remove_after_retrieve`，其清理路径与普通读取的�
 实验开关当前拒绝磁盘配置。先不解除限制：用真实临时文件、LocalDiskBackend、CPU 分配器和独立事件循环，接入配置启用租约的实际引擎及 StorageManager 查询聚合，校验旧协议磁盘读取的实际字节、连续两次 retrieve、请求清理后的暂存 pin/引用及磁盘元数据 pin。引擎仍按允许的 CPU 配置构造后在测试中接入磁盘，不能视为已支持生产磁盘配置；GPU 复制和响应为替身，StorageManager 部分构造。测试通过后再决定能否覆盖分层及错误路径并解除限制；运行相关回归、编译构建和本地提交。
 
 结果：真实临时文件、LocalDiskBackend、CPU 分配器和独立事件循环中，旧协议 lookup/prefetch 后两次读取得到相同的文件字节，结束后三个暂存对象的引用/pin 及磁盘元数据 pin 均为零。关联回归 203 项通过。引擎先按 CPU 配置构造再于测试中接入磁盘；GPU 复制、响应和 StorageManager 关闭为替身，分层、真实 vLLM/GPU、错误恢复与生产磁盘配置仍未验证，限制保持不变。
+
+## 分层协议真实磁盘重复读取验证计划
+
+在已有真实文件、LocalDiskBackend 和 CPU 分配器测试中增加分层协议：实际引擎入口带非零 epoch，实际自动队列 drain 发出 lookup、reading、preloaded 响应；等待完成后连续读取两次并核对实际文件字节、按代次清理后的暂存引用与内存/磁盘 pin。引擎仍先以 CPU-only 实验配置构造，再由测试接入磁盘，StorageManager 部分构造并模拟未知容量；不把通过等同于解除磁盘限制或真实 vLLM/GPU 验证。执行关联回归、Ruff、编译构建，更新 README 与本地提交。
+
+结果：旧协议与分层协议均通过真实临时文件、磁盘后端、CPU 分配器及独立事件循环测试；分层响应均携带指定 epoch，两次读取字节一致，结束后三块暂存对象的引用/pin 和磁盘 metadata pin 均为零。关联回归 204 项通过。引擎仍在 CPU 配置下构造并由测试接入磁盘，StorageManager 部分构造并模拟未知容量；错误路径和真实 vLLM/GPU/多进程仍需验证，磁盘配置限制保持不变。

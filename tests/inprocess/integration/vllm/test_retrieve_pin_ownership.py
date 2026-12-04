@@ -3280,10 +3280,14 @@ def test_configured_repeat_retrieval_with_real_split_cpu_prefetch(
         manager.loop.close()
 
 
-def test_repeat_retrieval_with_real_disk_prefetch(cache_case, monkeypatch, tmp_path):
+@pytest.mark.parametrize("split", [False, True])
+def test_repeat_retrieval_with_real_disk_prefetch(
+    cache_case, monkeypatch, tmp_path, split
+):
     original = cache_case.engine
     config = copy.copy(original.config)
     config.enable_async_loading = True
+    config.split_metadata_lookup = split
     config.extra_config = {"experimental_repeat_retrieval": True}
     engine = LMCacheEngine(
         config,
@@ -3300,14 +3304,19 @@ def test_repeat_retrieval_with_real_disk_prefetch(cache_case, monkeypatch, tmp_p
     manager._tier_state_lock = threading.RLock()
     manager.tier_queue = TierWorkerQueue()
     manager._tier_abort = {}
+    manager._tier_cancelled = {}
     manager._tier_open = set()
     manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager._tier_drain_task = None
+    manager._tier_drain_again = False
     manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
     manager.async_lookup_server = SimpleNamespace(
         send_response_to_scheduler=MagicMock()
     )
     manager.loop = asyncio.new_event_loop()
     monkeypatch.setattr(manager, "close", MagicMock())
+    monkeypatch.setattr(manager, "_aligned_chunk_bytes", lambda: None)
     thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
     thread.start()
     disk = None
@@ -3345,7 +3354,10 @@ def test_repeat_retrieval_with_real_disk_prefetch(cache_case, monkeypatch, tmp_p
             staged[:] = objects
 
         cache_case.connector.batched_to_gpu.side_effect = record_copy
-        engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
+        epoch = 9 if split else 0
+        engine.async_lookup_and_prefetch(
+            "A", tokens=cache_case.tokens, pin=True, epoch=epoch
+        )
         for _ in range(500):
             if engine.event_manager.get_event_status(EventType.LOADING, "A") == (
                 EventStatus.DONE
@@ -3356,13 +3368,26 @@ def test_repeat_retrieval_with_real_disk_prefetch(cache_case, monkeypatch, tmp_p
             EventStatus.DONE
         )
         for _ in range(2):
-            assert engine.retrieve(cache_case.tokens, req_id="A").all()
+            assert engine.retrieve(
+                cache_case.tokens, req_id="A", lookup_epoch=epoch
+            ).all()
         assert copies == [payloads, payloads]
-        engine.lookup_unpin("A")
+        engine.lookup_unpin("A", epoch=epoch)
         assert [obj.get_ref_count() for obj in staged] == [0, 0, 0]
         assert [obj.metadata.pin_count for obj in staged] == [0, 0, 0]
         assert [disk.dict[key].pin_count for key in cache_case.keys] == [0, 0, 0]
         engine.close()
+        responses = (
+            manager.async_lookup_server.send_response_to_scheduler.call_args_list
+        )
+        if split:
+            assert responses == [
+                call("A", len(cache_case.tokens), "lookup", epoch),
+                call("A", 0, "reading", epoch),
+                call("A", len(cache_case.tokens), "preloaded", epoch),
+            ]
+        else:
+            assert responses == [call("A", len(cache_case.tokens), epoch=epoch)]
     finally:
         if disk is not None:
             disk.close()
