@@ -124,14 +124,14 @@ Repeated retrieval is enabled by default for asynchronous local CPU storage
 with optional local disk, P2P, a standard `redis://` or `s3://` remote. Set
 `extra_config.experimental_repeat_retrieval` to Boolean `false` to retain
 single-use behavior. Layerwise async repeated retrieval is supported for local
-CPU, disk and standard S3. Layerwise Redis or P2P, blending, PD, other remote protocols,
+CPU, disk and standard Redis or S3. Layerwise P2P, blending, PD, other remote protocols,
 GDS, Maru, NIXL and plugin storage do not auto-enable repeated retrieval; enabling it in those
 configurations is rejected. Those configurations still
 need repeated-retrieval support and verification. Controlled P2P get tests
 cover engine/storage-manager handoff, sender request handling, data bytes,
 repeat reads and cleanup using a controlled in-process transfer; real network
 and DMA remain unverified. Local Redis end-to-end tests cover repeated reads
-and missing data; cross-host Redis and TLS are unverified. S3 repeated reads
+and missing data, including layerwise reads;  cross-host Redis and TLS are unverified. S3 repeated reads
 are tested with the real CRT client over loopback HTTP, including layerwise
 reads and missing layers; cloud S3 and TLS remain unverified.
 

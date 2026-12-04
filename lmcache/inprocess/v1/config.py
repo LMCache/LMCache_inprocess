@@ -705,7 +705,10 @@ def validate_repeat_retrieval_config(config) -> bool:
             or (
                 (
                     remote_url is None
-                    or (isinstance(remote_url, str) and remote_url.startswith("s3://"))
+                    or (
+                        isinstance(remote_url, str)
+                        and remote_url.startswith(("s3://", "redis://"))
+                    )
                 )
                 and not getattr(config, "enable_p2p", False)
             )
@@ -723,7 +726,7 @@ def validate_repeat_retrieval_config(config) -> bool:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
             "storage with optional local disk, P2P, Redis or S3, "
-            "without blending; layerwise supports local CPU, disk and S3"
+            "without blending; layerwise supports local CPU, disk, Redis and S3"
         )
     if requested is False:
         return False

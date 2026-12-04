@@ -186,8 +186,9 @@ def test_cancelled_redis_batch_waits_and_releases():
 
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("layerwise", [False, True])
 def test_real_redis_config_repeats_engine_retrieval(
-    redis_endpoint, cache_case, monkeypatch, split, missing
+    redis_endpoint, cache_case, monkeypatch, split, missing, layerwise
 ):
     # Standard
     from unittest.mock import MagicMock
@@ -205,6 +206,7 @@ def test_real_redis_config_repeats_engine_retrieval(
         AdHocMemoryAllocator,
     )
     from tests.inprocess.integration.vllm.test_retrieve_pin_ownership import CHUNK_SIZE
+    import lmcache.inprocess.v1.cache_engine as cache_engine_module
     import lmcache.inprocess.v1.protocol as protocol
 
     monkeypatch.setattr(protocol, "REMOTE_METADATA_FMT", protocol.REMOTE_METADATA_FMT)
@@ -214,6 +216,7 @@ def test_real_redis_config_repeats_engine_retrieval(
     original = cache_case.engine
     config = copy.copy(original.config)
     config.enable_async_loading = True
+    config.use_layerwise = layerwise
     config.split_metadata_lookup = split
     config.remote_url = redis_endpoint
     config.extra_config = {}
@@ -230,6 +233,11 @@ def test_real_redis_config_repeats_engine_retrieval(
         MagicMock(),
         MagicMock(),
     )
+    if layerwise:
+        engine.num_layers = 2
+        monkeypatch.setattr(
+            cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+        )
     response = SimpleNamespace(send_response_to_scheduler=MagicMock())
     engine.post_init(async_lookup_server=response)
     manager = engine.storage_manager
@@ -237,16 +245,18 @@ def test_real_redis_config_repeats_engine_retrieval(
     redis_connector = remote.connection._connector
     assert isinstance(redis_connector, RedisConnector)
     assert engine._repeat_retrieval_leases is not None
+    keys = (
+        [layer for key in cache_case.keys[:2] for layer in key.split_layers(2)]
+        if layerwise
+        else cache_case.keys[:2]
+    )
     source = [
-        create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
-        for _ in range(2)
+        create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1])) for _ in keys
     ]
     payloads = []
     copies = []
     try:
-        for index, (key, obj) in enumerate(
-            zip(cache_case.keys[:2], source, strict=True)
-        ):
+        for index, (key, obj) in enumerate(zip(keys, source, strict=True)):
             data = bytes([index + 30]) * len(obj.byte_array)
             obj.byte_array.cast("B")[:] = data
             payloads.append(data)
@@ -254,15 +264,26 @@ def test_real_redis_config_repeats_engine_retrieval(
                 redis_connector.put(key, obj), manager.loop
             ).result(5)
         if missing:
-            key = cache_case.keys[1].to_string() + "kv_bytes"
+            key = keys[-1].to_string() + "kv_bytes"
             asyncio.run_coroutine_threadsafe(
                 redis_connector.connection.delete(key), manager.loop
             ).result(5)
-        cache_case.connector.batched_to_gpu.side_effect = (
-            lambda objs, *_args, **_kwargs: copies.append(
-                [bytes(obj.byte_array) for obj in objs]
+        if layerwise:
+
+            def consumer(*_args, **_kwargs):
+                for _ in range(2):
+                    objs = yield
+                    copies.append([bytes(obj.byte_array) for obj in objs])
+                yield
+                yield
+
+            cache_case.connector.batched_to_gpu.side_effect = consumer
+        else:
+            cache_case.connector.batched_to_gpu.side_effect = (
+                lambda objs, *_args, **_kwargs: copies.append(
+                    [bytes(obj.byte_array) for obj in objs]
+                )
             )
-        )
         allocated = []
         cpu = manager.local_cpu_backend
         allocate = cpu.allocate
@@ -295,17 +316,34 @@ def test_real_redis_config_repeats_engine_retrieval(
         )
         hits = 1 if missing else 2
         for _ in range(2):
-            mask = engine.retrieve(
-                cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
-            )
+            if layerwise:
+                mask = list(
+                    engine.retrieve_layer(
+                        cache_case.tokens[: 2 * CHUNK_SIZE],
+                        req_id="A",
+                        lookup_epoch=epoch,
+                    )
+                )[-1]
+            else:
+                mask = engine.retrieve(
+                    cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+                )
             assert mask.tolist() == [True] * (hits * CHUNK_SIZE) + [False] * (
                 (2 - hits) * CHUNK_SIZE
             )
-        assert copies == [payloads[:hits], payloads[:hits]]
+        expected = (
+            [
+                [payloads[layer + 2 * chunk] for chunk in range(hits)]
+                for layer in range(2)
+            ]
+            if layerwise
+            else [payloads[:hits]]
+        )
+        assert copies == expected * 2
         engine.lookup_unpin("A", epoch=epoch)
-        assert len(allocated) == 2
-        assert [obj.get_ref_count() for obj in allocated] == [0, 0]
-        assert [obj.metadata.pin_count for obj in allocated] == [0, 0]
+        assert len(allocated) == len(keys)
+        assert all(obj.get_ref_count() == 0 for obj in allocated)
+        assert all(obj.metadata.pin_count == 0 for obj in allocated)
     finally:
         engine.close()
         for obj in source:

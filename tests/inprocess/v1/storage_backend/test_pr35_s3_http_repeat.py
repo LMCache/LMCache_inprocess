@@ -215,7 +215,7 @@ def test_s3_repeat_engine_over_local_http(
     [
         ("s3://bucket", False, True),
         ("s3://bucket", True, False),
-        ("redis://127.0.0.1:6379", False, False),
+        ("redis://127.0.0.1:6379", False, True),
         (None, True, False),
         (42, False, False),
     ],
