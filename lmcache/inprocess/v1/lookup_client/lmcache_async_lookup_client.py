@@ -13,6 +13,10 @@ import zmq
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
+from lmcache.inprocess.v1.lookup_client.push_dispatcher import (
+    PushDispatcher,
+    PushSocketProxy,
+)
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
     LookupRequestMsg,
@@ -69,33 +73,16 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             metadata.use_mla, metadata.world_size
         )
 
-        self.push_sockets = []
         if len(self.lookup_server_worker_ids) > 0:
             ranks = self.lookup_server_worker_ids
             self.world_size = len(self.lookup_server_worker_ids)
         else:
-            ranks = [i for i in range(self.world_size)]
+            ranks = list(range(self.world_size))
 
-        for rank in ranks:
-            worker_socket_path = get_zmq_rpc_path_lmcache(
-                engine_id, "lookup_worker", rpc_port, rank
-            )
-            logger.info(
-                "lmcache lookup client connect to rank %s with worker socket path %s",
-                rank,
-                worker_socket_path,
-            )
-
-            push_socket = get_zmq_socket(
-                self.ctx,
-                worker_socket_path,
-                "ipc",
-                zmq.PUSH,  # type: ignore[attr-defined]
-                "connect",
-            )
-
-            self.push_sockets.append(push_socket)
-
+        worker_paths = [
+            get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", rpc_port, rank)
+            for rank in ranks
+        ]
         scheduler_socket_path = get_zmq_rpc_path_lmcache(
             engine_id, "lookup_scheduler", rpc_port, 0
         )
@@ -110,6 +97,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             "lmcache lookup client connect to scheduler with socket path %s",
             scheduler_socket_path,
         )
+        self.pull_socket.setsockopt(zmq.RCVTIMEO, 100)
 
         # First Party
         from lmcache.inprocess.v1.token_database import (
@@ -143,7 +131,22 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         # Track lookup_ids that have been aborted for cleanup
         self.aborted_lookups: set[str] = set()
         self._legacy_retiring: set[str] = set()
+        self.tier_admission: Optional[TierAdmission] = None
+        self._tier_parts: dict[tuple[str, str], list[int]] = {}
+        self._tier_epoch: dict[str, int] = {}
+        if bool(getattr(config, "split_metadata_lookup", False)) and bool(
+            getattr(config, "enable_async_loading", False)
+        ):
+            self.tier_admission = TierAdmission()
 
+        self._push_dispatcher = PushDispatcher(
+            worker_paths,
+            lambda path: get_zmq_socket(self.ctx, path, "ipc", zmq.PUSH, "connect"),
+        )
+        self.push_sockets = [
+            PushSocketProxy(self._push_dispatcher, index)
+            for index in range(self.world_size)
+        ]
         self.running = True
 
         self.thread = threading.Thread(
@@ -159,15 +162,6 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.lookup_backoff_time = float(
                 config.extra_config.get("lookup_backoff_time", self.lookup_backoff_time)
             )
-
-        # None keeps the legacy one-response path. Set only when the split is on.
-        self.tier_admission: Optional[TierAdmission] = None
-        self._tier_parts: dict[tuple[str, str], list[int]] = {}
-        self._tier_epoch: dict[str, int] = {}
-        if bool(getattr(config, "split_metadata_lookup", False)) and bool(
-            getattr(config, "enable_async_loading", False)
-        ):
-            self.tier_admission = TierAdmission()
 
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
         """
@@ -342,6 +336,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         # hit tokens.
                         self.reqs_status[lookup_id] = min(all_res)
 
+            except zmq.Again:
+                continue
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
 
@@ -494,8 +490,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         try:
             if self.thread.is_alive():
                 self.thread.join(timeout=1.0)
-            for s in self.push_sockets:
-                s.close(linger=0)  # type: ignore[arg-type]
+            dispatcher = getattr(self, "_push_dispatcher", None)
+            if dispatcher is not None:
+                dispatcher.close()
+            else:
+                for s in self.push_sockets:
+                    s.close(linger=0)  # type: ignore[arg-type]
             self.pull_socket.close(linger=0)  # type: ignore[arg-type]
             self.ctx.term()
         except Exception as e:

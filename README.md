@@ -38,8 +38,9 @@ completed lookup switched to prefix bypass is retired on the calling thread,
 with retry after send failure and ID reuse blocked until the send completes.
 A pending legacy lookup switched to bypass is retained for later scheduler-thread
 cleanup; if its response arrives after the last scheduler cleanup opportunity,
-automatic cleanup remains unresolved. An isolated single-owner PUSH dispatcher
-has IPC, ordering and failure tests but is not connected to the client.
+automatic cleanup remains unresolved. The actual client routes worker PUSH
+sends through a single-owner dispatcher; a real IPC worker-process test covers
+query, response, cleanup and shutdown, with a stand-in worker engine.
 Worker-side tests show that a stamped
 old-epoch cleanup leaves a newer legacy event intact, but the legacy client
 does not yet assign or validate these epochs.

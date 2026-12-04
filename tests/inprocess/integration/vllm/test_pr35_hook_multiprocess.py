@@ -9,6 +9,7 @@ import uuid
 
 import msgspec
 import pytest
+import torch
 import zmq
 from types import SimpleNamespace
 
@@ -17,6 +18,8 @@ from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupClient,
 )
 from lmcache.inprocess.v1.rpc_utils import get_zmq_rpc_path_lmcache
+from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.tier_pipeline import TierAdmission
 from tests.inprocess.integration.vllm.test_pr35_public_schedule_hook import (
     make_impl,
@@ -153,3 +156,66 @@ def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free, skip_ph
         context.term()
     assert process.returncode == 0
     assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
+
+
+def test_real_client_dispatcher_with_worker_process(tmp_path):
+    engine_id = "pr35_actual_" + uuid.uuid4().hex[:12]
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", WORKER, engine_id, str(tmp_path)],
+        cwd=Path.cwd(),
+        env=os.environ.copy(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    client = None
+    try:
+        wait_for_file(tmp_path / "ready", process)
+        config = LMCacheEngineConfig.from_defaults(
+            chunk_size=4, enable_async_loading=True, split_metadata_lookup=True
+        )
+        metadata = LMCacheMetadata(
+            model_name="test_model",
+            world_size=1,
+            local_world_size=1,
+            worker_id=0,
+            local_worker_id=0,
+            kv_dtype=torch.bfloat16,
+            kv_shape=(1, 2, 4, 1, 1),
+            chunk_size=4,
+            engine_id=engine_id,
+        )
+        client = LMCacheAsyncLookupClient(config, metadata)
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        epoch = client.tier_admission.generation("request")
+        end = time.monotonic() + 10
+        while client.lookup_phase("request") != "ready" and time.monotonic() < end:
+            time.sleep(0.01)
+        assert client.lookup_phase("request") == "ready"
+        assert client.preloaded_tokens("request") == 8
+        client.retire_lookup("request")
+        wait_for_file(tmp_path / "cleanup", process)
+        assert (tmp_path / "requests").read_text().splitlines() == [f"request:{epoch}"]
+        assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
+        sender = client._push_dispatcher._thread
+        client.close()
+        assert not sender.is_alive() and not client.thread.is_alive()
+    finally:
+        if client is not None and client._push_dispatcher._thread.is_alive():
+            client.close()
+        if process.stdin and process.poll() is None:
+            try:
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+            except BrokenPipeError:
+                pass
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        if process.stdin:
+            process.stdin.close()
+        if process.stderr:
+            process.stderr.close()
+    assert process.returncode == 0

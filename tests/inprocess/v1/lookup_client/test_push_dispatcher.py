@@ -1,10 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 import threading
+import uuid
 
+import msgspec
 import pytest
+import torch
 import zmq
 
 from lmcache.inprocess.v1.lookup_client.push_dispatcher import PushDispatcher
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+    LookupCleanupMsg,
+    LookupRequestMsg,
+)
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupClient,
+)
+from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.metadata import LMCacheMetadata
+from lmcache.inprocess.v1.rpc_utils import get_zmq_rpc_path_lmcache
 
 
 def test_dispatcher_owns_socket_and_preserves_order():
@@ -71,6 +84,46 @@ def test_dispatcher_transmits_over_real_zmq_ipc(tmp_path):
         assert receiver.poll(5000) and receiver.recv() == b"cleanup"
     finally:
         dispatcher.close()
+        receiver.close(linger=0)
+        context.term()
+
+
+def test_actual_lookup_client_dispatches_ipc_in_order_and_closes():
+    engine_id = "pr35_dispatch_" + uuid.uuid4().hex[:12]
+    context = zmq.Context()
+    receiver = context.socket(zmq.PULL)
+    worker_path = get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", 0, 0)
+    receiver.bind("ipc://" + worker_path)
+    config = LMCacheEngineConfig.from_defaults(chunk_size=4)
+    metadata = LMCacheMetadata(
+        model_name="test_model",
+        world_size=1,
+        local_world_size=1,
+        worker_id=0,
+        local_worker_id=0,
+        kv_dtype=torch.bfloat16,
+        kv_shape=(1, 2, 4, 1, 1),
+        chunk_size=4,
+        engine_id=engine_id,
+    )
+    client = None
+    try:
+        client = LMCacheAsyncLookupClient(config, metadata)
+        assert client.lookup_cache("req") == -1
+        assert client.submit_lookup([1, 2, 3, 4], "req")
+        client._send_cleanup_message("req")
+        assert receiver.poll(5000)
+        first = msgspec.msgpack.decode(receiver.recv(), type=LookupRequestMsg)
+        assert receiver.poll(5000)
+        second = msgspec.msgpack.decode(receiver.recv(), type=LookupCleanupMsg)
+        assert first.lookup_id == second.lookup_id == "req"
+        sender_thread = client._push_dispatcher._thread
+        client.close()
+        assert not sender_thread.is_alive()
+        assert not client.thread.is_alive()
+    finally:
+        if client is not None and client._push_dispatcher._thread.is_alive():
+            client.close()
         receiver.close(linger=0)
         context.term()
 

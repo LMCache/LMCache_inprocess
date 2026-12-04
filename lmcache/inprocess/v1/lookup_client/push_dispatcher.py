@@ -80,3 +80,14 @@ class PushDispatcher:
                 self._closed = True
                 self._queue.put(None)
         self._thread.join()
+
+
+class PushSocketProxy:
+    """Preserve the per-rank send interface without exposing a ZMQ socket."""
+
+    def __init__(self, dispatcher: PushDispatcher, rank: int):
+        self._dispatcher = dispatcher
+        self._rank = rank
+
+    def send(self, payload, *, flags: int = 0, copy: bool = False):
+        return self._dispatcher.send(self._rank, payload, flags=flags, copy=copy)
