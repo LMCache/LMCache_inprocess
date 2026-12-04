@@ -987,11 +987,60 @@ class LocalDiskBackend(StorageBackendInterface):
             except BaseException as exc:
                 return None, exc
 
-        results = list(
-            self._read_thread_pool.map(read_one, paths, keys, memory_objs, pinned_metas)
-        )
-        error = next((exc for _, exc in results if exc is not None), None)
-        loaded = [memory_obj for memory_obj, _ in results]
+        def release_buffer(memory_obj):
+            try:
+                memory_obj.unpin()
+            except Exception:
+                logger.warning("Failed to release disk buffer pin", exc_info=True)
+                return
+            try:
+                memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk buffer", exc_info=True)
+
+        futures = []
+        error: Optional[BaseException] = None
+        never_started = []
+        try:
+            if not (len(paths) == len(keys) == len(memory_objs) == len(pinned_metas)):
+                raise ValueError("Disk prefetch inputs have different lengths")
+            for path, key, memory_obj, pinned_meta in zip(
+                paths, keys, memory_objs, pinned_metas, strict=True
+            ):
+                futures.append(
+                    self._read_thread_pool.submit(
+                        read_one, path, key, memory_obj, pinned_meta
+                    )
+                )
+        except BaseException as exc:
+            error = exc
+            never_started.extend(
+                range(len(futures), max(len(memory_objs), len(pinned_metas)))
+            )
+
+        loaded: list[Optional[MemoryObj]] = []
+        for index, future in enumerate(futures):
+            try:
+                memory_obj, task_error = future.result()
+            except BaseException as exc:
+                if future.cancelled():
+                    never_started.append(index)
+                memory_obj, task_error = None, exc
+            loaded.append(memory_obj)
+            if error is None and task_error is not None:
+                error = task_error
+
+        # All submitted reads are finished before their buffers are reclaimed.
+        for index in never_started:
+            if index < len(pinned_metas):
+                try:
+                    with self.disk_lock:
+                        pinned_metas[index].unpin()
+                except Exception:
+                    logger.warning("Failed to release disk I/O pin", exc_info=True)
+            if index < len(memory_objs):
+                release_buffer(memory_objs[index])
+
         prefix: list[MemoryObj] = []
         if error is None:
             for memory_obj in loaded:
@@ -999,17 +1048,8 @@ class LocalDiskBackend(StorageBackendInterface):
                     break
                 prefix.append(memory_obj)
         for memory_obj in loaded[len(prefix) :]:
-            if memory_obj is None:
-                continue
-            try:
-                memory_obj.unpin()
-            except Exception:
-                logger.warning("Failed to release disk buffer pin", exc_info=True)
-                continue
-            try:
-                memory_obj.ref_count_down()
-            except Exception:
-                logger.warning("Failed to release disk buffer", exc_info=True)
+            if memory_obj is not None:
+                release_buffer(memory_obj)
         if error is not None:
             raise RuntimeError("Disk prefetch worker terminated") from error
         return prefix

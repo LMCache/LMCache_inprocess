@@ -256,3 +256,80 @@ def test_parallel_failure_is_reported_by_real_priority_worker():
             memory.unpin()
         while memory.get_ref_count():
             memory.ref_count_down()
+
+
+@pytest.mark.parametrize("failed_index", [0, 1])
+def test_parallel_partial_submission_failure_waits_and_reclaims(failed_index):
+    keys = [_key(930), _key(931)]
+    metas = {key: _meta(str(i)) for i, key in enumerate(keys)}
+    objects = [create_test_memory_obj() for _ in keys]
+    for key, obj in zip(keys, objects, strict=True):
+        metas[key].pin()
+        metas[key].pin()
+        obj.pin()
+        obj.pin()
+        obj.ref_count_up()
+    disk, _ = _backend(metas, objects)
+    entered, release, failed = threading.Event(), threading.Event(), threading.Event()
+    original_submit = disk._read_thread_pool.submit
+    submission_count = 0
+
+    def read(_key, _buffer, _path):
+        entered.set()
+        assert release.wait(3)
+
+    def submit(*args, **kwargs):
+        nonlocal submission_count
+        index = submission_count
+        submission_count += 1
+        if index == failed_index:
+            if failed_index:
+                assert entered.wait(3)
+            failed.set()
+            raise RuntimeError("injected submission failure")
+        return original_submit(*args, **kwargs)
+
+    disk.read_file = read
+    disk._read_thread_pool.submit = submit
+    errors = []
+
+    def run():
+        try:
+            disk.batched_async_load_bytes_from_disk(
+                ["a", "b"],
+                keys,
+                objects,
+                pinned_metas=[metas[key] for key in keys],
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    try:
+        thread.start()
+        assert failed.wait(3)
+        if failed_index:
+            assert thread.is_alive()
+            assert objects[0].get_ref_count() == 2
+            assert objects[0].metadata.pin_count == 2
+            assert metas[keys[0]].pin_count == 2
+        release.set()
+        thread.join(3)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+        assert str(errors[0].__cause__) == "injected submission failure"
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert [metas[key].pin_count for key in keys] == [1, 1]
+    finally:
+        release.set()
+        thread.join(3)
+        disk._read_thread_pool.shutdown(wait=True)
+        for meta in metas.values():
+            while meta.pin_count:
+                meta.unpin()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
