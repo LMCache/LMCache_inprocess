@@ -8,7 +8,7 @@ import logging
 import pytest
 
 # First Party
-from lmcache.inprocess.v1.tier_pipeline import TierLoad
+from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
 from tests.inprocess.v1.test_tier_pipeline import _manager
 
 
@@ -152,3 +152,25 @@ def test_prefetch_release_failure_warns_and_continues(caplog):
     assert "Failed to release prefetch reference for key failed-key" in caplog.text
     assert "release failed" in caplog.text
     good.ref_count_down.assert_called_once_with()
+
+
+def test_deferred_unpin_failure_is_retained_for_retry():
+    class Backend:
+        def __init__(self):
+            self.failed = True
+            self.released = []
+
+        def unpin(self, key):
+            if key == "a" and self.failed:
+                raise RuntimeError("injected")
+            self.released.append(key)
+
+    backend = Backend()
+    manager = _manager(True, backend)
+    tier = TierRead(backend, ["a", "b"], 2, [0, 4, 8])
+    manager._unpin_deferred([tier])
+    assert backend.released == ["b"]
+    assert manager._prefetch_release_queue.pending_count() == 1
+    backend.failed = False
+    assert manager.retry_prefetch_releases()
+    assert backend.released == ["b", "a"]

@@ -76,3 +76,26 @@ def test_scheduler_and_abort_fallbacks_log_errors(caplog):
     )
     engine.cleanup_memory_objs("r")
     assert "Tier abort failed for lookup_id=r" in caplog.text
+
+
+def test_cleanup_reports_abort_failure_until_retry_succeeds(caplog):
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    abort = MagicMock(side_effect=[RuntimeError("temporary abort failure"), False])
+    engine.storage_manager = SimpleNamespace(abort_tier_load=abort)
+    assert engine.cleanup_memory_objs("r", epoch=7) is False
+    assert "Tier abort failed for lookup_id=r" in caplog.text
+    assert engine.cleanup_memory_objs("r", epoch=7) is True
+    assert abort.call_count == 2
+
+
+def test_cleanup_reports_event_manager_exception(caplog):
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = SimpleNamespace(
+        abandon_or_take_done=MagicMock(side_effect=fail)
+    )
+    engine.storage_manager = SimpleNamespace(
+        abort_tier_load=MagicMock(return_value=False)
+    )
+    assert engine.cleanup_memory_objs("r", epoch=7) is False
+    assert "Error during cleanup_memory_objs for lookup_id=r" in caplog.text

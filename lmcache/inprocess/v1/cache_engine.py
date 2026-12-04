@@ -1766,14 +1766,14 @@ class LMCacheEngine:
         if storage is not None:
             storage.notify_host_memory_returned()
 
-    def cleanup_memory_objs(self, lookup_id: str, epoch: int = 0) -> None:
+    def cleanup_memory_objs(self, lookup_id: str, epoch: int = 0) -> bool:
         """
         Cleanup memory objects allocated during prefetch for an aborted lookup.
 
-        Called by the scheduler when it determines that an aborted lookup
-        has finished its prefetch tasks.
+        Return whether the cleanup was accepted or safely handed off.
         """
         try:
+            accepted = True
             leases = getattr(self, "_repeat_retrieval_leases", None)
             future = None
             handled = False
@@ -1795,8 +1795,9 @@ class LMCacheEngine:
             if callable(abort):
                 try:
                     if abort(lookup_id, epoch) and not handled:
-                        return
+                        return True
                 except Exception:
+                    accepted = False
                     logger.warning(
                         "Tier abort failed for lookup_id=%s; releasing the prefetch.",
                         lookup_id,
@@ -1811,12 +1812,12 @@ class LMCacheEngine:
                 )
             if handled:
                 self._drain_after_host_return()
-                return
+                return accepted
             if future is None:
                 logger.debug(
                     "No completed event found for lookup_id=%s to clean up.", lookup_id
                 )
-                return
+                return accepted
 
             # Get memory objects from the future result
             memory_objs = future.result()
@@ -1837,14 +1838,18 @@ class LMCacheEngine:
                         )
                         memory_obj.ref_count_down()
                     except Exception as e:
+                        accepted = False
                         logger.error("Error releasing memory object: %s", e)
             self._drain_after_host_return()
+            return accepted
         except Exception as e:
             logger.error(
                 "Error during cleanup_memory_objs for lookup_id=%s: %s",
                 lookup_id,
                 e,
+                exc_info=True,
             )
+            return False
 
     # TODO(Jiayi): Need to handle the case where `tokens=None`.
     # In this case, we compress all tokens.

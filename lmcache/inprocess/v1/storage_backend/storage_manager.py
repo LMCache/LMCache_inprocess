@@ -82,6 +82,23 @@ _DEFAULT_CANCELLED_EPOCH_LIMIT = 8192
 _DEFAULT_CANCELLED_EPOCH_TTL_SECONDS = 300
 
 
+class _DeferredPinRelease:
+    """Retry one backend pin or one explicit lookup lease."""
+
+    def __init__(self, backend, key, lease=None):
+        self.backend = backend
+        self.key = key
+        self.lease = lease
+
+    def release(self) -> None:
+        if self.lease is not None:
+            self.backend.release_lookup_pin_lease([self.lease])
+            if getattr(self.lease, "active", False):
+                raise RuntimeError("Deferred lookup pin lease is still active")
+        else:
+            self.backend.unpin(self.key)
+
+
 def _locked_tier_state(method):
     @functools.wraps(method)
     def wrapped(self, *args, **kwargs):
@@ -2040,23 +2057,24 @@ class StorageManager:
     def _unpin_deferred(
         self, tiers: list[TierRead], lookup_pin_leases=None, *, release_pins=True
     ) -> None:
+        entries = []
         for tier in tiers:
             leases = (lookup_pin_leases or {}).get(tier.backend)
             if leases is not None:
-                tier.backend.release_lookup_pin_lease(leases)
+                for index, lease in enumerate(leases):
+                    key = tier.keys[index] if index < len(tier.keys) else None
+                    owner = _DeferredPinRelease(tier.backend, key, lease)
+                    entries.append((key, None, owner))
                 continue
-            if not release_pins:
-                continue
-            unpin = getattr(tier.backend, "unpin", None)
-            if not callable(unpin):
+            if not release_pins or not callable(getattr(tier.backend, "unpin", None)):
                 continue
             for key in tier.keys:
-                try:
-                    unpin(key)
-                except Exception:
-                    logger.warning(
-                        "Failed to release deferred pin %s", key, exc_info=True
-                    )
+                entries.append((key, None, _DeferredPinRelease(tier.backend, key)))
+        if entries:
+            queue = getattr(self, "_prefetch_release_queue", None)
+            if queue is None:
+                queue = self._prefetch_release_queue = PrefetchReleaseQueue()
+            queue.add(entries, release_references=False)
 
     def _unpin_tier_load(self, load: TierLoad) -> None:
         self._unpin_deferred(

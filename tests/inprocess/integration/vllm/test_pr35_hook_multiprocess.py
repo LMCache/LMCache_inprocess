@@ -487,16 +487,18 @@ def test_two_worker_failure_cleans_both_over_real_ipc(tmp_path):
     assert all(proc.returncode == 0 for proc in workers), worker_errors
 
 
-def test_cleanup_ack_loss_retries_over_real_ipc(tmp_path):
+@pytest.mark.parametrize("mode", ["lost_ack", "cleanup_rejected"])
+def test_cleanup_ack_loss_retries_over_real_ipc(tmp_path, mode):
     engine_id = "pr35_ack_" + uuid.uuid4().hex[:12]
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
     push = context.socket(zmq.PUSH)
     pull.bind("ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_scheduler", 0, 0))
     push.connect("ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", 0, 0))
-    worker_code = ("import msgspec\n" + WORKER).replace(
-        "engine.server = server\n(directory / 'ready').write_text('ready')",
-        """engine.server = server
+    if mode == "lost_ack":
+        worker_code = ("import msgspec\n" + WORKER).replace(
+            "engine.server = server\n(directory / 'ready').write_text('ready')",
+            """engine.server = server
 original_push = server.push_socket
 class DropFirstAck:
     def __init__(self):
@@ -510,7 +512,23 @@ class DropFirstAck:
         return original_push.send(payload, **kwargs)
 server.push_socket = DropFirstAck()
 (directory / 'ready').write_text('ready')""",
-    )
+        )
+    else:
+        original = (
+            "    def cleanup_memory_objs(self, lookup_id, epoch=0):\n"
+            "        with (directory / 'cleanup').open('a') as f:\n"
+            "            f.write(f'{lookup_id}:{epoch}\\n')"
+        )
+        replacement = (
+            original
+            + """
+        if not (directory / 'ack_dropped').exists():
+            (directory / 'ack_dropped').write_text('rejected')
+            return False
+        return True"""
+        )
+        worker_code = WORKER.replace(original, replacement)
+        assert worker_code != WORKER
     proc = subprocess.Popen(
         [sys.executable, "-u", "-c", worker_code, engine_id, str(tmp_path)],
         cwd=Path.cwd(),

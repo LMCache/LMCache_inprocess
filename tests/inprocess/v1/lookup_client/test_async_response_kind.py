@@ -10,6 +10,7 @@ import pytest
 # First Party
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupAckMsg,
+    LookupCleanupMsg,
     LookupResponseMsg,
 )
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
@@ -80,3 +81,41 @@ def test_cleanup_ack_wire_round_trip():
         encoded, type=Union[LookupResponseMsg, LookupCleanupAckMsg]
     )
     assert decoded == ack
+
+
+@pytest.mark.parametrize("epoch", [0, 7])
+@pytest.mark.parametrize("accepted", [True, False, None, "raise"])
+def test_server_acknowledges_only_accepted_cleanup(epoch, accepted):
+    # Third Party
+    import zmq
+
+    server = LMCacheAsyncLookupServer.__new__(LMCacheAsyncLookupServer)
+    server.running = True
+    server.worker_id = 3
+    server.push_socket = MagicMock()
+    cleanup = MagicMock(
+        side_effect=RuntimeError("cleanup failed") if accepted == "raise" else None,
+        return_value=accepted,
+    )
+    server.lmcache_engine = SimpleNamespace(cleanup_memory_objs=cleanup)
+    request = msgspec.msgpack.encode(LookupCleanupMsg("request", epoch=epoch))
+    calls = {"n": 0}
+
+    def recv(**_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return request
+        server.running = False
+        raise zmq.Again()
+
+    server.pull_socket = SimpleNamespace(recv=recv)
+    server.process_requests_from_scheduler()
+    cleanup.assert_called_once_with("request", epoch=epoch)
+    if epoch and accepted is not False and accepted != "raise":
+        server.push_socket.send.assert_called_once()
+        ack = msgspec.msgpack.decode(
+            server.push_socket.send.call_args.args[0], type=LookupCleanupAckMsg
+        )
+        assert ack == LookupCleanupAckMsg("request", epoch, 3)
+    else:
+        server.push_socket.send.assert_not_called()

@@ -10,7 +10,7 @@ import pytest
 # First Party
 from lmcache.inprocess.v1.event_manager import EventManager, EventType
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
-from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
+from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead, TierWorkerQueue
 from tests.inprocess.utils import create_test_memory_obj
 from tests.inprocess.v1.storage_backend.test_disk_prefetch_prefix import (
     _backend,
@@ -135,3 +135,89 @@ def test_disk_async_leases_do_not_accumulate_sync_lookup_keys():
         asyncio.run(run())
     finally:
         meta.unpin()
+
+
+def test_deferred_disk_pin_failure_is_retained_and_retried(patch_review_method):
+    keys = [_key(301), _key(302)]
+    metas = [_meta("first"), _meta("second")]
+    for meta in metas:
+        meta.pin()  # A separate request owns this pin.
+    disk = _backend(dict(zip(keys, metas, strict=True)), [])
+    manager = StorageManager.__new__(StorageManager)
+    original = type(metas[0]).unpin
+    failing = {"value": True}
+
+    def unpin(meta):
+        if meta is metas[0] and failing["value"]:
+            raise RuntimeError("injected disk pin failure")
+        return original(meta)
+
+    patch_review_method(type(metas[0]), "unpin", unpin)
+
+    async def run():
+        count, leases = await disk.batched_async_contains_with_pin_lease("r", keys)
+        assert count == 2
+        tier = TierRead(disk, keys, 2, [0, 4, 8])
+        manager._unpin_deferred([tier], {disk: leases})
+        assert manager._prefetch_release_queue.pending_count() == 1
+        assert [meta.pin_count for meta in metas] == [2, 1]
+        assert [lease.active for lease in leases] == [True, False]
+        failing["value"] = False
+        assert manager.retry_prefetch_releases()
+        assert [meta.pin_count for meta in metas] == [1, 1]
+        assert not any(lease.active for lease in leases)
+
+    try:
+        asyncio.run(run())
+    finally:
+        failing["value"] = False
+        for meta in metas:
+            while meta.pin_count:
+                meta.unpin()
+
+
+def test_cleanup_accepts_queued_disk_pin_only_after_retry_handoff(patch_review_method):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from tests.inprocess.v1.test_tier_pipeline import _manager
+
+    key, meta = _key(303), _meta("path")
+    meta.pin()  # Independent owner.
+    disk = _backend({key: meta}, [])
+    manager = _manager(True, disk)
+    manager.event_manager = EventManager()
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.event_manager = manager.event_manager
+    original = type(meta).unpin
+    failing = {"value": True}
+
+    def unpin(value):
+        if value is meta and failing["value"]:
+            raise RuntimeError("injected disk pin failure")
+        return original(value)
+
+    patch_review_method(type(meta), "unpin", unpin)
+
+    async def setup():
+        _, leases = await disk.batched_async_contains_with_pin_lease("r", [key])
+        tier = TierRead(disk, [key], 1, [0, 4])
+        load = TierLoad(
+            1, [tier], [0, 4], [1], 1, epoch=3, lookup_pin_leases={disk: leases}
+        )
+        manager.tier_queue.note_lookup("r", 4, load)
+        return leases
+
+    try:
+        leases = asyncio.run(setup())
+        assert engine.cleanup_memory_objs("r", epoch=3) is True
+        assert not manager.tier_queue.has_waiting()
+        assert manager._prefetch_release_queue.pending_count() == 1
+        assert leases[0].active and meta.pin_count == 2
+        failing["value"] = False
+        assert manager.retry_prefetch_releases()
+        assert not leases[0].active and meta.pin_count == 1
+    finally:
+        failing["value"] = False
+        while meta.pin_count:
+            meta.unpin()

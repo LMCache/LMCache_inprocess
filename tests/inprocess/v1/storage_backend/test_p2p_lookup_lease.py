@@ -25,7 +25,7 @@ from lmcache.inprocess.v1.storage_backend.p2p_backend import (
     P2PErrorMsg,
 )
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
-from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
+from lmcache.inprocess.v1.tier_pipeline import TierRead, TierWorkerQueue
 from lmcache.v1.memory_management import MemoryFormat
 from tests.inprocess.utils import create_test_memory_obj
 
@@ -873,3 +873,64 @@ def test_cpu_close_rejects_rollback_handoff(patch_review_method):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+def test_deferred_p2p_lease_failure_is_retained(patch_review_method):
+    peer = make_peer()
+    manager = make_manager(peer, True)
+    key = CacheEngineKey("test", 1, 0, 1, torch.bfloat16)
+    original = peer.release_lookup_pin_lease
+    failing = {"value": True}
+
+    def release(leases):
+        if failing["value"]:
+            raise RuntimeError("injected lease failure")
+        return original(leases)
+
+    patch_review_method(peer, "release_lookup_pin_lease", release)
+
+    async def run():
+        _, leases = await peer.batched_async_contains_with_pin_lease("r", [key])
+        manager._unpin_deferred([TierRead(peer, [key], 1, [0, 4])], {peer: leases})
+        assert leases[0].active
+        assert manager._prefetch_release_queue.pending_count() == 1
+        failing["value"] = False
+        assert manager.retry_prefetch_releases()
+        assert not leases[0].active
+
+    asyncio.run(run())
+
+
+def test_deferred_cpu_lease_failure_preserves_other_pin(patch_review_method):
+    key = CacheEngineKey("test", 1, 0, 1, torch.bfloat16)
+    obj = create_test_memory_obj()
+    obj.pin()  # Independent owner.
+    cpu = sender_cpu([key], [obj])
+    manager = make_manager(cpu, True)
+    original = type(obj).unpin
+    failing = {"value": True}
+
+    def unpin(value):
+        if value is obj and failing["value"]:
+            raise RuntimeError("injected pin failure")
+        return original(value)
+
+    patch_review_method(type(obj), "unpin", unpin)
+
+    async def run():
+        _, leases = await cpu.batched_async_contains_with_pin_lease("r", [key])
+        manager._unpin_deferred([TierRead(cpu, [key], 1, [0, 4])], {cpu: leases})
+        assert leases[0].active and obj.metadata.pin_count == 2
+        assert manager._prefetch_release_queue.pending_count() == 1
+        failing["value"] = False
+        assert manager.retry_prefetch_releases()
+        assert not leases[0].active and obj.metadata.pin_count == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        failing["value"] = False
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()

@@ -820,8 +820,10 @@ class LMCacheAsyncLookupServer:
                 elif isinstance(msg, LookupCleanupMsg):
                     # Handle cleanup request - release memory objects for aborted lookup
                     epoch = int(getattr(msg, "epoch", 0))
-                    self.lmcache_engine.cleanup_memory_objs(msg.lookup_id, epoch=epoch)
-                    if epoch:
+                    accepted = self.lmcache_engine.cleanup_memory_objs(
+                        msg.lookup_id, epoch=epoch
+                    )
+                    if epoch and accepted is not False:
                         ack = LookupCleanupAckMsg(msg.lookup_id, epoch, self.worker_id)
                         self.push_socket.send(msgspec.msgpack.encode(ack), copy=False)
 

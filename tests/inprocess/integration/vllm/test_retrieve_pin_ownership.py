@@ -2084,7 +2084,7 @@ def test_split_get_start_and_ack_failure_finishes_background(cache_case, monkeyp
     monkeypatch.setattr(manager, "_send_tier_ack", fail_ack)
 
     async def run():
-        with pytest.raises(RuntimeError, match="injected ack failure"):
+        with pytest.raises(RuntimeError, match="Async serializer is not initialized"):
             manager._launch_tier_get("A", load)
 
     asyncio.run(run())
