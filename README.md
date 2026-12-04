@@ -208,8 +208,19 @@ Queued tier lookups record whether they acquired lookup pins. Cancelling or
 replacing a `pin=False` lookup no longer unpins another holder's CPU object.
 Real LocalCPUBackend tests cover both pin settings and replacement order;
 related regressions passed 232 tests. Ruff, Python compilation, source/wheel
-builds and package checks passed. Pin ownership after GET, replacement of an
-object under the same key, backend failures and real devices remain open.
+builds and package checks passed. CPU pin ownership after GET is addressed
+below; replacement under the same key, backend failures and real devices
+remain open. Local only; not pushed.
+
+### CPU prefetch pin ownership
+
+CPU prefetch results now carry whether their lookup acquired a pin. Cleanup,
+retrieve, unused results and noncontiguous tails release only the CPU pins
+owned by that lookup; other backend behavior is unchanged. Real CPU cache
+tests cover both lookup protocols, pin on/off, full and partial retrieval,
+abandonment and gaps. Related regressions passed 268 tests; Ruff, Python
+compilation, source/wheel builds and package checks passed. Key replacement,
+forced deletion, backend failures and real GPU execution remain unverified.
 Local only; not pushed.
 
 ### Unused asynchronous prefetch

@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Generator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Literal, cast
 from unittest.mock import MagicMock, call
 import asyncio
@@ -27,11 +28,16 @@ from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
-from lmcache.inprocess.v1.event_manager import EventStatus, EventType
+from lmcache.inprocess.v1.event_manager import (
+    PREFETCH_PIN_OWNERSHIP_ATTR,
+    EventStatus,
+    EventType,
+)
 from lmcache.inprocess.v1.gpu_connector import GPUConnectorInterface
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
 from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
 from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
@@ -478,6 +484,108 @@ def test_unforced_remove_keeps_lookup_pin(cache_case: _CacheCase) -> None:
 
 
 # Existing cleanup contracts outside active synchronous retrieval
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("pin", [False, True])
+@pytest.mark.parametrize("completion", ["cleanup", "retrieve", "partial"])
+def test_async_cpu_prefetch_preserves_other_holder_pins(
+    cache_case, split, pin, completion
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine.async_loading = True
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=split, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager.async_serializer = SimpleNamespace(run=lambda coro, _chunks: coro)
+    manager._tier_state_lock = threading.RLock()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager.tier_queue = TierWorkerQueue()
+    manager._schedule_tier_drain = lambda: None
+    for key in cache_case.keys:
+        assert backend.pin(key)
+
+    async def prefetch():
+        responded = asyncio.Event()
+
+        def respond(_lookup_id, _tokens, kind="", *_args, **_kwargs):
+            if not split or kind == "preloaded":
+                responded.set()
+
+        manager.async_lookup_server = SimpleNamespace(
+            send_response_to_scheduler=respond
+        )
+        await manager.async_lookup_and_prefetch(
+            "A", cache_case.keys, [0, 4, 8, 12], pin=pin, epoch=1
+        )
+        if split:
+            item = manager.tier_queue.take_next_fitting(lambda _: True)
+            assert item is not None
+            manager._launch_tier_get(*item)
+        await asyncio.wait_for(responded.wait(), 3)
+
+    asyncio.run(prefetch())
+    _assert_counts(cache_case.memory_objs, [2 if pin else 1] * 3, refs=2)
+    if completion == "cleanup":
+        engine.cleanup_memory_objs("A")
+    else:
+        tokens = cache_case.tokens[:4] if completion == "partial" else cache_case.tokens
+        assert engine.retrieve(tokens, req_id="A").all()
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+
+
+@pytest.mark.parametrize("pin", [False, True])
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_cpu_prefetch_gap_cleanup_preserves_other_holder_pins(
+    cache_case, pin, abandoned
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager._tier_abort = {}
+    manager._tier_epoch_inflight = {}
+    manager._tier_open = set()
+    manager.tier_queue = TierWorkerQueue()
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager._split_metadata_lookup_enabled = lambda: False
+    for key in cache_case.keys[:2]:
+        assert backend.pin(key)
+        if pin:
+            assert backend.pin(key)
+    objects = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys[:2]))
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result(
+            [[(cache_case.keys[0], objects[0])], [(cache_case.keys[1], objects[1])]]
+        )
+        setattr(
+            future,
+            PREFETCH_PIN_OWNERSHIP_ATTR,
+            {key: pin for key in cache_case.keys[:2]},
+        )
+        engine.event_manager.add_event(EventType.LOADING, "A", future)
+        if abandoned:
+            engine.cleanup_memory_objs("A")
+        manager.prefetch_all_done_callback(future, "A", [0, 4, 8, 12], [2, 1])
+        if not abandoned:
+            engine.cleanup_memory_objs("A")
+        _assert_counts(cache_case.memory_objs, [1, 1, 0])
+        for key in cache_case.keys[:2]:
+            assert backend.unpin(key)
+    finally:
+        loop.close()
 
 
 @pytest.mark.parametrize("completion", ["retrieve", "cancel"])

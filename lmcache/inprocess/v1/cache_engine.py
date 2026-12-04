@@ -33,7 +33,12 @@ from lmcache.inprocess.observability import LMCacheStatsLogger, LMCStatsMonitor
 from lmcache.inprocess.usage_telemetry.context import InitializeUsageContext
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
-from lmcache.inprocess.v1.event_manager import EventManager, EventType
+from lmcache.inprocess.v1.event_manager import (
+    PREFETCH_PIN_OWNERSHIP_ATTR,
+    EventManager,
+    EventType,
+    prefetch_owns_pin,
+)
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
 from lmcache.inprocess.v1.gpu_connector.utils import assert_layerwise_gpu_connector
 from lmcache.inprocess.v1.hidden_state_store import HiddenStateStore
@@ -921,6 +926,7 @@ class LMCacheEngine:
         ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
 
         reordered_chunks: List[ProcessedChunk] = []
+        async_pin_ownership: dict[CacheEngineKey, bool] = {}
         if not self._is_passive():
             with retrieve_stats.profile_process_tokens():
                 if self.async_loading:
@@ -928,6 +934,7 @@ class LMCacheEngine:
                         tokens,
                         mask,
                         ret_mask,
+                        pin_ownership_out=async_pin_ownership,
                         **kwargs,
                     )
                 else:
@@ -1019,7 +1026,10 @@ class LMCacheEngine:
             else:
                 # Blocking gets acquire references, not ownership of lookup pins.
                 # The lookup owner releases those pins through lookup_unpin().
-                if (self.async_loading or self._is_passive()) and memory_obj.is_pinned:
+                owns_pin = self._is_passive() or (
+                    self.async_loading and async_pin_ownership.get(key, True)
+                )
+                if owns_pin and memory_obj.is_pinned:
                     memory_obj.unpin()
                 memory_obj.ref_count_down()
 
@@ -1525,7 +1535,7 @@ class LMCacheEngine:
             for key, memory_obj in memory_objs_flat:
                 try:
                     logger.debug("Releasing memory object for lookup_id=%s", lookup_id)
-                    if memory_obj.is_pinned:
+                    if prefetch_owns_pin(future, key) and memory_obj.is_pinned:
                         memory_obj.unpin()
                     memory_obj.ref_count_down()
                 except Exception as e:
@@ -1796,6 +1806,11 @@ class LMCacheEngine:
         try:
             keyed_memory_objs = future.result()
             memory_obj_map: dict[CacheEngineKey, MemoryObj] = {}
+            pin_ownership_out = kwargs.get("pin_ownership_out")
+            if isinstance(pin_ownership_out, dict):
+                pin_ownership_out.update(
+                    getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
+                )
         except Exception as e:
             logger.error("Error popping event for request %s: %s", kwargs["req_id"], e)
             return [], 0
@@ -1825,6 +1840,8 @@ class LMCacheEngine:
         # NOTE: free the memory objects that are not hit.
         for key, mem_obj in memory_obj_map.items():
             if key not in used_keys:
+                if prefetch_owns_pin(future, key) and mem_obj.is_pinned:
+                    mem_obj.unpin()
                 mem_obj.ref_count_down()
 
         return chunks, tot_kv_size

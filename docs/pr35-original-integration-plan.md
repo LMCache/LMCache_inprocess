@@ -132,3 +132,9 @@ _tier_epoch_inflight 用于标识尚在执行 metadata 查找的代次，但查�
 分层查询 pin=False 时不会持有后端 lookup pin，但取消或替换等待中的 TierLoad 仍无条件按 key unpin，可能解除其他请求的 pin。为 TierLoad 记录该次查询是否持有 pin，只有持有时队列取消、替换或启动失败才解除；已有直接构造的 TierLoad 默认保留原语义。使用真实 LocalCPUBackend、缓存对象和独立持有者 pin 复现 pin=False 取消错误，比较 pin=True，验证重复取消和其他请求不受影响；用等待队列替换覆盖新旧两次的不同 pin 设置。运行分层、事件、存储和适配器回归，Ruff、编译和包检查，更新 README 并本地提交。GET 完成后的内存对象 pin 归属、同键对象被替换、后端未返回资源和真实设备仍需另行解决。
 
 结果：旧代码在 pin=False 取消及两个替换顺序共三项误释放独立 pin；现队列项携带 pin 归属，取消与替换只解除本次取得的 pin。真实 LocalCPUBackend 专项与关联回归 232 项通过；Ruff、编译、源码包/wheel 和包检查通过。GET 完成后归属、对象替换及真实设备仍未解决或验证。
+
+## CPU 预取完成后的 pin 所有权计划
+
+LocalCPUBackend 异步 GET 增加引用但不会 pin；查询 pin=False 时，对象可能仍被其他请求 pin，现有清理和 retrieve 按 is_pinned 盲目 unpin。将 CPU 查询对每个 key 是否取得 pin 随预取 future 传递，旧异步及分层查询均覆盖；完成回调裁剪/放弃、清理、retrieve 和未使用的已读取对象均只解除本次拥有的 CPU pin，其他后端保持现有行为。使用真实 CPU 缓存与对象和独立持有者，测试 pin=True/False、两种查询协议、正常 retrieve、部分使用与清理；验证引用及 pin 各正确归还，保留同步和 passive rank 的原行为。运行相关回归、Ruff、编译构建及 README，本地提交。按 key 记录尚不能解决查询后对象被替换、强制删除及后端内部失败，真实 GPU/跨进程仍需另行验证。
+
+结果：旧代码在 pin=False 清理/读取及 pin=True 部分读取的两种协议共八组中误释放或遗留 pin；现 future 传递 CPU 查询 pin 归属，清理、retrieve、未用对象与裁剪尾部据此处理。真实 CPU 对象专项包括完整/部分读取、不连续尾部和放弃，相关联合回归 268 项通过；Ruff、编译、源码包/wheel 和包检查通过。对象替换、强制删除、后端异常及真实 GPU 仍未解决或验证。

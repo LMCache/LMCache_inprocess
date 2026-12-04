@@ -8,6 +8,12 @@ import threading
 # Attribute stamped on a LOADING future. Cleanup releases the buffers only
 # when this is absent or equal to the cleanup epoch.
 LOADING_EPOCH_ATTR = "lmcache_epoch"
+PREFETCH_PIN_OWNERSHIP_ATTR = "lmcache_prefetch_pin_ownership"
+
+
+def prefetch_owns_pin(future: Optional[asyncio.Future], key: object) -> bool:
+    ownership = getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
+    return bool(ownership.get(key, True))
 
 
 class EventType(Enum):

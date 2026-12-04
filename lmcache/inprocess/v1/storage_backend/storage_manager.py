@@ -29,9 +29,11 @@ from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.event_manager import (
     LOADING_EPOCH_ATTR,
+    PREFETCH_PIN_OWNERSHIP_ATTR,
     EventManager,
     EventStatus,
     EventType,
+    prefetch_owns_pin,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend import CreateStorageBackends, is_cuda_worker
@@ -704,7 +706,7 @@ class StorageManager:
 
             # Release the tail rounded off by actual_chunks; else staging buffer leaks.
             tail_start = actual_chunks * keys_per_chunk
-            self._release_prefetch_result([tier_result[tail_start:]])
+            self._release_prefetch_result([tier_result[tail_start:]], task)
             del tier_result[tail_start:]
 
             # If a tier retrieved fewer chunks than expected, we stop counting
@@ -712,7 +714,7 @@ class StorageManager:
             if actual_chunks < expected_chunks:
                 # Release all chunks in subsequent tiers since they won't be used
                 for subsequent_tier in res[tier_idx + 1 :]:
-                    self._release_prefetch_result([subsequent_tier])
+                    self._release_prefetch_result([subsequent_tier], task)
                     subsequent_tier.clear()
                 break
 
@@ -723,7 +725,7 @@ class StorageManager:
                 EventType.LOADING, lookup_id, task, force_take=aborted
             )
         if owned:
-            self._release_prefetch_result(res)
+            self._release_prefetch_result(res, task)
             if self._split_metadata_lookup_enabled():
                 self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
             else:
@@ -825,6 +827,7 @@ class StorageManager:
         tier_expected_chunks = []
         # we also keep track of the keys for each tier and each chunk
         loading_task_keys: list[list[CacheEngineKey]] = []
+        cpu_pin_ownership: dict[CacheEngineKey, bool] = {}
         split = self._split_metadata_lookup_enabled()
         if split:
             with self._tier_state_lock:
@@ -868,6 +871,8 @@ class StorageManager:
 
                 backend_keys = keys[:num_hit_keys]
                 loading_task_keys.append(backend_keys)
+                if isinstance(backend, LocalCPUBackend):
+                    cpu_pin_ownership.update((key, pin) for key in backend_keys)
 
                 if defer:
                     deferred_tiers.append(
@@ -999,6 +1004,7 @@ class StorageManager:
 
             all_done = asyncio.create_task(gather_with_keys())
             setattr(all_done, LOADING_EPOCH_ATTR, int(epoch))
+            setattr(all_done, PREFETCH_PIN_OWNERSHIP_ATTR, cpu_pin_ownership)
             # Register the event before adding the callback to avoid race conditions
             self.event_manager.add_event(
                 EventType.LOADING,
@@ -1273,6 +1279,16 @@ class StorageManager:
 
         all_done = asyncio.create_task(gather_with_keys())
         setattr(all_done, LOADING_EPOCH_ATTR, int(load.epoch))
+        setattr(
+            all_done,
+            PREFETCH_PIN_OWNERSHIP_ATTR,
+            {
+                key: load.owns_lookup_pins
+                for backend, keys, _, _ in load.tiers
+                if isinstance(backend, LocalCPUBackend)
+                for key in keys
+            },
+        )
         self.event_manager.add_event(EventType.LOADING, lookup_id, all_done)
         all_done.add_done_callback(
             lambda future: self.prefetch_all_done_callback(
@@ -1461,11 +1477,15 @@ class StorageManager:
                 except Exception:
                     logger.debug("Failed to unpin %s", key, exc_info=True)
 
-    def _release_prefetch_result(self, res: Any) -> None:
+    def _release_prefetch_result(
+        self, res: Any, future: Optional[asyncio.Future] = None
+    ) -> None:
         for tier in res:
-            for _key, mem_obj in tier:
+            for key, mem_obj in tier:
                 try:
-                    if getattr(mem_obj, "is_pinned", False):
+                    if prefetch_owns_pin(future, key) and getattr(
+                        mem_obj, "is_pinned", False
+                    ):
                         mem_obj.unpin()
                     mem_obj.ref_count_down()
                 except Exception:
