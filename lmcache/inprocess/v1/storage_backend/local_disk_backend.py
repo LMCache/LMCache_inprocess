@@ -19,6 +19,7 @@ from lmcache.inprocess.observability import LMCStatsMonitor
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import OpType
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend.abstract_backend import (
     StorageBackendInterface,
@@ -50,6 +51,17 @@ _DEFAULT_THREAD_COUNT = 4
 class DiskLookupPinLease:
     metadata: DiskCacheMetadata
     active: bool = True
+
+
+@dataclass
+class _DiskPinRelease:
+    backend: "LocalDiskBackend"
+    lease: DiskLookupPinLease
+
+    def release(self) -> None:
+        self.backend.release_lookup_pin_lease([self.lease])
+        if self.lease.active:
+            raise RuntimeError("Disk lookup pin lease is still active")
 
 
 # TODO(Jiayi): handle cases where cache is repetitvely prefetched.
@@ -245,6 +257,7 @@ class LocalDiskBackend(StorageBackendInterface):
         self._lifecycle_condition = threading.Condition()
         self._active_put_submissions = 0
         self._active_prefetches = 0
+        self._active_lookups = 0
         self._prefetch_worker_context = threading.local()
         self._active_sync_reads = 0
         self._sync_read_threads: dict[int, int] = {}
@@ -1062,22 +1075,56 @@ class LocalDiskBackend(StorageBackendInterface):
     async def batched_async_contains_with_pin_lease(
         self, lookup_id: str, keys: list[CacheEngineKey]
     ) -> tuple[int, list[DiskLookupPinLease]]:
-        del lookup_id
         leases: list[DiskLookupPinLease] = []
-        with self.disk_lock:
+        failed_pins = []
+        with self._lifecycle_condition:
+            if self._close_started:
+                raise RuntimeError("Disk backend is closing")
+            self._active_lookups = getattr(self, "_active_lookups", 0) + 1
+        try:
             try:
-                for key in keys:
-                    meta = self.dict.get(key)
-                    if meta is None:
-                        break
-                    meta.pin()
-                    leases.append(DiskLookupPinLease(meta))
-            except BaseException:
-                for lease in leases:
-                    lease.metadata.unpin()
-                    lease.active = False
-                raise
-        return len(leases), leases
+                with self.disk_lock:
+                    try:
+                        for key in keys:
+                            meta = self.dict.get(key)
+                            if meta is None:
+                                break
+                            meta.pin()
+                            leases.append(DiskLookupPinLease(meta))
+                    except BaseException:
+                        for lease in reversed(leases):
+                            try:
+                                lease.metadata.unpin()
+                                lease.active = False
+                            except Exception:
+                                logger.warning(
+                                    "Failed to roll back disk pin", exc_info=True
+                                )
+                                failed_pins.append(lease)
+                        raise
+            finally:
+                if failed_pins:
+                    with self._lifecycle_condition:
+                        queue = getattr(self, "_rollback_release_queue", None)
+                        if queue is None:
+                            queue = getattr(
+                                self.local_cpu_backend, "prefetch_release_queue", None
+                            )
+                            if queue is None:
+                                queue = PrefetchReleaseQueue()
+                            self._rollback_release_queue = queue
+                    queue.add(
+                        (
+                            (lookup_id, None, _DiskPinRelease(self, lease))
+                            for lease in failed_pins
+                        ),
+                        release_references=False,
+                    )
+            return len(leases), leases
+        finally:
+            with self._lifecycle_condition:
+                self._active_lookups -= 1
+                self._lifecycle_condition.notify_all()
 
     def release_lookup_pin_lease(self, leases: list[DiskLookupPinLease]) -> None:
         with self.disk_lock:
@@ -1459,10 +1506,14 @@ class LocalDiskBackend(StorageBackendInterface):
                 lambda: (
                     self._active_put_submissions == 0
                     and getattr(self, "_active_prefetches", 0) == 0
+                    and getattr(self, "_active_lookups", 0) == 0
                     and getattr(self, "_active_sync_reads", 0) == 0
                 )
             )
         try:
+            queue = getattr(self, "_rollback_release_queue", None)
+            if queue is not None and not queue.retry():
+                raise RuntimeError("Cannot close with failed disk pin releases")
             self._read_thread_pool.shutdown(wait=True)
             self.disk_worker.close()
             if self.batched_msg_sender is not None:

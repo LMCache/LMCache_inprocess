@@ -221,3 +221,150 @@ def test_cleanup_accepts_queued_disk_pin_only_after_retry_handoff(patch_review_m
         failing["value"] = False
         while meta.pin_count:
             meta.unpin()
+
+
+def test_disk_contains_pin_rollback_is_retried(patch_review_method):
+    # Standard
+    from unittest.mock import MagicMock
+
+    # First Party
+    from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
+
+    keys = [_key(i) for i in (501, 502, 503)]
+    metas = [_meta(str(i)) for i in range(3)]
+    for meta in metas:
+        meta.pin()  # An independent owner.
+    disk = _backend(dict(zip(keys, metas, strict=True)), [])
+    queue = disk.local_cpu_backend.prefetch_release_queue = PrefetchReleaseQueue()
+    disk._closing = False
+    disk._closed = False
+    disk._active_put_submissions = 0
+    disk._put_submission_threads = {}
+    disk.disk_worker.close = MagicMock()
+    disk._read_thread_pool.shutdown = MagicMock()
+    disk.batched_msg_sender = None
+    original_pin, original_unpin = type(metas[0]).pin, type(metas[0]).unpin
+    failing = {"value": True}
+
+    def pin(meta):
+        if meta is metas[2]:
+            raise RuntimeError("injected acquisition failure")
+        return original_pin(meta)
+
+    def unpin(meta):
+        if meta is metas[0] and failing["value"]:
+            raise RuntimeError("injected release failure")
+        return original_unpin(meta)
+
+    original_add = queue.add
+
+    def add(*args, **kwargs):
+        assert not disk.disk_lock.locked()
+        return original_add(*args, **kwargs)
+
+    patch_review_method(type(metas[0]), "pin", pin)
+    patch_review_method(type(metas[0]), "unpin", unpin)
+    patch_review_method(queue, "add", add)
+    try:
+        with pytest.raises(RuntimeError, match="acquisition failure"):
+            asyncio.run(disk.batched_async_contains_with_pin_lease("r", keys))
+        assert [meta.pin_count for meta in metas] == [2, 1, 1]
+        assert queue.pending_count() == 1
+        with pytest.raises(RuntimeError, match="failed disk pin releases"):
+            disk.close()
+        failing["value"] = False
+        disk.close()
+        assert [meta.pin_count for meta in metas] == [1, 1, 1]
+        assert queue.pending_count() == 0
+    finally:
+        failing["value"] = False
+        for meta in metas:
+            while meta.pin_count:
+                meta.unpin()
+
+
+def test_disk_close_waits_for_pin_rollback_handoff(patch_review_method):
+    # Standard
+    from unittest.mock import MagicMock
+    import time
+
+    # First Party
+    from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
+
+    keys = [_key(601), _key(602)]
+    metas = [_meta("first"), _meta("second")]
+    disk = _backend(dict(zip(keys, metas, strict=True)), [])
+    queue = disk.local_cpu_backend.prefetch_release_queue = PrefetchReleaseQueue()
+    disk._closing = False
+    disk._closed = False
+    disk._active_put_submissions = 0
+    disk._put_submission_threads = {}
+    disk.disk_worker.close = MagicMock()
+    disk._read_thread_pool.shutdown = MagicMock()
+    disk.batched_msg_sender = None
+    original_pin, original_unpin = type(metas[0]).pin, type(metas[0]).unpin
+    original_add = queue.add
+    entered, resume = threading.Event(), threading.Event()
+    failing = {"value": True}
+    errors = []
+
+    def pin(meta):
+        if meta is metas[1]:
+            raise RuntimeError("injected acquisition failure")
+        return original_pin(meta)
+
+    def unpin(meta):
+        if failing["value"]:
+            raise RuntimeError("injected release failure")
+        return original_unpin(meta)
+
+    def add(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return original_add(*args, **kwargs)
+
+    def lookup():
+        try:
+            asyncio.run(disk.batched_async_contains_with_pin_lease("r", keys))
+        except Exception as error:
+            errors.append(error)
+
+    def close():
+        try:
+            disk.close()
+        except Exception as error:
+            errors.append(error)
+
+    patch_review_method(type(metas[0]), "pin", pin)
+    patch_review_method(type(metas[0]), "unpin", unpin)
+    patch_review_method(queue, "add", add)
+    lookup_thread = threading.Thread(target=lookup)
+    close_thread = threading.Thread(target=close)
+    lookup_thread.start()
+    try:
+        assert entered.wait(5)
+        close_thread.start()
+        deadline = time.monotonic() + 5
+        while not disk._close_started and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        assert disk._close_started and close_thread.is_alive()
+        with pytest.raises(RuntimeError, match="closing"):
+            asyncio.run(disk.batched_async_contains_with_pin_lease("new", keys))
+        resume.set()
+        lookup_thread.join(5)
+        close_thread.join(5)
+        assert not lookup_thread.is_alive() and not close_thread.is_alive()
+        assert any("acquisition failure" in str(error) for error in errors)
+        assert any("failed disk pin releases" in str(error) for error in errors)
+        failing["value"] = False
+        disk.close()
+        assert metas[0].pin_count == 0
+    finally:
+        failing["value"] = False
+        resume.set()
+        lookup_thread.join(5)
+        if close_thread.ident is not None:
+            close_thread.join(5)
+        for meta in metas:
+            while meta.pin_count:
+                meta.unpin()

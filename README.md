@@ -175,7 +175,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   compilation and package checks passed locally. Cancellation reads its current
   epoch only when needed and documents its return value. CPU pre-eviction tests
   follow the corresponding source directory. Failed CPU lookup pin rollbacks
-  are retained for retry without affecting independently held pins.
+  are retained for retry without affecting independently held pins; disk lookup
+  pin rollbacks use the same retry mechanism.
 - Remaining: real GPU/vLLM, S3, RDMA and multi-host validation; repeat
   retrieval for configurations listed above; and further verification of
   shutdown races, process failures and ambiguous release side effects. Legacy
