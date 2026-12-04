@@ -12,13 +12,15 @@ performance need separate verification. Concurrent success/failure accounting
 is protected by the disk lock and covered by a controlled worker test.
 Preparation failures also roll back reservations and references; failures
 while publishing metadata after a successful write remain unverified.
+If acquiring the put reference fails before changing its count, the admission
+reservation is rolled back and a later put can retry.
 An ADMIT notification failure is logged after the local entry is published;
 the notification is not retried by this candidate.
 Four writes through the actual pool were also checked against files in a WSL
 temporary directory using buffered I/O and stand-in memory objects.
 Backend close waits for disk workers before closing the notification sender;
 concurrent submissions during shutdown still need further validation.
-The latest WSL disk regression passed 50 tests with RuntimeWarning treated as
+The latest WSL disk regression passed 51 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from

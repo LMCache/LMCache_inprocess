@@ -115,6 +115,27 @@ def test_submit_failure_releases_reservation_and_reference() -> None:
     cast(MagicMock, memory_obj.ref_count_down).assert_called_once_with()
 
 
+def test_ref_acquisition_failure_rolls_back_and_allows_retry() -> None:
+    key = _create_key(13)
+    backend = _create_backend(current_cache_size=7, max_cache_size=100, entries={})
+    backend.cache_policy = get_cache_policy("LFU")
+    memory_obj = _create_memory_obj(10)
+    cast(MagicMock, memory_obj.ref_count_up).side_effect = RuntimeError("ref failed")
+
+    backend.submit_put_task(key, memory_obj)
+
+    assert backend.current_cache_size == 7
+    assert key not in backend.disk_worker.put_tasks
+    assert key not in backend.cache_policy.key_to_freq
+    cast(MagicMock, memory_obj.ref_count_down).assert_not_called()
+    cast(MagicMock, backend.disk_worker.submit_put).assert_not_called()
+    cast(MagicMock, memory_obj.ref_count_up).side_effect = None
+    backend.submit_put_task(key, memory_obj)
+    assert backend.current_cache_size == 17
+    assert key in backend.disk_worker.put_tasks
+    cast(MagicMock, backend.disk_worker.submit_put).assert_called_once()
+
+
 def test_rejected_put_can_be_retried_after_capacity_is_released() -> None:
     blocker = _create_key(1)
     key = _create_key(2)
