@@ -10,6 +10,8 @@ entry. The plan and validation scope are in
 pushed or submitted as a PR; current upstream compatibility and real disk
 performance need separate verification. Concurrent success/failure accounting
 is protected by the disk lock and covered by a controlled worker test.
+Preparation failures also roll back reservations and references; failures
+while publishing metadata after a successful write remain unverified.
 The isolated WSL storage regression passed 90 tests with 23 asyncio worker
 teardown warnings; Python compilation and source/wheel package checks passed.
 
