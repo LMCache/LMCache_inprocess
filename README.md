@@ -38,7 +38,9 @@ completed lookup switched to prefix bypass is retired on the calling thread,
 with retry after send failure and ID reuse blocked until the send completes.
 A pending legacy lookup switched to bypass is retained for later scheduler-thread
 cleanup; if its response arrives after the last scheduler cleanup opportunity,
-automatic cleanup remains unresolved.
+automatic cleanup remains unresolved. Worker-side tests show that a stamped
+old-epoch cleanup leaves a newer legacy event intact, but the legacy client
+does not yet assign or validate these epochs.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 
