@@ -2,6 +2,18 @@
 
 ## Local PR #35 integration status
 
+### Legacy multi-tier prefetch failures
+
+When a later lookup fails, the legacy asynchronous path now delivers any
+already-started contiguous prefix. If lookup is cancelled or a later GET
+cannot be started, it releases previously started results after their reads
+finish, preserving CPU pin ownership. Five targeted cases and 291 combined
+regression tests passed in local WSL with vLLM/device stubs; Ruff, Python
+compilation, source and wheel builds, and package checks passed. Cancellation
+of the aggregation future, failures during GET execution, resources retained
+by a backend, and real vLLM/GPU behavior still need investigation or testing.
+The changes are local and have not been pushed.
+
 The original PR head `3239d2c` has been merged locally with upstream main
 `15b228d`. Four import conflicts were resolved while retaining the tiered
 lookup imports, and the two new tests were updated for the current shared

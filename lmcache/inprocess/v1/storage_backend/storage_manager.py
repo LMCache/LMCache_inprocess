@@ -752,7 +752,12 @@ class StorageManager:
             )
 
     def _schedule_prefetch_get(
-        self, backend, lookup_id, backend_keys, transfer_spec, num_chunks,
+        self,
+        backend,
+        lookup_id,
+        backend_keys,
+        transfer_spec,
+        num_chunks,
         cpu_lease=None,
     ):
         if self.async_serializer is None:
@@ -891,16 +896,25 @@ class StorageManager:
                 search_range=search_range
             ):
                 cpu_lease = None
-                if pin and isinstance(backend, LocalCPUBackend):
-                    num_hit_keys_raw, cpu_lease = (
-                        await backend.batched_async_contains_with_pin_lease(
+                try:
+                    if pin and isinstance(backend, LocalCPUBackend):
+                        (
+                            num_hit_keys_raw,
+                            cpu_lease,
+                        ) = await backend.batched_async_contains_with_pin_lease(
                             lookup_id, keys
                         )
+                    else:
+                        num_hit_keys_raw = await backend.batched_async_contains(
+                            lookup_id, keys, pin
+                        )
+                except Exception:
+                    if split:
+                        raise
+                    logger.warning(
+                        "Prefetch lookup failed for %s", backend_name, exc_info=True
                     )
-                else:
-                    num_hit_keys_raw = await backend.batched_async_contains(
-                        lookup_id, keys, pin
-                    )
+                    break
                 # Round down to a whole-chunk boundary. If a backend has only
                 # some of a chunk's per-layer keys (e.g., partial eviction),
                 # we treat the chunk as a miss to keep the chunk-level
@@ -927,7 +941,6 @@ class StorageManager:
                 tier_expected_chunks.append(num_hit_chunks)
 
                 backend_keys = keys[:num_hit_keys]
-                loading_task_keys.append(backend_keys)
                 if isinstance(backend, LocalCPUBackend):
                     cpu_pin_ownership.update((key, pin) for key in backend_keys)
 
@@ -955,8 +968,12 @@ class StorageManager:
                 if cpu_lease is not None:
                     transfer_spec["lookup_pin_lease"] = cpu_lease
                 loading_task = self._schedule_prefetch_get(
-                    backend, lookup_id, backend_keys, transfer_spec,
-                    num_hit_chunks, cpu_lease,
+                    backend,
+                    lookup_id,
+                    backend_keys,
+                    transfer_spec,
+                    num_hit_chunks,
+                    cpu_lease,
                 )
                 loading_task.add_done_callback(
                     functools.partial(
@@ -967,6 +984,7 @@ class StorageManager:
                 )
 
                 loading_tasks.append(loading_task)
+                loading_task_keys.append(backend_keys)
 
                 cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
 
@@ -1085,6 +1103,38 @@ class StorageManager:
                 with self._tier_state_lock:
                     self._consume_cancelled_epoch(lookup_id, epoch)
                     self._consume_tier_abort(lookup_id, epoch)
+            else:
+
+                def release_unclaimed(done: asyncio.Future, tier_keys: list) -> None:
+                    try:
+                        objects = done.result()
+                    except (Exception, asyncio.CancelledError):
+                        return
+                    if objects is None:
+                        return
+                    for key, obj in zip(tier_keys, objects, strict=False):
+                        if obj is None:
+                            continue
+                        try:
+                            if cpu_pin_ownership.get(key, True) and obj.is_pinned:
+                                obj.unpin()
+                        except Exception:
+                            logger.warning(
+                                "Could not release prefetch pin", exc_info=True
+                            )
+                        try:
+                            obj.ref_count_down()
+                        except Exception:
+                            logger.warning(
+                                "Could not release prefetch reference", exc_info=True
+                            )
+
+                for tier_keys, task in zip(
+                    loading_task_keys, loading_tasks, strict=True
+                ):
+                    task.add_done_callback(
+                        functools.partial(release_unclaimed, tier_keys=tier_keys)
+                    )
             raise
         finally:
             if split:
@@ -1317,8 +1367,12 @@ class StorageManager:
                     transfer_spec["lookup_pin_lease"] = cpu_lease
                 loading_tasks.append(
                     self._schedule_prefetch_get(
-                        backend, lookup_id, backend_keys, transfer_spec,
-                        num_hit_chunks, cpu_lease,
+                        backend,
+                        lookup_id,
+                        backend_keys,
+                        transfer_spec,
+                        num_hit_chunks,
+                        cpu_lease,
                     )
                 )
         except BaseException:
