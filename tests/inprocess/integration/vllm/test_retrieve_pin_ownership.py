@@ -916,6 +916,30 @@ def test_repeatable_lease_respects_new_mask(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="remove-after-retrieve does not yet transfer pin/reference ownership",
+)
+def test_repeatable_lease_preserves_independent_pins_with_remove_after(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine.config.enable_pd = True
+    engine.config.pd_backend_mode = "async"
+    engine.remove_after_retrieve = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert backend.pin(key)
+        assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    first = engine.retrieve(cache_case.tokens, req_id="A")
+    second = engine.retrieve(cache_case.tokens, req_id="A")
+    assert first.tolist() == second.tolist() == [True] * len(cache_case.tokens)
+    assert [obj.metadata.pin_count for obj in cache_case.memory_objs] == [2, 2, 2]
+    engine.lookup_unpin("A")
+    assert [obj.metadata.pin_count for obj in cache_case.memory_objs] == [1, 1, 1]
+
+
 @pytest.mark.parametrize("fail_extra_ref", [False, True])
 def test_repeatable_lease_handles_duplicate_key_and_positions(
     cache_case, monkeypatch, fail_extra_ref
