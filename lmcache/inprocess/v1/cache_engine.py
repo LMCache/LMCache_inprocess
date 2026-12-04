@@ -1545,8 +1545,20 @@ class LMCacheEngine:
                 keys.append(key)
             cum_chunk_lengths.append(end)
 
-        asyncio.run_coroutine_threadsafe(
-            self.storage_manager.async_lookup_and_prefetch(
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        token = None
+        extra = {}
+        if (
+            leases is not None
+            and not self.storage_manager._split_metadata_lookup_enabled()
+        ):
+            token = leases.begin_lookup(lookup_id, int(epoch))
+            if token is None:
+                return
+            extra["repeat_lookup"] = (leases, token)
+        coro = None
+        try:
+            coro = self.storage_manager.async_lookup_and_prefetch(
                 lookup_id,
                 keys,
                 cum_chunk_lengths,
@@ -1554,9 +1566,21 @@ class LMCacheEngine:
                 pin,
                 keys_per_chunk=keys_per_chunk,
                 epoch=int(epoch),
-            ),
-            self.storage_manager.loop,
-        )
+                **extra,
+            )
+            scheduled = asyncio.run_coroutine_threadsafe(
+                coro, self.storage_manager.loop
+            )
+        except BaseException:
+            if coro is not None:
+                coro.close()
+            if token is not None:
+                leases.finish_lookup(lookup_id, int(epoch), token)
+            raise
+        if token is not None:
+            scheduled.add_done_callback(
+                lambda _: leases.finish_lookup(lookup_id, int(epoch), token)
+            )
 
     def _capture_failed_transfer_devices(self) -> Optional[tuple]:
         """Capture device identities while still on the failing transfer thread."""

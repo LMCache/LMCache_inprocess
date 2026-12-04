@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import threading
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
+from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
 from lmcache.inprocess.v1.event_manager import (
     EventManager,
     EventStatus,
@@ -73,6 +76,7 @@ def test_generations_are_independent_and_duplicate_publish_is_rejected():
     assert leases.publish("r", 1, [("a", first, False)])
     assert leases.publish("r", 2, [("b", second, False)])
     assert not leases.publish("r", 1, [("b", second, False)])
+    assert leases.begin_lookup("r", 1) is None
     assert leases.retire("r", 1)
     second.ref_count_down.assert_not_called()
     assert leases.retire("r", 2)
@@ -236,3 +240,97 @@ def test_close_from_active_reader_fails_without_blocking():
             leases.stop_and_wait()
     with leases.read_operation():
         pass
+
+
+def test_pending_lookup_cancel_is_bounded_and_generation_scoped():
+    leases = RetrievalLeases()
+    manager = EventManager()
+    first = leases.begin_lookup("r", 1)
+    second = leases.begin_lookup("r", 2)
+    assert first is not None and second is not None
+    assert leases.begin_lookup("r", 1) is None
+    assert leases.retire_or_abandon(manager, "r", 1) is None
+    loop = asyncio.new_event_loop()
+    try:
+        old = loop.create_future()
+        new = loop.create_future()
+        setattr(old, LOADING_EPOCH_ATTR, 1)
+        setattr(new, LOADING_EPOCH_ATTR, 2)
+        assert leases.register_lookup_event(manager, "r", 1, first, old) == (
+            False,
+            None,
+        )
+        assert leases.register_lookup_event(manager, "r", 2, second, new)[0]
+        leases.finish_lookup("r", 1, first)
+        leases.finish_lookup("r", 2, second)
+        assert not leases._pending
+        later = leases.begin_lookup("r", 1)
+        assert later is not None
+        leases.finish_lookup("r", 1, later)
+    finally:
+        loop.close()
+
+
+def test_cancel_before_registration_releases_real_prefetch_object():
+    obj = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    leases = RetrievalLeases()
+    events = EventManager()
+    token = leases.begin_lookup("r", 0)
+    assert token is not None
+
+    async def scenario():
+        entered = asyncio.Event()
+        proceed = asyncio.Event()
+
+        class Backend:
+            async def batched_async_contains(self, lookup_id, keys, pin):
+                assert pin
+                obj.pin()
+                entered.set()
+                await proceed.wait()
+                return 1
+
+            async def batched_get_non_blocking(self, lookup_id, keys, transfer_spec):
+                obj.ref_count_up()
+                return [obj]
+
+        manager = StorageManager.__new__(StorageManager)
+        manager._tier_state_lock = threading.RLock()
+        manager.config = SimpleNamespace(
+            split_metadata_lookup=False, enable_async_loading=True
+        )
+        manager.event_manager = events
+        manager.tier_queue = TierWorkerQueue()
+        manager.async_lookup_server = SimpleNamespace(
+            send_response_to_scheduler=MagicMock()
+        )
+        manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+        manager.get_active_storage_backends = lambda search_range=None: [
+            ("fake", Backend())
+        ]
+        task = asyncio.create_task(
+            manager.async_lookup_and_prefetch(
+                "r", ["k"], [0, 4], pin=True, repeat_lookup=(leases, token)
+            )
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        assert leases.retire_or_abandon(events, "r", 0) is None
+        proceed.set()
+        await task
+        for _ in range(20):
+            if obj.metadata.pin_count == 0:
+                break
+            await asyncio.sleep(0)
+        assert obj.metadata.pin_count == 0
+        assert obj.get_ref_count() == 1
+        assert events.get_event_status(EventType.LOADING, "r") == EventStatus.NOT_FOUND
+        leases.finish_lookup("r", 0, token)
+        assert not leases._pending
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()

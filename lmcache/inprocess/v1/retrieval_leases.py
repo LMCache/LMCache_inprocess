@@ -25,6 +25,38 @@ class RetrievalLeases:
         self._reader_threads: dict[int, int] = {}
         self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, bool], ...]] = {}
         self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
+        self._pending: dict[tuple[str, int], list[bool]] = {}
+
+    def begin_lookup(self, req_id: str, epoch: int):
+        """Track only a currently scheduled lookup; reject duplicates."""
+        key = (req_id, epoch)
+        with self._lock:
+            if (
+                self._closing
+                or key in self._pending
+                or key in self._entries
+                or key in self._retiring
+            ):
+                return None
+            token = [False]
+            self._pending[key] = token
+            return token
+
+    def finish_lookup(self, req_id: str, epoch: int, token) -> None:
+        """Forget a lookup only if the token still belongs to this attempt."""
+        key = (req_id, epoch)
+        with self._lock:
+            if self._pending.get(key) is token:
+                del self._pending[key]
+
+    def register_lookup_event(
+        self, event_manager, req_id: str, epoch: int, token, future
+    ):
+        """Register only while the matching lookup has not been cancelled."""
+        with self._lock:
+            if self._pending.get((req_id, epoch)) is not token or token[0]:
+                return False, None
+            return event_manager.add_event(EventType.LOADING, req_id, future)
 
     def publish(self, req_id: str, epoch: int, entries) -> bool:
         """Transfer entries only on success; duplicates stay with the caller."""
@@ -108,6 +140,9 @@ class RetrievalLeases:
         """Retire owned results or return a done event for caller cleanup."""
         with self._lock:
             key = (req_id, epoch)
+            pending = self._pending.get(key)
+            if pending is not None:
+                pending[0] = True
             if key in self._entries or key in self._retiring:
                 self.retire(req_id, epoch)
                 return None

@@ -770,11 +770,17 @@ class StorageManager:
                 lookup_id, retrieved_length, epoch=epoch
             )
 
-    def _register_prefetch_event(self, lookup_id, future):
+    def _register_prefetch_event(self, lookup_id, future, repeat_lookup=None, epoch=0):
         with self._tier_state_lock:
-            accepted, displaced = self.event_manager.add_event(
-                EventType.LOADING, lookup_id, future
-            )
+            if repeat_lookup is None:
+                accepted, displaced = self.event_manager.add_event(
+                    EventType.LOADING, lookup_id, future
+                )
+            else:
+                leases, token = repeat_lookup
+                accepted, displaced = leases.register_lookup_event(
+                    self.event_manager, lookup_id, epoch, token, future
+                )
         if displaced is not None:
             try:
                 self._release_prefetch_result(displaced.result(), displaced)
@@ -883,6 +889,7 @@ class StorageManager:
         pin: bool = False,
         keys_per_chunk: int = 1,
         epoch: int = 0,
+        repeat_lookup=None,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -1150,7 +1157,9 @@ class StorageManager:
             setattr(all_done, LOADING_EPOCH_ATTR, int(epoch))
             setattr(all_done, PREFETCH_PIN_OWNERSHIP_ATTR, cpu_pin_ownership)
             # Register the event before adding the callback to avoid race conditions
-            self._register_prefetch_event(lookup_id, all_done)
+            self._register_prefetch_event(
+                lookup_id, all_done, repeat_lookup=repeat_lookup, epoch=epoch
+            )
 
             all_done.add_done_callback(
                 lambda future: self.prefetch_all_done_callback(

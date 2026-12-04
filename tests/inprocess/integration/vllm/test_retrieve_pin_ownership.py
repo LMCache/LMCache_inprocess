@@ -1019,6 +1019,134 @@ def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_legacy_lookup_cancelled_before_event_registration(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine.async_loading = True
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.loop = asyncio.new_event_loop()
+    entered, proceed, released, finished = (threading.Event() for _ in range(4))
+    original_contains = backend.batched_async_contains_with_pin_lease
+    original_release = manager._release_prefetch_result
+    original_finish = leases.finish_lookup
+
+    async def delayed_contains(*args):
+        result = await original_contains(*args)
+        entered.set()
+        assert await asyncio.to_thread(proceed.wait, 5)
+        return result
+
+    def record_release(results, *args):
+        has_objects = any(bool(tier) for tier in results)
+        original_release(results, *args)
+        if has_objects:
+            released.set()
+
+    def record_finish(*args):
+        original_finish(*args)
+        finished.set()
+
+    monkeypatch.setattr(
+        backend, "batched_async_contains_with_pin_lease", delayed_contains
+    )
+    monkeypatch.setattr(manager, "_release_prefetch_result", record_release)
+    monkeypatch.setattr(leases, "finish_lookup", record_finish)
+    thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
+        assert entered.wait(5)
+        engine.cleanup_memory_objs("A")
+        proceed.set()
+        assert finished.wait(5)
+        assert released.wait(5)
+        _assert_counts(cache_case.memory_objs, [0, 0, 0])
+        assert not leases._pending
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.NOT_FOUND
+        )
+    finally:
+        proceed.set()
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        thread.join(timeout=5)
+        manager.loop.close()
+
+
+def test_legacy_lookup_scheduling_failure_clears_pending_token(cache_case, monkeypatch):
+    engine = cache_case.engine
+    engine.async_loading = True
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    engine.storage_manager.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True
+    )
+    engine.storage_manager._tier_state_lock = threading.RLock()
+    engine.storage_manager.loop = MagicMock()
+    monkeypatch.setattr(
+        cache_engine_module.asyncio,
+        "run_coroutine_threadsafe",
+        MagicMock(side_effect=RuntimeError("schedule failed")),
+    )
+    with pytest.raises(RuntimeError, match="schedule failed"):
+        engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
+    assert not leases._pending
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_legacy_lookup_coroutine_completion_clears_token(
+    cache_case, monkeypatch, fails
+):
+    engine = cache_case.engine
+    engine.async_loading = True
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    manager = engine.storage_manager
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True
+    )
+    manager._tier_state_lock = threading.RLock()
+    manager.loop = asyncio.new_event_loop()
+    finished = threading.Event()
+    original_finish = leases.finish_lookup
+
+    async def complete(*args, **kwargs):
+        if fails:
+            raise RuntimeError("lookup failed")
+
+    def record_finish(*args):
+        original_finish(*args)
+        finished.set()
+
+    monkeypatch.setattr(manager, "async_lookup_and_prefetch", complete)
+    monkeypatch.setattr(leases, "finish_lookup", record_finish)
+    thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
+        assert finished.wait(5)
+        assert not leases._pending
+        _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    finally:
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        thread.join(timeout=5)
+        manager.loop.close()
+
+
 @pytest.mark.parametrize("sync_fails", [False, True])
 def test_repeatable_lease_holds_borrow_until_device_sync(
     cache_case, monkeypatch, sync_fails
