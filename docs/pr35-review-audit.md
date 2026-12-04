@@ -42,10 +42,10 @@
 | 32 | minor | Violates team rule v0016c1-002 | 当前代次仅读取分支需要时获取；排队任务和无活动请求不再提前计算 |
 | 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
 | 34 | minor | Violates team rule v0027c1-002 | README 已改为当前状态摘要，逐次历史可在 Git 记录中查看；`abort_tier_load` 文档已精简；其他接口仍需核对 |
-| 35 | nit | Comments justify code by outside modules and benchmarks | 需逐处核实 |
+| 35 | nit | Comments justify code by outside modules and benchmarks | 邮件点名的三个外部配置/基准注释已移除，保存 token 说明改为本地语义；其他新增注释仍需检查 |
 | 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 已移动至 `tests/inprocess/v1/storage_backend/` 并更新测试辅助函数的导入 |
 | 37 | nit | String parameters with fixed values do not list them | 查询阶段使用包含六种值的 `LookupPhase` 并补充准入与取消说明；分配用途与响应 kind 已有类型和校验，其他接口仍需逐项检查 |
-| 38 | nit | tier_pipeline.py does not follow the module layout | 需核实当前文件布局 |
+| 38 | nit | tier_pipeline.py does not follow the module layout | 常量和类型之后先定义公开类，再定义公开模块函数 |
 | 39 | nit | _host_free_bytes does not return host free bytes | 审查命名与无用池统计计划 |
 | 40 | nit | Trivial single-use helpers | 已移除邮件点名的调度桥接助手与单次调用的 `forget_preempt`；请求结束测试覆盖幂等清理与保留其他请求 |
 | 41 | minor | Reaches into private members of other classes and packages | 引擎已改用 `notify_host_memory_returned`；CPU 后端仍读取上游地址管理器的私有 `_explicit_list` 和 `_lock`。缺少任一项时返回未知并回退普通分配，但没有消除对私有接口的依赖；需要上游公开空闲区间接口或其他可靠方案。其他私有访问仍需逐项核实 |

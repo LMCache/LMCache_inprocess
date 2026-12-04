@@ -1060,9 +1060,8 @@ class LMCacheConnectorV1Impl:
     def _savable_tokens_for_save(self, request: ReqMeta, *, layerwise: bool) -> int:
         """Tokens this request will still write on the coming store call.
 
-        Matches the skip alignment in ``wait_for_save`` and ``save_kv_layer``:
-        a kv producer on the layerwise path stores from token 0, everyone else
-        drops the already-saved prefix aligned down to the LMCache chunk size.
+        A kv producer on the layerwise path stores from token 0; other requests
+        drop the already-saved prefix aligned down to the LMCache chunk size.
         """
         save_spec = request.save_spec
         if (

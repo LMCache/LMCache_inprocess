@@ -40,77 +40,6 @@ PHASE_READY: LookupPhase = "ready"
 PHASE_FAILED: LookupPhase = "failed"
 
 
-def admission_tokens(
-    phase: LookupPhase,
-    preloaded: int,
-    *,
-    any_ready: bool = False,
-    hbm_free: bool = False,
-) -> Optional[int]:
-    """What ``get_num_new_matched_tokens`` may report. It does not start I/O.
-
-    ``phase`` is absent, pending, queued, miss, ready, or failed.
-    ``preloaded`` is the host-resident token count; ``any_ready`` indicates
-    another ready request and ``hbm_free`` indicates a free GPU KV block.
-    Return a token count, or ``None`` to wait; failed and unknown phases wait.
-
-    A positive length is returned only after the body is in host memory.
-    A confirmed miss is ``0``. Absent, pending, and queued are also ``0``
-    when this schedule pass has no preloaded request and HBM still has a
-    free KV block, so vLLM recomputes instead of idling. They stay ``None``
-    when another request is already preloaded, or when HBM has no free
-    block: a ``0`` then would commit a miss the GPU cannot run, or would
-    take the free blocks from a prefix that is already in host.
-    """
-    if phase == PHASE_MISS:
-        return 0
-    if phase == PHASE_READY:
-        return max(0, int(preloaded))
-    if phase in (PHASE_ABSENT, PHASE_PENDING, PHASE_QUEUED):
-        if (not any_ready) and hbm_free:
-            return 0
-        return None
-    return None
-
-
-def admission_cancels_lookup(phase: LookupPhase, admitted: Optional[int]) -> bool:
-    """True when a forced miss must drop a lookup that was already offered.
-
-    ``phase`` is absent, pending, queued, miss, ready, or failed; ``admitted``
-    is the token count returned by admission, or ``None`` while waiting.
-    Absent has no worker GET and no ACK. Pending and queued do: cancel so a
-    late ACK cannot move the phase off the miss just reported.
-    """
-    return admitted == 0 and phase in (PHASE_PENDING, PHASE_QUEUED)
-
-
-def metadata_lookup_expired(
-    phase: str,
-    offered_at: Optional[float],
-    timeout_ms: Any,
-    now: float,
-) -> bool:
-    """True when a metadata lookup has had no ACK within ``timeout_ms``.
-
-    A queued hit that is waiting for host memory does not expire. ``timeout_ms``
-    is the existing ``lookup_timeout_ms`` setting.
-    """
-    if phase != PHASE_PENDING or offered_at is None:
-        return False
-    try:
-        limit = float(timeout_ms)
-    except (TypeError, ValueError):
-        return False
-    if limit <= 0:
-        return False
-    return (float(now) - float(offered_at)) * 1000 > limit
-
-
-def completion_kind(split_enabled: bool) -> Literal["", "preloaded"]:
-    """Legacy completion has an empty kind. The split path says ``preloaded``."""
-    return "preloaded" if split_enabled else ""
-
-
 @dataclass
 class TierRead:
     """A backend's contiguous section of a deferred prefetch."""
@@ -401,3 +330,74 @@ class TierAdmission:
         self._preloaded.pop(key, None)
         self._offered_at.pop(key, None)
         self._order = [item for item in self._order if item != key]
+
+
+def admission_tokens(
+    phase: LookupPhase,
+    preloaded: int,
+    *,
+    any_ready: bool = False,
+    hbm_free: bool = False,
+) -> Optional[int]:
+    """What ``get_num_new_matched_tokens`` may report. It does not start I/O.
+
+    ``phase`` is absent, pending, queued, miss, ready, or failed.
+    ``preloaded`` is the host-resident token count; ``any_ready`` indicates
+    another ready request and ``hbm_free`` indicates a free GPU KV block.
+    Return a token count, or ``None`` to wait; failed and unknown phases wait.
+
+    A positive length is returned only after the body is in host memory.
+    A confirmed miss is ``0``. Absent, pending, and queued are also ``0``
+    when this schedule pass has no preloaded request and HBM still has a
+    free KV block, so vLLM recomputes instead of idling. They stay ``None``
+    when another request is already preloaded, or when HBM has no free
+    block: a ``0`` then would commit a miss the GPU cannot run, or would
+    take the free blocks from a prefix that is already in host.
+    """
+    if phase == PHASE_MISS:
+        return 0
+    if phase == PHASE_READY:
+        return max(0, int(preloaded))
+    if phase in (PHASE_ABSENT, PHASE_PENDING, PHASE_QUEUED):
+        if (not any_ready) and hbm_free:
+            return 0
+        return None
+    return None
+
+
+def admission_cancels_lookup(phase: LookupPhase, admitted: Optional[int]) -> bool:
+    """True when a forced miss must drop a lookup that was already offered.
+
+    ``phase`` is absent, pending, queued, miss, ready, or failed; ``admitted``
+    is the token count returned by admission, or ``None`` while waiting.
+    Absent has no worker GET and no ACK. Pending and queued do: cancel so a
+    late ACK cannot move the phase off the miss just reported.
+    """
+    return admitted == 0 and phase in (PHASE_PENDING, PHASE_QUEUED)
+
+
+def metadata_lookup_expired(
+    phase: str,
+    offered_at: Optional[float],
+    timeout_ms: Any,
+    now: float,
+) -> bool:
+    """True when a metadata lookup has had no ACK within ``timeout_ms``.
+
+    A queued hit that is waiting for host memory does not expire. ``timeout_ms``
+    is the existing ``lookup_timeout_ms`` setting.
+    """
+    if phase != PHASE_PENDING or offered_at is None:
+        return False
+    try:
+        limit = float(timeout_ms)
+    except (TypeError, ValueError):
+        return False
+    if limit <= 0:
+        return False
+    return (float(now) - float(offered_at)) * 1000 > limit
+
+
+def completion_kind(split_enabled: bool) -> Literal["", "preloaded"]:
+    """Legacy completion has an empty kind. The split path says ``preloaded``."""
+    return "preloaded" if split_enabled else ""

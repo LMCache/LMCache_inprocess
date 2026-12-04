@@ -200,7 +200,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   reads retain references through device synchronization and preserve pins
   owned by other requests; abandoned reads hand their results to cleanup.
   Consecutive direct layerwise reads are tested with local CPU and disk.
-  Lookup phase APIs document all six states and their return semantics.
+  Lookup phase APIs document all six states and their return semantics. The
+  tier pipeline groups its public classes before module functions.
   Finished requests clear their preemption state directly and idempotently;
   the focused regression passed 68 tests and installed-wheel smoke passed 6.
   Remote prefetch
