@@ -1551,7 +1551,7 @@ class PrometheusLogger:
             multiprocess_mode="sum",
         )
 
-        for state in ("epochs", "partial_responses"):
+        for state in ("epochs", "partial_responses", "pending_cleanups"):
             self._create_dynamic_gauge(
                 name=f"lmcache:tier_scheduler_{state}_count",
                 documentation=f"The number of scheduler tier {state.replace('_', ' ')}",

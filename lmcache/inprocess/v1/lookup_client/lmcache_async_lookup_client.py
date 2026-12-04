@@ -149,6 +149,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self.tier_admission: Optional[TierAdmission] = None
         self._tier_parts: dict[tuple[str, str], list[int]] = {}
         self._tier_epoch: dict[str, int] = {}
+        self._tier_cleanup_pending: dict[tuple[str, int], set[int]] = {}
+        self._tier_cleanup_send_lock = threading.Lock()
+        self._tier_cleanup_next_retry = 0.0
         if bool(getattr(config, "split_metadata_lookup", False)) and bool(
             getattr(config, "enable_async_loading", False)
         ):
@@ -157,6 +160,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self._tier_metrics = {
                 "epochs": prom.tier_scheduler_epochs_count,
                 "partial_responses": prom.tier_scheduler_partial_responses_count,
+                "pending_cleanups": prom.tier_scheduler_pending_cleanups_count,
             }
             with self.lock:
                 self._publish_tier_metrics_locked()
@@ -198,6 +202,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         try:
             metrics["epochs"].set(len(self._tier_epoch))
             metrics["partial_responses"].set(len(self._tier_parts))
+            pending_metric = metrics.get("pending_cleanups")
+            if pending_metric is not None:
+                pending_metric.set(
+                    sum(
+                        len(ranks)
+                        for ranks in getattr(self, "_tier_cleanup_pending", {}).values()
+                    )
+                )
         except Exception:
             logger.warning("Failed to publish scheduler tier metrics", exc_info=True)
 
@@ -255,6 +267,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         """
         epoch = 0
         if self.tier_admission is not None:
+            self._retry_tier_cleanups()
             with self.lock:
                 if not self.tier_admission.offer(lookup_id):
                     return False
@@ -324,29 +337,64 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                             if key[0] != lookup_id
                         }
                         self._publish_tier_metrics_locked()
+                    if attempted_send:
+                        self._record_tier_cleanup_locked(lookup_id, epoch)
                 if attempted_send:
-                    self._cleanup_partial_lookup(lookup_id, epoch)
+                    self._retry_tier_cleanups(force=True)
             raise
         return True
 
-    def _cleanup_partial_lookup(self, lookup_id: str, epoch: int) -> None:
-        """Best-effort cleanup when some workers may have received a lookup."""
-        try:
-            msg_buf = msgspec.msgpack.encode(
-                LookupCleanupMsg(lookup_id=lookup_id, epoch=epoch)
-            )
-        except Exception:
-            logger.warning("Failed to encode partial lookup cleanup", exc_info=True)
+    def _record_tier_cleanup_locked(self, lookup_id: str, epoch: int) -> None:
+        pending = getattr(self, "_tier_cleanup_pending", None)
+        if pending is None:
+            pending = self._tier_cleanup_pending = {}
+        if not hasattr(self, "_tier_cleanup_send_lock"):
+            self._tier_cleanup_send_lock = threading.Lock()
+        pending.setdefault((lookup_id, int(epoch)), set(range(self.world_size)))
+        self._publish_tier_metrics_locked()
+
+    def _retry_tier_cleanups(self, *, force: bool = False) -> None:
+        send_lock = getattr(self, "_tier_cleanup_send_lock", None)
+        if send_lock is None or not send_lock.acquire(blocking=False):
             return
-        for rank in range(self.world_size):
-            try:
-                self.push_sockets[rank].send(msg_buf, flags=zmq.NOBLOCK, copy=False)
-            except Exception:
-                logger.warning(
-                    "Failed to send partial lookup cleanup to rank %s",
-                    rank,
-                    exc_info=True,
-                )
+        try:
+            with self.lock:
+                pending = getattr(self, "_tier_cleanup_pending", {})
+                now = time.monotonic()
+                if not pending or (
+                    not force and now < getattr(self, "_tier_cleanup_next_retry", 0.0)
+                ):
+                    return
+                self._tier_cleanup_next_retry = now + 1.0
+                items = [(key, tuple(sorted(ranks))) for key, ranks in pending.items()]
+            for (lookup_id, epoch), ranks in items:
+                for rank in ranks:
+                    try:
+                        self._send_cleanup_message(
+                            lookup_id, epoch, flags=zmq.NOBLOCK, ranks=(rank,)
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to send tier cleanup for %s epoch %s to rank %s",
+                            lookup_id,
+                            epoch,
+                            rank,
+                            exc_info=True,
+                        )
+                    else:
+                        with self.lock:
+                            remaining = self._tier_cleanup_pending.get(
+                                (lookup_id, epoch)
+                            )
+                            if remaining is not None:
+                                remaining.discard(rank)
+                                if not remaining:
+                                    self._tier_cleanup_pending.pop(
+                                        (lookup_id, epoch), None
+                                    )
+                                self._publish_tier_metrics_locked()
+        finally:
+            send_lock.release()
 
     # TODO(Jiayi): Consider batching here
     def lookup(
@@ -384,6 +432,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def process_responses_from_workers(self):
         while self.running:
+            if getattr(self, "_push_dispatcher", None) is not None:
+                self._retry_tier_cleanups()
             try:
                 msg_buf = self.pull_socket.recv(copy=False)
                 # Deserialize message using msgspec
@@ -555,8 +605,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 for key, value in self._tier_parts.items()
                 if key[0] != lookup_id
             }
-            self._publish_tier_metrics_locked()
-        self._send_cleanup_message(lookup_id, epoch)
+            if epoch:
+                self._record_tier_cleanup_locked(lookup_id, epoch)
+            else:
+                self._publish_tier_metrics_locked()
+        if epoch:
+            self._retry_tier_cleanups(force=True)
 
     def cancel_lookup(self, lookup_id: str) -> None:
         """Mark lookup as aborted. Cleanup will happen after task finishes.
@@ -569,6 +623,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             # has not started; a GET already running frees its buffers.
             with self.lock:
                 epoch = int(self._tier_epoch.get(lookup_id, 0))
+                if not epoch:
+                    return
                 self.tier_admission.mark_miss(lookup_id)
                 self._tier_epoch.pop(lookup_id, None)
                 self._tier_parts = {
@@ -576,8 +632,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     for key, value in self._tier_parts.items()
                     if key[0] != lookup_id
                 }
-                self._publish_tier_metrics_locked()
-            self._send_cleanup_message(lookup_id, epoch)
+                self._record_tier_cleanup_locked(lookup_id, epoch)
+            self._retry_tier_cleanups(force=True)
             return
         with self.lock:
             self.aborted_lookups.add(lookup_id)
@@ -617,24 +673,27 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def close(self):
         self.running = False
-        try:
-            if self.thread.is_alive():
-                self.thread.join(timeout=1.0)
-            if not self.thread.is_alive():
-                with self.lock:
-                    self._tier_epoch.clear()
-                    self._tier_parts.clear()
-                    self._publish_tier_metrics_locked()
-            dispatcher = getattr(self, "_push_dispatcher", None)
-            if dispatcher is not None:
-                dispatcher.close()
-            else:
-                for s in self.push_sockets:
-                    s.close(linger=0)  # type: ignore[arg-type]
-            self.pull_socket.close(linger=0)  # type: ignore[arg-type]
-            self.ctx.term()
-        except Exception as e:
-            logger.warning("Failed to join thread during close: %s", e)
+        if self.thread is threading.current_thread():
+            raise RuntimeError("Cannot close async lookup client from its own thread")
+        if self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+        if self.thread.is_alive():
+            raise RuntimeError("Async lookup client thread did not stop")
+        self._retry_tier_cleanups(force=True)
+        with self.lock:
+            if getattr(self, "_tier_cleanup_pending", {}):
+                raise RuntimeError("Cannot close with pending tier cleanups")
+            self._tier_epoch.clear()
+            self._tier_parts.clear()
+            self._publish_tier_metrics_locked()
+        dispatcher = getattr(self, "_push_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.close()
+        else:
+            for socket in self.push_sockets:
+                socket.close(linger=0)
+        self.pull_socket.close(linger=0)
+        self.ctx.term()
 
 
 class LMCacheAsyncLookupServer:

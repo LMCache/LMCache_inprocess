@@ -30,6 +30,7 @@ def test_repeated_lookup_does_not_repeat_cleanup(state):
     elif state == "timeout":
         admission._offered_at["request"] = time.monotonic() - 10
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = admission
     client._tier_epoch = {"request": admission.generation("request")}
     client._tier_parts = {}
@@ -82,6 +83,7 @@ def test_same_schedule_pass_uses_current_hbm_availability(missing):
     admission = TierAdmission()
     assert admission.offer("first") and admission.offer("second")
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = admission
     client._tier_epoch = {key: admission.generation(key) for key in ("first", "second")}
     client._tier_parts = {}

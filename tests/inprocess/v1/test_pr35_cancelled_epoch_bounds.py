@@ -148,10 +148,14 @@ client.first_lookup_time = {}
 client.reqs_status = {}
 client._tier_metrics = {
     name: Gauge(f"pr35_test_scheduler_{name}", "test", multiprocess_mode="sum")
-    for name in ("epochs", "partial_responses")
+    for name in ("epochs", "partial_responses", "pending_cleanups")
 }
 client.submit_lookup([1, 2, 3, 4], "request")
 client._collect_tier_response(LookupResponseMsg("request", 8, kind="lookup", epoch=1))
+client.push_sockets[0].send.side_effect = RuntimeError("injected cleanup failure")
+with client.lock:
+    client._record_tier_cleanup_locked("old-request", 7)
+client._retry_tier_cleanups(force=True)
 class Owner:
     def __init__(self):
         self.calls = 0
@@ -173,6 +177,8 @@ while not (directory / "clear").exists():
     time.sleep(0.01)
 m._consume_cancelled_epoch("request", 1)
 client.clear_lookup_status("request")
+client.push_sockets[0].send.side_effect = None
+client._retry_tier_cleanups(force=True)
 assert queue.retry()
 (directory / "cleared").touch()
 """
@@ -213,11 +219,12 @@ def test_tier_gauge_across_processes(tmp_path):
             "pr35_test_scheduler_epochs",
             "pr35_test_scheduler_partial_responses",
             "pr35_test_pending_release",
+            "pr35_test_scheduler_pending_cleanups",
         )
-        assert [value(name) for name in names] == [1, 1, 1, 1]
+        assert [value(name) for name in names] == [1, 1, 1, 1, 1]
         (tmp_path / "clear").touch()
         wait_for("cleared")
-        assert [value(name) for name in names] == [0, 0, 0, 0]
+        assert [value(name) for name in names] == [0, 0, 0, 0, 0]
         assert process.wait(timeout=20) == 0
     finally:
         if process.poll() is None:
