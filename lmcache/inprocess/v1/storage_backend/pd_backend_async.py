@@ -1578,6 +1578,35 @@ class PDBackendAsync(AllocatorBackendInterface):
             logger.debug("[PD-FREE] remove: key=%s NOT FOUND", key)
             return False
 
+    def remove_if_owned(self, key: CacheEngineKey, memory_obj: MemoryObj) -> bool:
+        """Detach this exact PD object and release its backend-owned reference."""
+        with self.data_lock:
+            if self.data.get(key) is not memory_obj:
+                return False
+            memory_obj.ref_count_down()
+            del self.data[key]
+            freed = memory_obj.get_ref_count() == 0
+
+        if (
+            freed
+            and hasattr(self, "_alloc_freed_condition")
+            and hasattr(self, "_recv_loop")
+        ):
+            loop = self._recv_loop
+            if loop.is_running():
+
+                async def notify_freed() -> None:
+                    async with self._alloc_freed_condition:
+                        self._alloc_freed_condition.notify_all()
+
+                coro = notify_freed()
+                try:
+                    asyncio.run_coroutine_threadsafe(coro, loop)
+                except RuntimeError:
+                    coro.close()
+                    logger.warning("Could not notify PD allocator after removal")
+        return True
+
     def _get_free_chunks(self) -> int:
         """Return number of free chunks in the PD buffer allocator.
 

@@ -1074,6 +1074,15 @@ class PDBackend(AllocatorBackendInterface):
                 return True
             return False
 
+    def remove_if_owned(self, key: CacheEngineKey, memory_obj: MemoryObj) -> bool:
+        """Detach this exact PD object and release its backend-owned reference."""
+        with self.data_lock:
+            if self.data.get(key) is not memory_obj:
+                return False
+            memory_obj.ref_count_down()
+            del self.data[key]
+            return True
+
     ############################################################
     # Decoder functions end
     ############################################################

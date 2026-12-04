@@ -41,6 +41,8 @@ forced CPU removal currently clears independent pins held by another owner.
 Controlled tests of the actual PD remove methods show different sync/async
 reference ownership and a possible stale async dictionary entry after the
 last external reference is released; transport was not exercised.
+Experimental PD identity-based removal methods are tested but are not yet
+connected to lease retirement or production retrieval.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see
