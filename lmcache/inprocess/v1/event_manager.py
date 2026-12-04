@@ -71,10 +71,11 @@ class PrefetchReleaseQueue:
                     "Failed to publish prefetch release count", exc_info=True
                 )
 
-    def add(self, entries) -> None:
+    def add(self, entries, *, release_references: bool = True) -> None:
         with self._lock:
             self._pending.extend(
-                [key, obj, owner, True, True] for key, obj, owner in entries
+                [key, obj, owner, True, release_references]
+                for key, obj, owner in entries
             )
             self._retry_locked()
 

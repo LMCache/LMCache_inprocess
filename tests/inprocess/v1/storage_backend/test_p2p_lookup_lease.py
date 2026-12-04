@@ -16,6 +16,7 @@ import torch
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
 from lmcache.inprocess.v1.event_manager import EventManager, PrefetchReleaseQueue
+from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.p2p_backend import (
     BatchedLookupAndGetMsg,
     BatchedLookupAndGetRetMsg,
@@ -443,18 +444,23 @@ def test_p2p_partial_miss_release_is_retained_for_retry():
     assert miss.ref_count_down.call_count == 2
 
 
+def sender_cpu(keys, objects):
+    cpu = LocalCPUBackend.__new__(LocalCPUBackend)
+    cpu.cpu_lock = threading.RLock()
+    cpu.hot_cache = dict(zip(keys, objects, strict=True))
+    cpu._lookup_pin_leases = {}
+    cpu.prefetch_release_queue = PrefetchReleaseQueue()
+    return cpu
+
+
 @pytest.mark.parametrize("written", [0, 1, 2, 3, -1])
 def test_p2p_sender_only_reports_fully_written_hits(written):
     peer = make_peer()
     keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
     objects = [create_test_memory_obj() for _ in keys]
     for obj in objects:
-        obj.ref_count_up()  # The cache retains one reference.
-        obj.pin()
-    peer.local_cpu_backend = SimpleNamespace(
-        batched_async_contains=AsyncMock(return_value=2),
-        batched_get_non_blocking=AsyncMock(return_value=objects),
-    )
+        obj.pin()  # An independent holder owns this pin.
+    peer.local_cpu_backend = sender_cpu(keys, objects)
     peer.transfer_channel = SimpleNamespace(
         remote_xfer_handler_exists=lambda _peer: True,
         async_batched_write=AsyncMock(return_value=written),
@@ -474,7 +480,8 @@ def test_p2p_sender_only_reports_fully_written_hits(written):
             assert isinstance(result, P2PErrorMsg)
             assert result.error_code == P2PErrorCode.P2P_SERVER_ERROR
         assert [obj.get_ref_count() for obj in objects] == [1, 1]
-        assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert not peer.local_cpu_backend._lookup_pin_leases
     finally:
         for obj in objects:
             while obj.is_pinned:
@@ -486,7 +493,9 @@ def test_p2p_sender_only_reports_fully_written_hits(written):
 def test_p2p_sender_rejects_mismatched_remote_indexes():
     peer = make_peer()
     key = CacheEngineKey("test", 1, 0, 1, torch.bfloat16)
-    peer.local_cpu_backend = SimpleNamespace(batched_async_contains=AsyncMock())
+    peer.local_cpu_backend = SimpleNamespace(
+        batched_async_contains_with_pin_lease=AsyncMock()
+    )
     peer.transfer_channel = SimpleNamespace(
         remote_xfer_handler_exists=lambda _peer: True,
         async_batched_write=AsyncMock(),
@@ -499,20 +508,26 @@ def test_p2p_sender_rejects_mismatched_remote_indexes():
     )
     result = asyncio.run(peer._handle_batched_lookup_and_get(request))
     assert isinstance(result, P2PErrorMsg)
-    peer.local_cpu_backend.batched_async_contains.assert_not_awaited()
+    peer.local_cpu_backend.batched_async_contains_with_pin_lease.assert_not_awaited()
     peer.transfer_channel.async_batched_write.assert_not_awaited()
 
 
-def test_p2p_sender_rejects_incomplete_local_read():
+@pytest.mark.parametrize("failure", ["raise", "partial"])
+def test_p2p_sender_read_failure_releases_only_own_pins(failure, patch_review_method):
     peer = make_peer()
     keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
-    obj = create_test_memory_obj()
-    obj.ref_count_up()
-    obj.pin()
-    peer.local_cpu_backend = SimpleNamespace(
-        batched_async_contains=AsyncMock(return_value=2),
-        batched_get_non_blocking=AsyncMock(return_value=[obj]),
-    )
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.pin()  # Unrelated pin must remain held.
+    cpu = peer.local_cpu_backend = sender_cpu(keys, objects)
+
+    async def read(**_kwargs):
+        if failure == "raise":
+            raise RuntimeError("injected read failure")
+        objects[0].ref_count_up()
+        return objects[:1]
+
+    patch_review_method(cpu, "batched_get_non_blocking", read)
     peer.transfer_channel = SimpleNamespace(
         remote_xfer_handler_exists=lambda _peer: True, async_batched_write=AsyncMock()
     )
@@ -526,10 +541,194 @@ def test_p2p_sender_rejects_incomplete_local_read():
         result = asyncio.run(peer._handle_batched_lookup_and_get(request))
         assert isinstance(result, P2PErrorMsg)
         peer.transfer_channel.async_batched_write.assert_not_awaited()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert not cpu._lookup_pin_leases
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_p2p_sender_failed_pin_release_is_retried(patch_review_method):
+    peer = make_peer()
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    cpu = peer.local_cpu_backend = sender_cpu(keys, objects)
+    original = type(objects[0]).unpin
+    failing = {"enabled": True}
+
+    def unpin(obj):
+        if obj is objects[0] and failing["enabled"]:
+            raise RuntimeError("injected unpin failure")
+        return original(obj)
+
+    patch_review_method(type(objects[0]), "unpin", unpin)
+    peer.transfer_channel = SimpleNamespace(
+        remote_xfer_handler_exists=lambda _peer: True,
+        async_batched_write=AsyncMock(return_value=2),
+    )
+    request = BatchedLookupAndGetMsg(
+        lookup_id="r",
+        receiver_id="receiver",
+        keys=[key.to_string() for key in keys],
+        mem_indexes=[0, 1],
+    )
+    try:
+        result = asyncio.run(peer._handle_batched_lookup_and_get(request))
+        assert isinstance(result, BatchedLookupAndGetRetMsg)
+        assert cpu.prefetch_release_queue.pending_count() == 1
+        assert [obj.get_ref_count() for obj in objects] == [2, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 0]
+        failing["enabled"] = False
+        assert cpu.prefetch_release_queue.retry()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+        assert not cpu._lookup_pin_leases
+    finally:
+        failing["enabled"] = False
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_p2p_sender_pin_only_failure_retries_without_releasing_cache_reference(
+    patch_review_method,
+):
+    peer = make_peer()
+    key = CacheEngineKey("test", 1, 0, 1, torch.bfloat16)
+    obj = create_test_memory_obj()
+    cpu = peer.local_cpu_backend = sender_cpu([key], [obj])
+    original = type(obj).unpin
+    failing = {"enabled": True}
+
+    def unpin(value):
+        if value is obj and failing["enabled"]:
+            raise RuntimeError("injected unpin failure")
+        return original(value)
+
+    async def read(**_kwargs):
+        raise RuntimeError("injected read failure")
+
+    patch_review_method(type(obj), "unpin", unpin)
+    patch_review_method(cpu, "batched_get_non_blocking", read)
+    peer.transfer_channel = SimpleNamespace(
+        remote_xfer_handler_exists=lambda _peer: True,
+        async_batched_write=AsyncMock(),
+    )
+    request = BatchedLookupAndGetMsg(
+        lookup_id="r",
+        receiver_id="receiver",
+        keys=[key.to_string()],
+        mem_indexes=[0],
+    )
+    try:
+        result = asyncio.run(peer._handle_batched_lookup_and_get(request))
+        assert isinstance(result, P2PErrorMsg)
+        assert cpu.prefetch_release_queue.pending_count() == 1
+        assert obj.get_ref_count() == 1
+        assert obj.metadata.pin_count == 1
+        failing["enabled"] = False
+        assert cpu.prefetch_release_queue.retry()
         assert obj.get_ref_count() == 1
         assert obj.metadata.pin_count == 0
+        assert not cpu._lookup_pin_leases
+    finally:
+        failing["enabled"] = False
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_p2p_sender_cancel_waits_for_write_before_release():
+    peer = make_peer()
+    key = CacheEngineKey("test", 1, 0, 1, torch.bfloat16)
+    obj = create_test_memory_obj()
+    cpu = peer.local_cpu_backend = sender_cpu([key], [obj])
+    request = BatchedLookupAndGetMsg(
+        lookup_id="r",
+        receiver_id="receiver",
+        keys=[key.to_string()],
+        mem_indexes=[0],
+    )
+
+    async def run():
+        started, complete = asyncio.Event(), asyncio.Event()
+
+        async def write(**_kwargs):
+            started.set()
+            await complete.wait()
+            return 1
+
+        peer.transfer_channel = SimpleNamespace(
+            remote_xfer_handler_exists=lambda _peer: True,
+            async_batched_write=write,
+        )
+        task = asyncio.create_task(peer._handle_batched_lookup_and_get(request))
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert obj.get_ref_count() == 2
+        assert obj.metadata.pin_count == 1
+        complete.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert obj.get_ref_count() == 1
+        assert obj.metadata.pin_count == 0
+        assert not cpu._lookup_pin_leases
+
+    try:
+        asyncio.run(run())
     finally:
         while obj.is_pinned:
             obj.unpin()
         while obj.get_ref_count():
             obj.ref_count_down()
+
+
+def test_p2p_sender_real_cpu_read_failure_rolls_back(patch_review_method):
+    peer = make_peer()
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.pin()  # Independent pins survive the failed lookup.
+    cpu = peer.local_cpu_backend = sender_cpu(keys, objects)
+    original = type(objects[0]).ref_count_up
+
+    def acquire(obj):
+        if obj is objects[1]:
+            raise RuntimeError("injected read failure")
+        return original(obj)
+
+    patch_review_method(type(objects[0]), "ref_count_up", acquire)
+    peer.transfer_channel = SimpleNamespace(
+        remote_xfer_handler_exists=lambda _peer: True,
+        async_batched_write=AsyncMock(),
+    )
+    request = BatchedLookupAndGetMsg(
+        lookup_id="r",
+        receiver_id="receiver",
+        keys=[key.to_string() for key in keys],
+        mem_indexes=[0, 1],
+    )
+    try:
+        result = asyncio.run(peer._handle_batched_lookup_and_get(request))
+        assert isinstance(result, P2PErrorMsg)
+        peer.transfer_channel.async_batched_write.assert_not_awaited()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert not cpu._lookup_pin_leases
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()

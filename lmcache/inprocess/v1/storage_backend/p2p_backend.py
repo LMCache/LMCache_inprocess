@@ -403,6 +403,7 @@ class P2PBackend(StorageBackendInterface):
     ) -> P2PMsgBase:
         lookup_id = msg.lookup_id
         mem_objs = None
+        pin_leases = []
         try:
             logger.info(
                 "Received P2P batched lookup and get msg, lookup_id: %s", lookup_id
@@ -425,15 +426,20 @@ class P2PBackend(StorageBackendInterface):
             # TODO(Jiayi): Optimally, there's no need to use async call
             # for some backends (e.g., local cpu) as there's overhead for
             # async function call.
-            num_hit_chunks = await self.local_cpu_backend.batched_async_contains(
-                lookup_id=lookup_id,
-                keys=keys,
-                pin=True,
+            (
+                num_hit_chunks,
+                pin_leases,
+            ) = await self.local_cpu_backend.batched_async_contains_with_pin_lease(
+                lookup_id=lookup_id, keys=keys
             )
 
             mem_objs = await self.local_cpu_backend.batched_get_non_blocking(
                 lookup_id=lookup_id,
                 keys=keys[:num_hit_chunks],
+                transfer_spec={
+                    "lookup_pin_lease": pin_leases,
+                    "retain_lookup_pin_lease": True,
+                },
             )
 
             if len(mem_objs) != num_hit_chunks:
@@ -442,10 +448,30 @@ class P2PBackend(StorageBackendInterface):
                 "receiver_id": receiver_id,
                 "remote_indexes": remote_mem_indexes[:num_hit_chunks],
             }
-            written = await self.transfer_channel.async_batched_write(
-                objects=mem_objs,
-                transfer_spec=channel_transfer_spec,
+            write_task = asyncio.ensure_future(
+                self.transfer_channel.async_batched_write(
+                    objects=mem_objs, transfer_spec=channel_transfer_spec
+                )
             )
+            try:
+                written = await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # A cancelled request does not prove that the transfer stopped.
+                while not write_task.done():
+                    try:
+                        await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not write_task.cancelled():
+                    try:
+                        write_task.result()
+                    except Exception:
+                        logger.warning(
+                            "P2P transfer failed after cancellation", exc_info=True
+                        )
+                raise
             if written != num_hit_chunks:
                 raise RuntimeError(
                     f"P2P transfer wrote {written} of {num_hit_chunks} objects"
@@ -462,10 +488,7 @@ class P2PBackend(StorageBackendInterface):
             )
             return P2PErrorMsg(error_code=P2PErrorCode.P2P_SERVER_ERROR)
         finally:
-            if mem_objs is not None:
-                for mem_obj in mem_objs:
-                    mem_obj.ref_count_down()
-                    mem_obj.unpin()
+            self._release_sender_lookup(lookup_id, pin_leases, mem_objs or [])
 
     async def _handle_batched_lookup_and_put(
         self, msg: BatchedLookupAndPutMsg
@@ -824,15 +847,41 @@ class P2PBackend(StorageBackendInterface):
     def get_allocator_backend(self):
         return self.local_cpu_backend
 
-    def _release_memory_objects(
-        self, mem_objs: list[MemoryObj], *, owns_pin: bool
-    ) -> None:
-        """Retain ownership of buffers whose release must be retried."""
+    def _release_sender_lookup(self, lookup_id, leases, mem_objs) -> None:
+        """Release exactly this lookup's pins and acquired read references."""
+        if not leases and not mem_objs:
+            return
+        queue = self._release_queue()
+        by_object = {}
+        for lease in leases:
+            by_object.setdefault(id(lease.memory_obj), []).append(lease)
+        pairs = []
+        for obj in mem_objs:
+            owners = by_object.get(id(obj), [])
+            owner = owners.pop() if owners else False
+            pairs.append((lookup_id, obj, owner))
+        queue.add(pairs)
+        queue.add(
+            (
+                (lookup_id, lease.memory_obj, lease)
+                for owners in by_object.values()
+                for lease in owners
+            ),
+            release_references=False,
+        )
+
+    def _release_queue(self):
         queue = getattr(self.local_cpu_backend, "prefetch_release_queue", None)
         if queue is None:
             queue = PrefetchReleaseQueue()
             self.local_cpu_backend.prefetch_release_queue = queue
-        queue.add((None, obj, owns_pin) for obj in mem_objs)
+        return queue
+
+    def _release_memory_objects(
+        self, mem_objs: list[MemoryObj], *, owns_pin: bool
+    ) -> None:
+        """Retain ownership of buffers whose release must be retried."""
+        self._release_queue().add((None, obj, owns_pin) for obj in mem_objs)
 
     def _cleanup_memory_objects(self, mem_objs: list[MemoryObj]) -> None:
         self._release_memory_objects(mem_objs, owns_pin=False)
