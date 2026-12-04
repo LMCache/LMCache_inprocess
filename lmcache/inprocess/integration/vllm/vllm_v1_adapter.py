@@ -2199,6 +2199,12 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        for state in (
+            getattr(self, "load_specs", None),
+            getattr(self, "_requests_priority", None),
+        ):
+            if isinstance(state, dict):
+                state.pop(request.request_id, None)
         seen = getattr(self, "_tier_preempt_seen", None)
         if isinstance(seen, dict):
             forget_preempt(seen, request.request_id)

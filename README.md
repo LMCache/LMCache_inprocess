@@ -119,6 +119,16 @@ compilation, source/wheel builds and package checks passed. The class-level
 with a supported integration; actual vLLM, multiprocess and performance
 behavior are unverified. This change is local and not pushed.
 
+### Finished request scheduler state
+
+Request completion now removes that request's pending load specification and
+priority, including abort before metadata construction, without removing other
+requests or the tracker used for response details. Normal, abort and repeated
+completion tests and related regressions passed 187 tests with vLLM/device
+stubs; Ruff, Python compilation, source/wheel builds and package checks passed.
+Requests without a completion callback and generation/cancellation records
+still require lifecycle work. This change is local and not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or
