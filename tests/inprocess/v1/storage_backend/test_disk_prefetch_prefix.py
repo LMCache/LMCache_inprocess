@@ -34,6 +34,9 @@ def _backend(metas, allocations):
     backend._lifecycle_condition = threading.Condition()
     backend._close_started = False
     backend._active_prefetches = 0
+    backend._active_sync_reads = 0
+    backend._sync_read_threads = {}
+    backend._sync_read_worker_context = threading.local()
     backend._prefetch_worker_context = threading.local()
     backend.dict = metas
     backend.cache_policy = MagicMock()

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 import asyncio
@@ -238,6 +238,9 @@ class LocalDiskBackend(StorageBackendInterface):
         self._active_put_submissions = 0
         self._active_prefetches = 0
         self._prefetch_worker_context = threading.local()
+        self._active_sync_reads = 0
+        self._sync_read_threads: dict[int, int] = {}
+        self._sync_read_worker_context = threading.local()
         self._put_submission_threads: dict[int, int] = {}
         self._close_started = False
         self._closing = False
@@ -615,7 +618,33 @@ class LocalDiskBackend(StorageBackendInterface):
                 key, memory_obj, on_complete_callback=on_complete_callback
             )
 
-    def get_blocking(
+    @contextmanager
+    def _sync_read_operation(self):
+        ident = threading.get_ident()
+        with self._lifecycle_condition:
+            depth = self._sync_read_threads.get(ident, 0)
+            if self._close_started and depth == 0:
+                raise RuntimeError("Disk backend is closing")
+            self._active_sync_reads += 1
+            self._sync_read_threads[ident] = depth + 1
+        try:
+            yield
+        finally:
+            with self._lifecycle_condition:
+                self._active_sync_reads -= 1
+                depth = self._sync_read_threads[ident] - 1
+                if depth:
+                    self._sync_read_threads[ident] = depth
+                else:
+                    del self._sync_read_threads[ident]
+                self._lifecycle_condition.notify_all()
+
+    def get_blocking(self, key: CacheEngineKey) -> Optional[MemoryObj]:
+        """Return one cached chunk, or None if it is missing or unreadable."""
+        with self._sync_read_operation():
+            return self._get_blocking_impl(key)
+
+    def _get_blocking_impl(
         self,
         key: CacheEngineKey,
     ) -> Optional[MemoryObj]:
@@ -662,6 +691,13 @@ class LocalDiskBackend(StorageBackendInterface):
         return memory_obj
 
     def batched_get_blocking(
+        self, keys: List[CacheEngineKey]
+    ) -> List[Optional[MemoryObj]]:
+        """Return chunks in key order, using None for missing or failed reads."""
+        with self._sync_read_operation():
+            return self._batched_get_blocking_impl(keys)
+
+    def _batched_get_blocking_impl(
         self,
         keys: List[CacheEngineKey],
     ) -> List[Optional[MemoryObj]]:
@@ -694,10 +730,16 @@ class LocalDiskBackend(StorageBackendInterface):
 
         # --- 3. Concurrent file reads via thread pool ---------------------
         paths = [m.path if m is not None else None for m in metas]
+
+        def read_chunk(key, path, memory_obj):
+            self._sync_read_worker_context.active = True
+            try:
+                return self._load_chunk_into_memory(key, path, memory_obj)
+            finally:
+                self._sync_read_worker_context.active = False
+
         results: List[Optional[MemoryObj]] = list(
-            self._read_thread_pool.map(
-                self._load_chunk_into_memory, keys, paths, memory_objs
-            )
+            self._read_thread_pool.map(read_chunk, keys, paths, memory_objs)
         )
 
         # --- 4. Update cache policy for successful loads ------------------
@@ -1245,6 +1287,9 @@ class LocalDiskBackend(StorageBackendInterface):
         context = getattr(self, "_prefetch_worker_context", None)
         if context is not None and getattr(context, "active", False):
             raise RuntimeError("Cannot close disk backend from its prefetch thread")
+        sync_context = getattr(self, "_sync_read_worker_context", None)
+        if sync_context is not None and getattr(sync_context, "active", False):
+            raise RuntimeError("Cannot close disk backend from its sync read thread")
         is_put_thread = getattr(self.disk_worker, "is_put_thread", None)
         if callable(is_put_thread) and is_put_thread() is True:
             raise RuntimeError("Cannot close disk backend from its put thread")
@@ -1252,6 +1297,8 @@ class LocalDiskBackend(StorageBackendInterface):
         if callable(check_context):
             check_context()
         with self._lifecycle_condition:
+            if getattr(self, "_sync_read_threads", {}).get(threading.get_ident(), 0):
+                raise RuntimeError("Cannot close disk backend from an active sync read")
             if self._put_submission_threads.get(threading.get_ident(), 0):
                 raise RuntimeError(
                     "Cannot close disk backend from an active put submission"
@@ -1266,6 +1313,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 lambda: (
                     self._active_put_submissions == 0
                     and getattr(self, "_active_prefetches", 0) == 0
+                    and getattr(self, "_active_sync_reads", 0) == 0
                 )
             )
         try:

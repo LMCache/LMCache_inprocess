@@ -230,3 +230,146 @@ def test_prefetch_worker_cannot_close_its_own_backend(tmp_path):
             cpu.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["single", "batch", "nested"])
+def test_close_waits_for_accepted_synchronous_reads(tmp_path, mode):
+    async def run():
+        config = create_test_config(str(tmp_path))
+        cpu = LocalCPUBackend(
+            config, memory_allocator=AdHocMemoryAllocator(device="cpu")
+        )
+        disk = LocalDiskBackend(
+            config, asyncio.get_running_loop(), cpu, dst_device="cpu"
+        )
+        keys = [create_test_key(910), create_test_key(911)]
+        shape = torch.Size([2, 4, 1, 1])
+        payloads = [bytes([i + 1]) * (shape.numel() * 2) for i in range(2)]
+        for key, payload in zip(keys, payloads, strict=True):
+            with open(disk._key_to_path(key), "wb") as stream:
+                stream.write(payload)
+            disk.insert_key(
+                key,
+                size=len(payload),
+                shape=shape,
+                dtype=torch.bfloat16,
+                fmt=MemoryFormat.KV_T2D,
+            )
+        entered, release = threading.Event(), threading.Event()
+        read_file, get_blocking = disk.read_file, disk.get_blocking
+
+        def slow_read(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("read gate")
+            return read_file(*args)
+
+        def delayed_nested(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("nested gate")
+            return get_blocking(*args)
+
+        if mode == "nested":
+            disk.get_blocking = delayed_nested
+        else:
+            disk.read_file = slow_read
+
+        def read():
+            if mode == "single":
+                return [disk.get_blocking(keys[0])]
+            return disk.batched_get_blocking(keys if mode == "batch" else keys[:1])
+
+        task = asyncio.create_task(asyncio.to_thread(read))
+        close = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            close = asyncio.create_task(asyncio.to_thread(disk.close))
+            for _ in range(100):
+                with disk._lifecycle_condition:
+                    started = disk._close_started
+                if started:
+                    break
+                await asyncio.sleep(0.01)
+            assert started and not close.done()
+            with pytest.raises(RuntimeError, match="closing"):
+                await asyncio.to_thread(get_blocking, keys[0])
+            release.set()
+            objects = await asyncio.wait_for(task, 5)
+            expected = payloads if mode == "batch" else payloads[:1]
+            assert [bytes(obj.byte_array) for obj in objects] == expected
+            for obj in objects:
+                obj.ref_count_down()
+            await asyncio.wait_for(close, 5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            if close is not None:
+                await asyncio.gather(close, return_exceptions=True)
+            else:
+                await asyncio.to_thread(disk.close)
+            cpu.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_sync_read_thread_cannot_close_its_own_backend(tmp_path, batch):
+    async def run():
+        config = create_test_config(str(tmp_path))
+        cpu = LocalCPUBackend(
+            config, memory_allocator=AdHocMemoryAllocator(device="cpu")
+        )
+        disk = LocalDiskBackend(
+            config, asyncio.get_running_loop(), cpu, dst_device="cpu"
+        )
+        keys = [create_test_key(920), create_test_key(921)]
+        shape = torch.Size([2, 4, 1, 1])
+        payload = bytes([3]) * (shape.numel() * 2)
+        for key in keys:
+            with open(disk._key_to_path(key), "wb") as stream:
+                stream.write(payload)
+            disk.insert_key(
+                key,
+                size=len(payload),
+                shape=shape,
+                dtype=torch.bfloat16,
+                fmt=MemoryFormat.KV_T2D,
+            )
+        original = disk.read_file
+        rejected = []
+
+        def read(*args):
+            try:
+                disk.close()
+            except RuntimeError as exc:
+                rejected.append(str(exc))
+            return original(*args)
+
+        disk.read_file = read
+        try:
+            objects = await asyncio.wait_for(
+                asyncio.to_thread(
+                    disk.batched_get_blocking if batch else disk.get_blocking,
+                    keys if batch else keys[0],
+                ),
+                5,
+            )
+            if not batch:
+                objects = [objects]
+            assert [bytes(obj.byte_array) for obj in objects] == [payload] * len(
+                objects
+            )
+            expected = (
+                "Cannot close disk backend from its sync read thread"
+                if batch
+                else "Cannot close disk backend from an active sync read"
+            )
+            assert rejected == [expected] * len(objects)
+            for obj in objects:
+                obj.ref_count_down()
+        finally:
+            await asyncio.to_thread(disk.close)
+            cpu.close()
+
+    asyncio.run(run())
