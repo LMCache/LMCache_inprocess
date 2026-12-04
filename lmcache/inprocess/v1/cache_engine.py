@@ -35,6 +35,7 @@ from lmcache.inprocess.usage_telemetry.context import InitializeUsageContext
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.event_manager import (
+    LOADING_EPOCH_ATTR,
     PREFETCH_PIN_OWNERSHIP_ATTR,
     EventManager,
     EventType,
@@ -1958,6 +1959,22 @@ class LMCacheEngine:
 
         if leases is not None:
             leases.retire_all()
+            while event := self.event_manager.pop_next_done(EventType.LOADING):
+                lookup_id, future = event
+                try:
+                    tiers = future.result()
+                except Exception:
+                    logger.warning(
+                        "Completed prefetch failed during close", exc_info=True
+                    )
+                    continue
+                entries = [
+                    (key, obj, prefetch_owns_pin(future, key) and obj.is_pinned)
+                    for tier in tiers
+                    for key, obj in tier
+                ]
+                epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
+                leases.retire_detached(lookup_id, epoch, entries)
 
         if self.hidden_state_store is not None:
             try:

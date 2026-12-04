@@ -1002,6 +1002,78 @@ def test_engine_close_retires_injected_lease(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_engine_close_reclaims_unclaimed_event_and_existing_lease(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys[:2]:
+        assert backend.pin(key)
+        assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys[:2]))
+    assert engine._repeat_retrieval_leases.publish(
+        "other", 1, [(cache_case.keys[0], prefetched[0], True)]
+    )
+    _complete_prefetch(engine, [(cache_case.keys[1], prefetched[1])])
+    engine.storage_manager = MagicMock()
+    engine.close()
+    engine.storage_manager.close.assert_called_once()
+    _assert_counts(cache_case.memory_objs, [1, 1, 0])
+    assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+        EventStatus.NOT_FOUND
+    )
+    for key in cache_case.keys[:2]:
+        assert backend.unpin(key)
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_engine_close_retries_unclaimed_event_release(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)
+    assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", [key]))
+    _complete_prefetch(engine, [(key, prefetched[0])])
+    other_key, other_obj = cache_case.keys[1], cache_case.memory_objs[1]
+    assert backend.pin(other_key)
+    other_prefetched = asyncio.run(backend.batched_get_non_blocking("B", [other_key]))
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[(other_key, other_prefetched[0])]])
+        assert engine.event_manager.add_event(EventType.LOADING, "B", future)[0]
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "B", EventStatus.DONE
+        )
+    finally:
+        loop.close()
+    original_unpin = obj.unpin
+    calls = 0
+
+    def fail_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("unpin unavailable")
+        original_unpin()
+
+    monkeypatch.setattr(obj, "unpin", fail_once)
+    engine.storage_manager = MagicMock()
+    with pytest.raises(RuntimeError, match="Failed to retire"):
+        engine.close()
+    engine.storage_manager.close.assert_not_called()
+    assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 2
+    assert (
+        engine.event_manager.get_event_status(EventType.LOADING, "B")
+        == EventStatus.DONE
+    )
+    engine.close()
+    engine.storage_manager.close.assert_called_once()
+    assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+    assert backend.unpin(key)
+    assert obj.metadata.pin_count == 0
+    assert other_obj.get_ref_count() == 1 and other_obj.metadata.pin_count == 0
+
+
 def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     engine = cache_case.engine
     engine.async_loading = True

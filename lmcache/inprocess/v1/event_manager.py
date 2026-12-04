@@ -241,6 +241,17 @@ class EventManager:
                 return None
             return done_events.pop(event_id)
 
+    def pop_next_done(
+        self, event_type: EventType
+    ) -> Optional[tuple[str, asyncio.Future]]:
+        """Take one completed event and its ID, or return None."""
+        with self.lock:
+            done_events = self.events[event_type][EventStatus.DONE]
+            if not done_events:
+                return None
+            event_id = next(iter(done_events))
+            return event_id, done_events.pop(event_id)
+
     def get_event_future(
         self,
         event_type: EventType,

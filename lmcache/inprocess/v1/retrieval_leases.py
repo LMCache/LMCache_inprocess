@@ -230,3 +230,14 @@ class RetrievalLeases:
                 failures.append(exc)
         if failures:
             raise RuntimeError("Failed to retire all retrieval leases") from failures[0]
+
+    def retire_detached(self, req_id: str, epoch: int, entries) -> None:
+        """Take ownership of detached results during shutdown and release them."""
+        key = (req_id, epoch)
+        with self._lock:
+            if not self._closing or key in self._entries or key in self._retiring:
+                raise RuntimeError("Cannot adopt detached retrieval results")
+            self._retiring[key] = [
+                [obj, owns_pin, True] for _, obj, owns_pin in entries
+            ]
+        self.retire(req_id, epoch)

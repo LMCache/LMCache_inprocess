@@ -30,7 +30,8 @@ The test lease path blocks new retrievals during close and waits for active
 ones before retiring leases; other operations during shutdown remain untested.
 For the injected legacy path, a pending lookup token covers cancellation
 before event registration; close waits for its coroutine and prefetch callback.
-Previously completed unclaimed events and other shutdown paths remain open.
+Completed unclaimed events are also retired at close. Untracked in-flight
+events and other shutdown paths remain open.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see
