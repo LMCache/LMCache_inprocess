@@ -884,7 +884,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 self._active_prefetches += 1
         if rejected:
             if leases is not None:
-                self.release_lookup_pin_lease(leases)
+                self._release_owned_lookup_leases(lookup_id, leases)
             raise RuntimeError("Disk backend is closing")
 
         async def owned_read():
@@ -892,7 +892,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 return await self._batched_get_with_leases(lookup_id, keys, leases)
             finally:
                 if leases is not None:
-                    self.release_lookup_pin_lease(leases)
+                    self._release_owned_lookup_leases(lookup_id, leases)
 
         try:
             coro = owned_read()
@@ -901,7 +901,7 @@ class LocalDiskBackend(StorageBackendInterface):
             except BaseException:
                 coro.close()
                 if leases is not None:
-                    self.release_lookup_pin_lease(leases)
+                    self._release_owned_lookup_leases(lookup_id, leases)
                 raise
             try:
                 return await asyncio.shield(task)
@@ -920,19 +920,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 except (Exception, asyncio.CancelledError):
                     objects = []
                 for obj in objects:
-                    try:
-                        obj.unpin()
-                    except Exception:
-                        logger.warning(
-                            "Failed to release abandoned disk pin", exc_info=True
-                        )
-                        continue
-                    try:
-                        obj.ref_count_down()
-                    except Exception:
-                        logger.warning(
-                            "Failed to release abandoned disk buffer", exc_info=True
-                        )
+                    self._release_disk_buffer(lookup_id, obj)
                 raise
         finally:
             with self._lifecycle_condition:
@@ -997,24 +985,9 @@ class LocalDiskBackend(StorageBackendInterface):
                     paths.append(path)
                     prefix_keys.append(key)
             except BaseException:
-                with self.disk_lock:
-                    for meta in pinned_metas:
-                        try:
-                            meta.unpin()
-                        except Exception:
-                            logger.warning(
-                                "Failed to release disk I/O pin", exc_info=True
-                            )
-                for memory_obj in pinned_buffers:
-                    try:
-                        memory_obj.unpin()
-                    except Exception:
-                        logger.warning("Failed to unpin disk buffer", exc_info=True)
-                for memory_obj in mem_objs:
-                    try:
-                        memory_obj.ref_count_down()
-                    except Exception:
-                        logger.warning("Failed to release disk buffer", exc_info=True)
+                self._release_disk_preparation(
+                    lookup_id, pinned_metas, mem_objs, len(pinned_buffers)
+                )
                 raise
 
             if not mem_objs:
@@ -1046,13 +1019,9 @@ class LocalDiskBackend(StorageBackendInterface):
                 )
             except BaseException:
                 if not started.is_set():
-                    with self.disk_lock:
-                        for meta in pinned_metas:
-                            meta.unpin()
-                    for obj in pinned_buffers:
-                        obj.unpin()
-                    for obj in mem_objs:
-                        obj.ref_count_down()
+                    self._release_disk_preparation(
+                        lookup_id, pinned_metas, mem_objs, len(pinned_buffers)
+                    )
                 raise
 
     async def batched_async_contains(
@@ -1127,6 +1096,30 @@ class LocalDiskBackend(StorageBackendInterface):
                     queue = PrefetchReleaseQueue()
                 self._rollback_release_queue = queue
             return queue
+
+    def _release_owned_lookup_leases(self, lookup_id, leases) -> None:
+        self._disk_release_queue().add(
+            [(lookup_id, None, _DiskPinRelease(self, lease)) for lease in leases],
+            release_references=False,
+        )
+
+    def _release_disk_preparation(
+        self, lookup_id, pinned_metas, memory_objs, pinned_buffer_count: int
+    ) -> None:
+        queue = self._disk_release_queue()
+        queue.add(
+            [
+                (lookup_id, None, _DiskPinRelease(self, DiskLookupPinLease(meta)))
+                for meta in pinned_metas
+            ],
+            release_references=False,
+        )
+        queue.add(
+            [
+                (lookup_id, obj, index < pinned_buffer_count)
+                for index, obj in enumerate(memory_objs)
+            ]
+        )
 
     def _release_disk_io_pin(self, key, meta: DiskCacheMetadata) -> None:
         self._disk_release_queue().add(

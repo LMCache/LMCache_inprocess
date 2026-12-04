@@ -128,3 +128,62 @@ def test_real_worker_reports_base_exception_and_accepts_next_job():
             memory.unpin()
         while memory.get_ref_count():
             memory.ref_count_down()
+
+
+@pytest.mark.parametrize("failure", ["pin", "reference"])
+def test_cancelled_disk_read_retries_buffer_release(failure, patch_review_method):
+    key, meta = _key(500), _meta("path")
+    meta.pin()
+    obj = create_test_memory_obj()
+    obj.ref_count_up()
+    obj.pin()
+    backend = _backend({key: meta}, [obj])
+    old_unpin, old_down = type(obj).unpin, type(obj).ref_count_down
+    failing = {"value": True}
+
+    def unpin(value):
+        if failing["value"] and failure == "pin":
+            raise RuntimeError("buffer pin")
+        return old_unpin(value)
+
+    def down(value):
+        if failing["value"] and failure == "reference":
+            raise RuntimeError("buffer reference")
+        return old_down(value)
+
+    patch_review_method(type(obj), "unpin", unpin)
+    patch_review_method(type(obj), "ref_count_down", down)
+
+    async def run():
+        entered, proceed = asyncio.Event(), asyncio.Event()
+
+        class Worker:
+            async def submit_task(self, _kind, task, **kwargs):
+                entered.set()
+                await proceed.wait()
+                return task(**kwargs)
+
+        backend.disk_worker = Worker()
+        task = asyncio.create_task(backend.batched_get_non_blocking("r", [key]))
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert backend._rollback_release_queue.pending_count() == 1
+        if failure == "pin":
+            assert obj.get_ref_count() == 2
+        failing["value"] = False
+        assert backend._rollback_release_queue.retry()
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        failing["value"] = False
+        while meta.pin_count:
+            meta.unpin()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()

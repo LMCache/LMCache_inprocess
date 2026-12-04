@@ -177,7 +177,7 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   follow the corresponding source directory. Failed CPU lookup pin rollbacks
   are retained for retry without affecting independently held pins; disk lookup
   pin rollbacks and failed disk prefetch buffer releases use the same retry
-  mechanism.
+  mechanism, including preparation failures and cancelled reads.
 - Remaining: real GPU/vLLM, S3, RDMA and multi-host validation; repeat
   retrieval for configurations listed above; and further verification of
   shutdown races, process failures and ambiguous release side effects. Legacy

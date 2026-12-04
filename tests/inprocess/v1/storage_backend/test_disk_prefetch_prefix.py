@@ -365,3 +365,71 @@ def test_disk_prefetch_failed_release_is_retried(
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("scenario", ["preparation", "submit"])
+@pytest.mark.parametrize("failure", ["disk_pin", "buffer_pin", "reference"])
+def test_disk_preparation_release_failure_is_retried(
+    scenario, failure, patch_review_method
+):
+    key, meta = _key(3000), _meta("path")
+    meta.pin()
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    backend = _backend({key: meta}, [obj])
+    if scenario == "preparation":
+        backend.cache_policy.update_on_hit.side_effect = RuntimeError("preparation")
+    else:
+
+        async def fail(*_args, **_kwargs):
+            raise RuntimeError("submit")
+
+        backend.disk_worker.submit_task.side_effect = fail
+    old_meta, old_unpin, old_down = (
+        type(meta).unpin,
+        type(obj).unpin,
+        type(obj).ref_count_down,
+    )
+    enabled = {"value": True}
+
+    def meta_unpin(value):
+        if enabled["value"] and failure == "disk_pin":
+            raise RuntimeError("disk pin")
+        return old_meta(value)
+
+    def obj_unpin(value):
+        if enabled["value"] and failure == "buffer_pin":
+            raise RuntimeError("buffer pin")
+        return old_unpin(value)
+
+    def down(value):
+        if enabled["value"] and failure == "reference":
+            raise RuntimeError("reference")
+        return old_down(value)
+
+    patch_review_method(type(meta), "unpin", meta_unpin)
+    patch_review_method(type(obj), "unpin", obj_unpin)
+    patch_review_method(type(obj), "ref_count_down", down)
+    try:
+        with pytest.raises(RuntimeError, match=scenario):
+            asyncio.run(backend.batched_get_non_blocking("r", [key]))
+        queue = backend._rollback_release_queue
+        if failure == "buffer_pin" and scenario == "preparation":
+            assert queue.pending_count() == 0  # This buffer was never pinned.
+        else:
+            assert queue.pending_count() == 1
+        if failure == "buffer_pin" and scenario == "submit":
+            assert obj.get_ref_count() == 2
+        enabled["value"] = False
+        assert queue.retry()
+        assert meta.pin_count == 1
+        assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 1
+    finally:
+        enabled["value"] = False
+        while meta.pin_count:
+            meta.unpin()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()

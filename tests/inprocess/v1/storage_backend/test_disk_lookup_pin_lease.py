@@ -368,3 +368,47 @@ def test_disk_close_waits_for_pin_rollback_handoff(patch_review_method):
         for meta in metas:
             while meta.pin_count:
                 meta.unpin()
+
+
+def test_disk_completed_read_retries_lookup_lease_release(patch_review_method):
+    key, meta = _key(700), _meta("path")
+    meta.pin()  # Independent pin.
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    disk = _backend({key: meta}, [obj])
+    original = type(meta).unpin
+    failing = {"value": False}
+
+    def unpin(value):
+        if failing["value"] and value.pin_count == 2:
+            raise RuntimeError("lookup pin release")
+        return original(value)
+
+    patch_review_method(type(meta), "unpin", unpin)
+
+    async def run():
+        _, leases = await disk.batched_async_contains_with_pin_lease("r", [key])
+        failing["value"] = True
+        result = await disk.batched_get_non_blocking(
+            "r", [key], {"lookup_pin_lease": leases}
+        )
+        assert result == [obj]
+        assert disk._rollback_release_queue.pending_count() == 1
+        assert leases[0].active and meta.pin_count == 2
+        failing["value"] = False
+        assert disk._rollback_release_queue.retry()
+        assert not leases[0].active and meta.pin_count == 1
+        obj.unpin()
+        obj.ref_count_down()
+
+    try:
+        asyncio.run(run())
+    finally:
+        failing["value"] = False
+        while meta.pin_count:
+            meta.unpin()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
