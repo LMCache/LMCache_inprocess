@@ -885,7 +885,7 @@ def test_repeatable_lease_copies_to_each_target_and_preserves_other_pins(cache_c
         == "second"
     )
     _assert_counts(cache_case.memory_objs, [2, 2, 2], refs=2)
-    assert engine._repeat_retrieval_leases.retire("A", 0)
+    engine.lookup_unpin("A")
     _assert_counts(cache_case.memory_objs, [1, 1, 1])
     for key in cache_case.keys:
         assert cache_case.backend.unpin(key)
@@ -912,7 +912,63 @@ def test_repeatable_lease_respects_new_mask(cache_case):
         [CHUNK_SIZE, 2 * CHUNK_SIZE],
         [2 * CHUNK_SIZE, 3 * CHUNK_SIZE],
     )
-    assert engine._repeat_retrieval_leases.retire("A", 0)
+    engine.cleanup_memory_objs("A")
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_repeatable_lease_old_epoch_cleanup_keeps_new_epoch(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for epoch in (1, 2):
+        for key in cache_case.keys:
+            assert cache_case.backend.pin(key)
+        prefetched = asyncio.run(
+            cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+        )
+        _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+        future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+        setattr(future, LOADING_EPOCH_ATTR, epoch)
+        result = engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=epoch)
+        assert result.tolist() == [True] * len(cache_case.tokens)
+    engine.cleanup_memory_objs("A", epoch=1)
+    _assert_counts(cache_case.memory_objs, [1, 1, 1], refs=2)
+    result = engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=2)
+    assert result.tolist() == [True] * len(cache_case.tokens)
+    engine.lookup_unpin("A", epoch=2)
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_engine_close_retires_injected_lease(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    assert engine.retrieve(cache_case.tokens, req_id="A").all()
+    engine.storage_manager = MagicMock()
+    engine.close()
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    engine.cleanup_memory_objs("A")
+    assert engine.retrieve(cache_case.tokens, req_id="A").tolist() == [False] * len(
+        cache_case.tokens
+    )
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 

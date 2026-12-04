@@ -19,9 +19,8 @@ the accelerator pipelines install and test against.
 
 This separate candidate adds an experimental request-generation retrieval
 lease, tested with CPU objects. Tests can explicitly inject the lease into
-the retrieval path; production does not enable it and automatic cleanup is not
-connected. A prototype hands completed events to leases and coordinates
-cleanup through one lock.
+the retrieval path; the test path retires leases at request cleanup or close,
+but production does not enable it. Event claims and cleanup use one lock.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see

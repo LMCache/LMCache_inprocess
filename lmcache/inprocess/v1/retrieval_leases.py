@@ -111,3 +111,16 @@ class RetrievalLeases:
         if failures:
             raise RuntimeError("Failed to retire retrieval lease") from failures[0]
         return True
+
+    def retire_all(self) -> None:
+        """Attempt every currently owned or partially retired generation."""
+        with self._lock:
+            keys = set(self._entries) | set(self._retiring)
+        failures = []
+        for req_id, epoch in keys:
+            try:
+                self.retire(req_id, epoch)
+            except Exception as exc:
+                failures.append(exc)
+        if failures:
+            raise RuntimeError("Failed to retire all retrieval leases") from failures[0]

@@ -1629,13 +1629,19 @@ class LMCacheEngine:
         has finished its prefetch tasks.
         """
         try:
+            leases = getattr(self, "_repeat_retrieval_leases", None)
+            future = None
+            if leases is not None:
+                future = leases.retire_or_abandon(
+                    self.event_manager, lookup_id, int(epoch)
+                )
             storage = getattr(self, "storage_manager", None)
             abort = getattr(storage, "abort_tier_load", None) if storage else None
             # A failed abort did not release the prefetch. Fall through to the
             # event cleanup instead of leaving those pins held.
             if callable(abort):
                 try:
-                    if abort(lookup_id, epoch):
+                    if abort(lookup_id, epoch) and future is None:
                         return
                 except Exception:
                     logger.warning(
@@ -1646,9 +1652,10 @@ class LMCacheEngine:
             # One owner pops the future. A different epoch leaves it for the
             # retrieve that was already admitted. No epoch on the future keeps
             # the previous cleanup behavior.
-            future = self.event_manager.abandon_or_take_done(
-                EventType.LOADING, lookup_id, epoch=int(epoch) or None
-            )
+            if leases is None:
+                future = self.event_manager.abandon_or_take_done(
+                    EventType.LOADING, lookup_id, epoch=int(epoch) or None
+                )
             if future is None:
                 logger.debug(
                     "No completed event found for lookup_id=%s to clean up.", lookup_id
@@ -1801,8 +1808,11 @@ class LMCacheEngine:
         return num_tokens
 
     @_lmcache_nvtx_annotate
-    def lookup_unpin(self, lookup_id: str) -> None:
+    def lookup_unpin(self, lookup_id: str, epoch: int = 0) -> None:
         self._reclaim_failed_transfers()
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is not None and leases.retire(lookup_id, int(epoch)):
+            self._drain_after_host_return()
         if lookup_id in self.lookup_pins:
             assert self.storage_manager is not None
             for location, keys in self.lookup_pins.pop(lookup_id).items():
@@ -1877,6 +1887,10 @@ class LMCacheEngine:
             raise RuntimeError(
                 "Cannot close engine while failed device transfers are active"
             )
+
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is not None:
+            leases.retire_all()
 
         if self.hidden_state_store is not None:
             try:
