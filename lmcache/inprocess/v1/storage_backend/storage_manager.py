@@ -1702,17 +1702,39 @@ class StorageManager:
             self.tier_queue.drop_if_waiting(lookup_id)
 
     @_locked_tier_state
-    def note_tier_lookup_started(self, lookup_id: str, epoch: int = 0) -> None:
+    def note_tier_lookup_started(self, lookup_id: str, epoch: int = 0) -> bool:
         """Record that a lookup is open before its coroutine is scheduled.
 
         The worker handles the later cancel message on the same thread, so the
         id is visible to ``abort_tier_load`` even if contains has not returned.
         """
         if not self._split_metadata_lookup_enabled():
+            return False
+        epoch = int(epoch)
+        if self._cancelled_epoch(lookup_id, epoch):
+            return False
+        if epoch in self._tier_active_epochs.get(lookup_id, set()):
+            return False
+        self._track_tier_lookup(lookup_id, epoch)
+        return True
+
+    @_locked_tier_state
+    def rollback_tier_lookup_start(self, lookup_id: str, epoch: int) -> None:
+        """Undo an attempt that could not be scheduled, preserving other epochs."""
+        epoch = int(epoch)
+        active = self._tier_active_epochs.get(lookup_id)
+        if not active or epoch not in active:
             return
-        if self._cancelled_epoch(lookup_id, int(epoch)):
-            return
-        self._track_tier_lookup(lookup_id, int(epoch))
+        active.discard(epoch)
+        if self._tier_abort.get(lookup_id) == epoch:
+            self._tier_abort.pop(lookup_id, None)
+        if not active:
+            self._tier_active_epochs.pop(lookup_id, None)
+            self._tier_epoch_inflight.pop(lookup_id, None)
+            self._tier_open.discard(lookup_id)
+        elif self._tier_epoch_inflight.get(lookup_id) == epoch:
+            self._tier_epoch_inflight[lookup_id] = max(active)
+            self._tier_open.add(lookup_id)
 
     @_locked_tier_state
     def abort_tier_load(self, lookup_id: str, epoch: int = 0) -> bool:

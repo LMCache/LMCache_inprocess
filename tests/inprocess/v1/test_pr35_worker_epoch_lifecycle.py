@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -245,3 +246,47 @@ def test_cancel_new_lookup_while_old_generation_is_waiting():
             await asyncio.gather(new, return_exceptions=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("other_epoch", [None, 1, 3])
+@pytest.mark.parametrize("failure", ["closed_loop", "create_coroutine"])
+def test_engine_rolls_back_only_new_registration_on_schedule_failure(
+    other_epoch, failure, monkeypatch
+):
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    manager = _manager(True, _Backend(0))
+    loop = asyncio.new_event_loop()
+    loop.close()
+    manager.loop = loop
+    if other_epoch is not None:
+        assert manager.note_tier_lookup_started("req", other_epoch)
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.token_database = SimpleNamespace(process_tokens=lambda **kwargs: [])
+    engine.retrieve_locations = None
+    engine.use_layerwise = False
+    if failure == "create_coroutine":
+
+        def fail(*_args, **_kwargs):
+            raise ValueError("create coroutine")
+
+        monkeypatch.setattr(manager, "async_lookup_and_prefetch", fail)
+    expected = ValueError if failure == "create_coroutine" else RuntimeError
+    with pytest.raises(expected):
+        engine.async_lookup_and_prefetch("req", hashes=[], offsets=[], epoch=2)
+    if other_epoch is None:
+        assert not manager._tier_active_epochs
+        assert not manager._tier_open
+        assert not manager._tier_epoch_inflight
+    else:
+        assert manager._tier_active_epochs == {"req": {other_epoch}}
+        assert manager._tier_epoch_inflight == {"req": other_epoch}
+        assert manager._tier_open == {"req"}
+
+
+def test_duplicate_tier_registration_is_not_claimed_twice():
+    manager = _manager(True, _Backend(0))
+    assert manager.note_tier_lookup_started("req", 2)
+    assert not manager.note_tier_lookup_started("req", 2)
+    assert manager._tier_active_epochs == {"req": {2}}

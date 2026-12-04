@@ -1585,10 +1585,11 @@ class LMCacheEngine:
                 return
             extra["legacy_reservation"] = legacy_reservation
         coro = None
+        tier_registered = False
         try:
             started = getattr(self.storage_manager, "note_tier_lookup_started", None)
             if callable(started):
-                started(lookup_id, int(epoch))
+                tier_registered = started(lookup_id, int(epoch)) is True
             coro = self.storage_manager.async_lookup_and_prefetch(
                 lookup_id,
                 keys,
@@ -1605,6 +1606,15 @@ class LMCacheEngine:
         except BaseException:
             if coro is not None:
                 coro.close()
+            if tier_registered:
+                try:
+                    self.storage_manager.rollback_tier_lookup_start(
+                        lookup_id, int(epoch)
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back tier lookup registration", exc_info=True
+                    )
             if token is not None:
                 leases.finish_lookup(lookup_id, int(epoch), token)
             if legacy_reservation is not None:
