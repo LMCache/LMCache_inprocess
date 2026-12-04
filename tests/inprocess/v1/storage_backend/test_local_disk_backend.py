@@ -99,6 +99,14 @@ def async_loop():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     yield loop
+    # Backends schedule worker creation with run_coroutine_threadsafe even in
+    # synchronous tests. Start those callbacks before cancelling the workers.
+    loop.run_until_complete(asyncio.sleep(0))
+    pending = asyncio.all_tasks(loop)
+    for task in pending:
+        task.cancel()
+    if pending:
+        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
     loop.close()
 
 

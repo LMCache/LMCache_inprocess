@@ -32,6 +32,8 @@ Partial lookup-send failures retire the matching local generation and attempt
 nonblocking worker cleanup; cleanup delivery is not guaranteed on failure.
 Disk put preparation failures roll back their reservations; failures sending
 an ADMIT notification after local publication are logged and are not retried.
+The disk test fixture waits for its event-loop workers to exit; production
+shutdown with in-flight I/O still needs validation.
 The individual changes, test scope, known limitations and earlier run records
 are retained in the [integration plan](docs/pr35-original-integration-plan.md)
 and [integration history](docs/pr35-integration-history.md).
