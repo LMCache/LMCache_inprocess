@@ -3812,7 +3812,10 @@ def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
 
 
 @pytest.mark.parametrize("hits", [1, 2])
-def test_repeat_p2p_through_engine_and_storage_manager(cache_case, monkeypatch, hits):
+@pytest.mark.parametrize("timing", ["normal", "during_transfer"])
+def test_repeat_p2p_through_engine_and_storage_manager(
+    cache_case, monkeypatch, hits, timing
+):
     import msgspec
 
     from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
@@ -3870,11 +3873,18 @@ def test_repeat_p2p_through_engine_and_storage_manager(cache_case, monkeypatch, 
     async def connect(_url):
         return None
 
+    transfer_entered, transfer_release = threading.Event(), threading.Event()
+    if timing == "normal":
+        transfer_release.set()
+
     class Socket:
         async def send(self, _message):
             pass
 
         async def recv(self):
+            transfer_entered.set()
+            if not await asyncio.to_thread(transfer_release.wait, 5):
+                raise TimeoutError("transfer gate")
             for obj, payload in zip(objects[:hits], payloads[:hits], strict=True):
                 obj.byte_array.cast("B")[:] = payload
             return msgspec.msgpack.encode(
@@ -3899,6 +3909,28 @@ def test_repeat_p2p_through_engine_and_storage_manager(cache_case, monkeypatch, 
     tokens = cache_case.tokens[: 2 * CHUNK_SIZE]
     try:
         engine.async_lookup_and_prefetch("A", tokens=tokens, pin=True)
+        if timing == "during_transfer":
+            assert transfer_entered.wait(5)
+            engine.cleanup_memory_objs("A")
+            engine.cleanup_memory_objs("A")
+            assert [obj.get_ref_count() for obj in objects] == [1, 1]
+            assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+            transfer_release.set()
+            for _ in range(500):
+                if manager.async_lookup_server.send_response_to_scheduler.called:
+                    break
+                threading.Event().wait(0.01)
+            manager.async_lookup_server.send_response_to_scheduler.assert_called_once_with(
+                "A", 0, epoch=0
+            )
+            assert (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.NOT_FOUND
+            )
+            assert [obj.get_ref_count() for obj in objects] == [0, 0]
+            assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+            engine.close()
+            return
         for _ in range(500):
             if (
                 engine.event_manager.get_event_status(EventType.LOADING, "A")
@@ -3924,6 +3956,7 @@ def test_repeat_p2p_through_engine_and_storage_manager(cache_case, monkeypatch, 
         )
         engine.close()
     finally:
+        transfer_release.set()
         manager.loop.call_soon_threadsafe(manager.loop.stop)
         thread.join(5)
         manager.loop.close()
