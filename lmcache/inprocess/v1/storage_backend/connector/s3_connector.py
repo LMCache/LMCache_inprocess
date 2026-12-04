@@ -655,18 +655,15 @@ class S3Connector(RemoteConnector):
         results = await self.batched_get(keys)
         prefix: List[MemoryObj] = []
         missing = False
-        for memory_obj in results:
+        suffix = []
+        for index, memory_obj in enumerate(results):
             if memory_obj is None:
                 missing = True
             elif not missing:
                 prefix.append(memory_obj)
             else:
-                try:
-                    memory_obj.ref_count_down()
-                except Exception:
-                    logger.warning(
-                        "Failed to release S3 result after gap", exc_info=True
-                    )
+                suffix.append((keys[index], memory_obj, False))
+        self.local_cpu_backend.prefetch_release_queue.add(suffix)
         return prefix
 
     async def batched_get_non_blocking(

@@ -3454,6 +3454,7 @@ def test_configured_repeat_retrieval_initializes_real_disk_manager(
         cpu = manager.storage_backends["LocalCPUBackend"]
         assert isinstance(disk, LocalDiskBackend)
         assert isinstance(cpu, LocalCPUBackend)
+        assert manager._prefetch_release_queue is cpu.prefetch_release_queue
         shape = torch.Size([2, CHUNK_SIZE, 1, 1])
         payloads = []
         for index, key in enumerate(cache_case.keys):

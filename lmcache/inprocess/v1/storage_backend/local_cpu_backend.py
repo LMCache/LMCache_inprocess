@@ -17,6 +17,7 @@ from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import OpType
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator import (
     PagedCpuGpuMemoryAllocator,
 )
@@ -220,6 +221,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         self.lmcache_worker = lmcache_worker
         self.instance_id = config.lmcache_instance_id
         self.cpu_lock = threading.Lock()
+        self.prefetch_release_queue = PrefetchReleaseQueue()
 
         self.stats_monitor = LMCStatsMonitor.GetOrCreate()
 
@@ -1536,6 +1538,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
         return self.memory_allocator
 
     def close(self) -> None:
+        queue = getattr(self, "prefetch_release_queue", None)
+        if queue is not None and not queue.retry():
+            raise RuntimeError("Cannot close with failed prefetch releases")
         if self.batched_msg_sender is not None:
             self.batched_msg_sender.close()
         closed: set[int] = set()

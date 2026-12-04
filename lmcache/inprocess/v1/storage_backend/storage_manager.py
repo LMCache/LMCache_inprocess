@@ -337,7 +337,10 @@ class StorageManager:
         self.worker_id = metadata.worker_id
 
         self.event_manager = event_manager
-        self._prefetch_release_queue = PrefetchReleaseQueue()
+        queue = getattr(self.local_cpu_backend, "prefetch_release_queue", None)
+        self._prefetch_release_queue = (
+            queue if isinstance(queue, PrefetchReleaseQueue) else PrefetchReleaseQueue()
+        )
 
         self.async_lookup_server: Optional["LMCacheAsyncLookupServer"] = (
             async_lookup_server
