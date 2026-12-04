@@ -3000,3 +3000,46 @@ def test_remove_after_retrieve_preserves_pd_ref_cleanup(
     assert remove_spy.call_args_list == [call(key) for key in cache_case.keys]
     _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=0)
     assert not engine.lookup_pins
+
+
+def test_repeatable_lease_same_key_across_tiers_keeps_each_owner(
+    cache_case, monkeypatch
+):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key = cache_case.keys[0]
+    first, second = cache_case.memory_objs[:2]
+    for obj in (first, second):
+        obj.pin()  # independent holder
+        obj.pin()  # this prefetch result
+        obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result(
+            [[PrefetchEntry(key, first, True)], [PrefetchEntry(key, second, True)]]
+        )
+        assert engine.event_manager.add_event(EventType.LOADING, "A", future)[0]
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "A", EventStatus.DONE
+        )
+    finally:
+        loop.close()
+    monkeypatch.setattr(
+        engine.token_database,
+        "process_tokens",
+        lambda **kwargs: iter([(0, CHUNK_SIZE, key)]),
+    )
+    for _ in range(2):
+        assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    assert cache_case.connector.batched_to_gpu.call_count == 2
+    assert all(
+        call.args[0] == [second]
+        for call in cache_case.connector.batched_to_gpu.call_args_list
+    )
+    assert [obj.get_ref_count() for obj in (first, second)] == [2, 2]
+    assert [obj.metadata.pin_count for obj in (first, second)] == [2, 2]
+    engine.lookup_unpin("A")
+    assert [obj.get_ref_count() for obj in (first, second)] == [1, 1]
+    assert [obj.metadata.pin_count for obj in (first, second)] == [1, 1]

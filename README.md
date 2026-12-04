@@ -24,6 +24,8 @@ but production does not enable it. The test path passes the lookup epoch at
 vLLM request cleanup. Event claims and cleanup use one lock.
 The injected path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
+A controlled two-tier test also covers one key backed by two CPU objects,
+including repeated retrieval and retirement; real tier I/O was not exercised.
 It conservatively synchronizes relevant devices before releasing successful
 transfer borrows; real GPU behavior and the performance cost are unverified.
 The test lease path blocks new retrievals during close and waits for active
