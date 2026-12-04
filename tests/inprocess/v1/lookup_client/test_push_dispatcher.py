@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import threading
+import time
 import uuid
 
 import msgspec
@@ -143,3 +144,55 @@ def test_dispatcher_closes_created_sockets_when_initialization_fails():
     with pytest.raises(RuntimeError, match="injected setup failure"):
         PushDispatcher(["good", "bad"], factory)
     assert len(closed) == 1 and closed[0][0] != threading.get_ident()
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, 1.5, "100", 2**31])
+def test_client_rejects_invalid_send_timeout(timeout):
+    config = LMCacheEngineConfig.from_defaults(
+        extra_config={"lookup_zmq_send_timeout_ms": timeout}
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        LMCacheAsyncLookupClient(config, None)
+
+
+def test_actual_client_send_timeout_and_close_when_worker_unreachable(monkeypatch):
+    import lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client as module
+
+    original_get_socket = module.get_zmq_socket
+
+    def socket_with_unreachable_worker(context, path, protocol, role, action):
+        if role != zmq.PUSH:
+            return original_get_socket(context, path, protocol, role, action)
+        socket = context.socket(role)
+        # IMMEDIATE forces an unavailable IPC peer to expose the send timeout
+        # immediately, instead of filling ZMQ's normal outgoing buffer first.
+        socket.setsockopt(zmq.IMMEDIATE, 1)
+        socket.connect(f"{protocol}://{path}")
+        return socket
+
+    monkeypatch.setattr(module, "get_zmq_socket", socket_with_unreachable_worker)
+    config = LMCacheEngineConfig.from_defaults(
+        chunk_size=4, extra_config={"lookup_zmq_send_timeout_ms": 100}
+    )
+    metadata = LMCacheMetadata(
+        model_name="test_model",
+        world_size=1,
+        local_world_size=1,
+        worker_id=0,
+        local_worker_id=0,
+        kv_dtype=torch.bfloat16,
+        kv_shape=(1, 2, 4, 1, 1),
+        chunk_size=4,
+        engine_id="pr35_offline_" + uuid.uuid4().hex[:12],
+    )
+    client = LMCacheAsyncLookupClient(config, metadata)
+    sender = client._push_dispatcher._thread
+    start = time.monotonic()
+    try:
+        with pytest.raises(zmq.Again):
+            client.submit_lookup([1, 2, 3, 4], "req")
+        assert time.monotonic() - start < 3
+    finally:
+        client.close()
+    assert time.monotonic() - start < 4
+    assert not sender.is_alive() and not client.thread.is_alive()

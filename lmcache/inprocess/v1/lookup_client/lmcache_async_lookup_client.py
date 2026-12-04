@@ -62,6 +62,15 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         # this helps us support timeout semantics
         self.first_lookup_time: dict[str, float] = {}
         self.config = config
+        send_timeout_ms = (config.extra_config or {}).get(
+            "lookup_zmq_send_timeout_ms", 1000
+        )
+        if (
+            isinstance(send_timeout_ms, bool)
+            or not isinstance(send_timeout_ms, int)
+            or not 0 < send_timeout_ms <= 2**31 - 1
+        ):
+            raise ValueError("lookup_zmq_send_timeout_ms must be a positive integer")
 
         self.ctx = get_zmq_context(use_asyncio=False)
         kv_connector_extra_config = metadata.kv_connector_extra_config or {}
@@ -139,10 +148,16 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         ):
             self.tier_admission = TierAdmission()
 
-        self._push_dispatcher = PushDispatcher(
-            worker_paths,
-            lambda path: get_zmq_socket(self.ctx, path, "ipc", zmq.PUSH, "connect"),
-        )
+        def connect_worker(path):
+            socket = get_zmq_socket(self.ctx, path, "ipc", zmq.PUSH, "connect")
+            try:
+                socket.setsockopt(zmq.SNDTIMEO, send_timeout_ms)
+            except Exception:
+                socket.close(linger=0)
+                raise
+            return socket
+
+        self._push_dispatcher = PushDispatcher(worker_paths, connect_worker)
         self.push_sockets = [
             PushSocketProxy(self._push_dispatcher, index)
             for index in range(self.world_size)

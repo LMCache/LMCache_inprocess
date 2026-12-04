@@ -84,3 +84,11 @@ vLLM 0.33 调度器调用连接器后才检查 `skip_reading_prefix_cache`。先
 阶段计划：实际客户端接收线程在旧查询全部响应后检查待清理 ID，使用专属发送线程按同一 PUSH socket 顺序发送非阻塞 cleanup；超时轮询时重试失败项，成功发送前保留 ID，避免新查询排在旧清理之前。修复 skip 检查与响应同时到达的交错，并保持取消集合的锁保护、网络发送在锁外。用真实客户端和独立 worker IPC 测试 pending→skip→request_finished→迟到响应自动 cleanup、随后同 ID 查询的顺序；同时测试发送失败重试。仅保证成功排队的 socket 顺序，不保证断连时消息已由 worker 执行；需验证关闭、混合版本及真实 vLLM/GPU。
 
 阶段结果：旧协议最后响应及接收超时会检查待清理请求，通过专属发送线程发送非阻塞 cleanup；发送失败保留 ID 并重试，避免将已取消的旧结果作为同 ID 新查询的结果。独立 worker IPC 测试通过客户端接口模拟 pending、取消、结束后迟到响应和 ID 复用，worker 引擎为替身；这不是完整 vLLM 端到端测试。发送入队不保证 worker 已执行；断连、长时间阻塞、混合版本和真实 GPU/vLLM 尚待验证。
+
+## worker 不可达时的发送等待计划
+
+实际客户端的 PUSH 发送默认可能无限阻塞，导致后续 cleanup 和关闭无法完成。在发送线程创建 socket 时设置可配置的有限发送超时（默认 1000 毫秒，配置须为正整数），发送超时原样传播给调用者；现有非阻塞 cleanup 仍保留并重试。先用真实 ZMQ IPC 和不可达 worker 测试阻塞发送超时、异常、线程关闭及保持既有正常顺序；再运行相关回归、Ruff、Python 编译和包构建，更新 README 并本地提交。该措施不能保证 worker 收到消息；并发发送队列长度、长时间故障时的端到端恢复、真实 vLLM/GPU 另行验证。
+
+结果：实际客户端 PUSH socket 由发送线程设置有限发送超时，可用 extra_config 正整数 `lookup_zmq_send_timeout_ms` 配置，默认 1000 毫秒；实际 ZMQ IPC 不可达 worker 测试用 IMMEDIATE 强制暴露超时，确认向调用者抛出 `zmq.Again`，发送和接收线程正常退出。默认 ZMQ 可能先将消息缓存在本机，成功发送不证明远端收到；长时间故障、并发队列、混合版本和真实 vLLM/GPU 未验证。
+
+验证：关联回归 197 项通过；Ruff、Python compileall、源码包与 wheel 构建及 twine 检查通过。发送超时会向上层抛出异常，实际 vLLM 对该异常的处理及恢复仍需端到端验证。

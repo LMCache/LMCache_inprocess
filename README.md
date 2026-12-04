@@ -120,11 +120,14 @@ and then install or reinstall this distribution so the shim remains installed.
 
 Completed locally: late legacy lookup responses trigger cleanup through the
 same worker socket dispatcher used by queries; request IDs remain reserved
-while cleanup sends are pending or retrying. CPU tests include a real client
+while cleanup sends are pending or retrying. Worker PUSH sends have a finite
+timeout (default 1000 ms), configurable with the positive integer extra config
+`lookup_zmq_send_timeout_ms`; a timeout is reported to the caller. CPU tests
+include a real client
 and a separate local ZeroMQ worker process with a stub storage engine.
 
 Not yet validated: actual vLLM and GPU execution, delivery after disconnect,
-blocking and shutdown under network failures, mixed protocol versions and
+sustained network failure and concurrent shutdown, mixed protocol versions and
 filesystem or multi-host behavior. Enqueueing a cleanup does not prove the
 worker executed it. This remains an experimental local candidate.
 
