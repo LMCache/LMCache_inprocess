@@ -1525,10 +1525,6 @@ class LMCacheEngine:
         (3) async lookup + async retrieval (e.g., p2p)
         """
         assert self.storage_manager is not None
-        started = getattr(self.storage_manager, "note_tier_lookup_started", None)
-        if callable(started):
-            started(lookup_id, int(epoch))
-
         keys: list[CacheEngineKey] = []
         cum_chunk_lengths = [0]
 
@@ -1558,18 +1554,20 @@ class LMCacheEngine:
         leases = getattr(self, "_repeat_retrieval_leases", None)
         token = None
         extra = {}
-        if leases is not None and self.storage_manager._split_metadata_lookup_enabled():
-            extra["retain_cpu_pin_leases"] = True
-        if (
-            leases is not None
-            and not self.storage_manager._split_metadata_lookup_enabled()
-        ):
+        if leases is not None:
             token = leases.begin_lookup(lookup_id, int(epoch))
             if token is None:
                 return
-            extra["repeat_lookup"] = (leases, token)
+            if self.storage_manager._split_metadata_lookup_enabled():
+                extra["retain_cpu_pin_leases"] = True
+                extra["split_lookup"] = (leases, token)
+            else:
+                extra["repeat_lookup"] = (leases, token)
         coro = None
         try:
+            started = getattr(self.storage_manager, "note_tier_lookup_started", None)
+            if callable(started):
+                started(lookup_id, int(epoch))
             coro = self.storage_manager.async_lookup_and_prefetch(
                 lookup_id,
                 keys,

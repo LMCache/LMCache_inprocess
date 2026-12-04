@@ -141,7 +141,8 @@ registered after prefetch obtains references. In the test-injected legacy
 lookup and split lookup paths with unique keys, the original lease reaches the
 completed event and is used for retrieval, cancellation and close; forced removal
 invalidates it. Unclaimed-event cancellation preserves failed releases for retry. A close attempt
-refuses to close storage when a registered prefetch event is still ongoing.
+refuses to close storage when a registered prefetch event is still ongoing;
+it also waits for a split metadata lookup that has not yet queued its GET.
 **Not yet completed:** duplicate-key ownership, split lookup in-flight shutdown,
 cleanup failure retry in every path, production enablement, real GPU and PD
 network verification. The wheel also

@@ -1561,6 +1561,78 @@ def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_close_waits_for_split_metadata_lookup_before_queue(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=True, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager._schedule_tier_drain = lambda: None
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.loop = asyncio.new_event_loop()
+    entered, proceed, closed = threading.Event(), threading.Event(), threading.Event()
+    original_contains = backend.batched_async_contains_with_pin_lease
+
+    async def delayed_contains(*args):
+        result = await original_contains(*args)
+        entered.set()
+        assert await asyncio.to_thread(proceed.wait, 5)
+        return result
+
+    monkeypatch.setattr(
+        backend, "batched_async_contains_with_pin_lease", delayed_contains
+    )
+    monkeypatch.setattr(manager, "close", closed.set)
+    monkeypatch.setattr(engine, "_drain_after_host_return", lambda: None)
+    loop_thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    loop_thread.start()
+    close_errors = []
+
+    def close_engine():
+        try:
+            engine.close()
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    try:
+        engine.async_lookup_and_prefetch(
+            "A", tokens=cache_case.tokens, pin=True, epoch=1
+        )
+        assert entered.wait(5)
+        close_thread = threading.Thread(target=close_engine)
+        close_thread.start()
+        for _ in range(100):
+            with engine._repeat_retrieval_leases._lock:
+                if engine._repeat_retrieval_leases._closing:
+                    break
+            threading.Event().wait(0.01)
+        assert engine._repeat_retrieval_leases._closing
+        assert not closed.is_set()
+        proceed.set()
+        close_thread.join(5)
+        assert not close_thread.is_alive()
+        assert not close_errors
+        assert closed.is_set()
+        assert not manager.tier_queue.has_waiting()
+        _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    finally:
+        proceed.set()
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        loop_thread.join(5)
+        manager.loop.close()
+
+
 def test_legacy_lookup_cancelled_before_event_registration(cache_case, monkeypatch):
     engine, backend = cache_case.engine, cache_case.backend
     manager = engine.storage_manager

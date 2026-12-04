@@ -892,6 +892,7 @@ class StorageManager:
         epoch: int = 0,
         repeat_lookup=None,
         retain_cpu_pin_leases: bool = False,
+        split_lookup=None,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -1097,6 +1098,13 @@ class StorageManager:
 
             if defer:
                 with self._tier_state_lock:
+                    if split_lookup is not None and split_lookup[0].lookup_cancelled(
+                        split_lookup[1]
+                    ):
+                        if pin:
+                            self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                        deferred_owned = False
+                        return
                     if self._tier_epoch_inflight.get(lookup_id) != epoch:
                         if pin:
                             self._unpin_deferred(deferred_tiers, lookup_pin_leases)
