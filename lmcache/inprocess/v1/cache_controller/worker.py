@@ -52,11 +52,18 @@ from lmcache.inprocess.v1.rpc_utils import (
     get_zmq_socket_with_timeout,
 )
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.rpc_utils import get_ip
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.rpc_utils import get_ip
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.rpc_utils import get_ip
 
 logger = init_logger(__name__)
 
