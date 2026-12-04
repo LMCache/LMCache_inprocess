@@ -1984,10 +1984,16 @@ class LMCacheEngine:
 
         for backend_results in keyed_memory_objs:
             for key, memory_obj in backend_results:
+                if leases is not None and key in memory_obj_map:
+                    memory_obj_map[key].ref_count_down()
                 memory_obj_map[key] = memory_obj
+        if leases is not None:
+            # Each retained entry owns exactly one borrowed reference.
+            keyed_memory_objs = [list(memory_obj_map.items())]
 
         # TODO(Jiayi): hashing inside `process_tokens` can be skipped.
         used_keys: set[CacheEngineKey] = set()
+        extra_refs = []
         try:
             for start, end, key in self.token_database.process_tokens(
                 tokens=tokens,
@@ -2000,6 +2006,9 @@ class LMCacheEngine:
                     # returned chunks are expected to be contiguous.
                     # break at the first missing chunk.
                     break
+                if leases is not None and key in used_keys:
+                    memory_obj.ref_count_up()
+                    extra_refs.append(memory_obj)
                 chunks.append((key, memory_obj, start, end))
                 tot_kv_size += memory_obj.get_size()
                 ret_mask[start:end] = True
@@ -2007,6 +2016,11 @@ class LMCacheEngine:
         except BaseException:
             # The event has already been taken and no GPU copy has begun.
             # Return every result, including chunks not yet visited.
+            for mem_obj in extra_refs:
+                try:
+                    mem_obj.ref_count_down()
+                except Exception:
+                    logger.warning("Failed to release extra reference", exc_info=True)
             for tier in keyed_memory_objs:
                 for key, mem_obj in tier:
                     try:

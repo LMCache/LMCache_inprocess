@@ -916,6 +916,53 @@ def test_repeatable_lease_respects_new_mask(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+@pytest.mark.parametrize("fail_extra_ref", [False, True])
+def test_repeatable_lease_handles_duplicate_key_and_positions(
+    cache_case, monkeypatch, fail_extra_ref
+):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key = cache_case.keys[0]
+    obj = cache_case.memory_objs[0]
+    assert cache_case.backend.pin(key)
+    assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", [key, key])
+    )
+    _complete_prefetch(engine, list(zip([key, key], prefetched, strict=True)))
+    monkeypatch.setattr(
+        engine.token_database,
+        "process_tokens",
+        lambda **kwargs: iter(
+            [(0, CHUNK_SIZE, key), (CHUNK_SIZE, 2 * CHUNK_SIZE, key)]
+        ),
+    )
+    if fail_extra_ref:
+        original = obj.ref_count_up
+        calls = 0
+
+        def fail_on_extra_reference():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise RuntimeError("extra ref failure")
+            original()
+
+        monkeypatch.setattr(obj, "ref_count_up", fail_on_extra_reference)
+        with pytest.raises(RuntimeError, match="extra ref failure"):
+            engine.retrieve(cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A")
+        cache_case.connector.batched_to_gpu.assert_not_called()
+    else:
+        for _ in range(2):
+            result = engine.retrieve(cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A")
+            assert result.tolist() == [True] * (2 * CHUNK_SIZE)
+        assert cache_case.connector.batched_to_gpu.call_count == 2
+    assert obj.get_ref_count() == 3 and obj.metadata.pin_count == 2
+    engine.lookup_unpin("A")
+    assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 0
+
+
 def test_repeatable_lease_old_epoch_cleanup_keeps_new_epoch(cache_case):
     engine = cache_case.engine
     engine.async_loading = True
