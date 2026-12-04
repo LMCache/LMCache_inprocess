@@ -687,6 +687,31 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
 }
 
 
+def validate_repeat_retrieval_config(config) -> bool:
+    """Validate the experimental repeated-retrieval mode and return its state."""
+    extra = getattr(config, "extra_config", None) or {}
+    enabled = extra.get("experimental_repeat_retrieval", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("experimental_repeat_retrieval must be a boolean")
+    if enabled and (
+        not config.enable_async_loading
+        or not config.local_cpu
+        or config.use_layerwise
+        or config.enable_blending
+        or config.enable_pd
+        or config.enable_p2p
+        or config.remote_url
+        or config.storage_plugins
+        or config.remote_storage_plugins
+        or extra.get("enable_nixl_storage", False)
+    ):
+        raise ValueError(
+            "experimental_repeat_retrieval requires asynchronous local CPU "
+            "storage with only a local disk backend, without layerwise or blending"
+        )
+    return enabled
+
+
 def validate_split_lookup_config(config) -> None:
     """Reject lookup client modes that do not support the split protocol."""
     if not (
@@ -722,6 +747,7 @@ def _validate_config(self):
     #     self.save_unfull_chunk = False
 
     validate_split_lookup_config(self)
+    validate_repeat_retrieval_config(self)
 
     if self.min_retrieve_tokens < 0:
         raise ValueError(

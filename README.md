@@ -26,7 +26,10 @@ plugin storage.
 The engine creates the lease at initialization and retires it at request cleanup
 or close; the vLLM integration passes the lookup epoch at cleanup. Actual vLLM
 and GPU operation have not been validated, so this is not ready for production.
-Changing backends dynamically after engine initialization is unverified.
+Backend creation and recreation validate this mode before changing backends;
+the option cannot be switched after engine initialization. Direct backend
+closure during active reads and concurrent external configuration mutation
+remain unverified.
 Event claims and cleanup use one lock. A local test runs legacy CPU lookup
 and prefetch on a separate event-loop thread before two reads and cleanup. A
 split-lookup test also exercises automatic queue draining and epoch-tagged

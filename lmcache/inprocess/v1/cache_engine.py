@@ -33,7 +33,10 @@ from lmcache import torch_dev, torch_device_type
 from lmcache.inprocess.observability import LMCacheStatsLogger, LMCStatsMonitor
 from lmcache.inprocess.usage_telemetry.context import InitializeUsageContext
 from lmcache.inprocess.utils import CacheEngineKey
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    validate_repeat_retrieval_config,
+)
 from lmcache.inprocess.v1.event_manager import (
     LOADING_EPOCH_ATTR,
     PREFETCH_PIN_OWNERSHIP_ATTR,
@@ -116,26 +119,7 @@ class LMCacheEngine:
         broadcast_object_fn: Callable[[Any, int], Any],
     ):
         logger.info("Creating LMCacheEngine with config: %s", config)
-        extra_config = config.extra_config or {}
-        repeat_retrieval = extra_config.get("experimental_repeat_retrieval", False)
-        if not isinstance(repeat_retrieval, bool):
-            raise ValueError("experimental_repeat_retrieval must be a boolean")
-        if repeat_retrieval and (
-            not config.enable_async_loading
-            or not config.local_cpu
-            or config.use_layerwise
-            or config.enable_blending
-            or config.enable_pd
-            or config.enable_p2p
-            or config.remote_url
-            or config.storage_plugins
-            or config.remote_storage_plugins
-            or extra_config.get("enable_nixl_storage", False)
-        ):
-            raise ValueError(
-                "experimental_repeat_retrieval requires asynchronous local CPU "
-                "storage with only a local disk backend, without layerwise or blending"
-            )
+        repeat_retrieval = validate_repeat_retrieval_config(config)
         self._repeat_retrieval_leases = RetrievalLeases() if repeat_retrieval else None
         self.config = config
         self.metadata = metadata
@@ -332,6 +316,11 @@ class LMCacheEngine:
 
     def post_init(self, **kwargs) -> None:
         if not self.post_inited:
+            enabled = validate_repeat_retrieval_config(self.config)
+            if enabled != (getattr(self, "_repeat_retrieval_leases", None) is not None):
+                raise ValueError(
+                    "experimental_repeat_retrieval cannot change at runtime"
+                )
             logger.info("Post initializing LMCacheEngine")
             lookup_server_worker_ids = self.config.get_lookup_server_worker_ids(
                 self.metadata.use_mla, self.metadata.world_size

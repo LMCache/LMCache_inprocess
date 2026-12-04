@@ -26,7 +26,10 @@ import torch
 from lmcache import torch_dev, torch_device_type
 from lmcache.inprocess.observability import PrometheusLogger
 from lmcache.inprocess.utils import CacheEngineKey
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    validate_repeat_retrieval_config,
+)
 from lmcache.inprocess.v1.event_manager import (
     LOADING_EPOCH_ATTR,
     PREFETCH_PIN_OWNERSHIP_ATTR,
@@ -260,6 +263,7 @@ class StorageManager:
         async_lookup_server: Optional["LMCacheAsyncLookupServer"] = None,
     ):
         self.config = config
+        self._repeat_retrieval_enabled = validate_repeat_retrieval_config(config)
         self.metadata = metadata
         self.loop = asyncio.new_event_loop()
 
@@ -2273,6 +2277,12 @@ class StorageManager:
             logger.info("Backend %s closed and removed", backend_name)
             return True
 
+    def _validate_repeat_backend_config(self) -> None:
+        enabled = validate_repeat_retrieval_config(self.config)
+        initial = getattr(self, "_repeat_retrieval_enabled", enabled)
+        if enabled != initial:
+            raise ValueError("experimental_repeat_retrieval cannot change at runtime")
+
     def create_backends(self) -> Dict[str, str]:
         """
         Create new storage backends based on current config.
@@ -2289,6 +2299,7 @@ class StorageManager:
             class name.
         """
         with self.manager_lock:
+            self._validate_repeat_backend_config()
             existing_names = set(self.storage_backends)
             new_backends = CreateStorageBackends(
                 self.config,
@@ -2340,6 +2351,7 @@ class StorageManager:
             KeyError: If *backend_name* does not exist.
         """
         with self.manager_lock:
+            self._validate_repeat_backend_config()
             backend = self.storage_backends.get(backend_name)
             if backend is None:
                 raise KeyError("Backend %s not found" % backend_name)

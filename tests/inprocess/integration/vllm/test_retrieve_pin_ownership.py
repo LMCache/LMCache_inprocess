@@ -52,6 +52,7 @@ from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllo
 from lmcache.v1.memory_management import MemoryFormat, MemoryObj
 from tests.inprocess.utils import create_test_memory_obj
 import lmcache.inprocess.v1.cache_engine as cache_engine_module
+import lmcache.inprocess.v1.storage_backend.storage_manager as storage_manager_module
 
 pytestmark = pytest.mark.no_shared_allocator
 
@@ -3519,3 +3520,79 @@ def test_configured_repeat_retrieval_initializes_real_disk_manager(
     finally:
         if manager is not None and not closed:
             engine.close()
+
+
+@pytest.mark.parametrize("action", ["create", "recreate"])
+@pytest.mark.parametrize("change", ["remote", "disable", "enable", "invalid_type"])
+def test_dynamic_backends_reject_incompatible_repeat_mode(
+    cache_case, monkeypatch, action, change
+):
+    manager = cache_case.engine.storage_manager
+    config = copy.copy(cache_case.engine.config)
+    config.enable_async_loading = True
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    manager.config = config
+    manager._repeat_retrieval_enabled = True
+    manager.manager_lock = threading.Lock()
+    manager.metadata = cache_case.engine.metadata
+    manager.loop = MagicMock()
+    manager.lmcache_worker = None
+    backend = MagicMock()
+    manager.storage_backends["Existing"] = backend
+    factory = MagicMock(return_value=OrderedDict())
+    monkeypatch.setattr(storage_manager_module, "CreateStorageBackends", factory)
+    if change == "remote":
+        config.remote_url = "redis://localhost"
+    elif change == "disable":
+        config.extra_config = {"experimental_repeat_retrieval": False}
+    elif change == "enable":
+        manager._repeat_retrieval_enabled = False
+    else:
+        config.extra_config = {"experimental_repeat_retrieval": "true"}
+    with pytest.raises(ValueError, match="experimental_repeat_retrieval"):
+        if action == "create":
+            manager.create_backends()
+        else:
+            manager.recreate_backend("Existing")
+    factory.assert_not_called()
+    backend.close.assert_not_called()
+    assert manager.storage_backends["Existing"] is backend
+
+
+def test_dynamic_backends_keep_disabled_mode_behavior(cache_case, monkeypatch):
+    manager = cache_case.engine.storage_manager
+    config = copy.copy(cache_case.engine.config)
+    config.extra_config = {}
+    config.remote_url = "redis://localhost"
+    manager.config = config
+    manager._repeat_retrieval_enabled = False
+    manager.manager_lock = threading.Lock()
+    manager.metadata = cache_case.engine.metadata
+    manager.loop = MagicMock()
+    manager.lmcache_worker = None
+    factory = MagicMock(return_value=OrderedDict())
+    monkeypatch.setattr(storage_manager_module, "CreateStorageBackends", factory)
+    assert manager.create_backends() == {}
+    factory.assert_called_once()
+
+
+def test_config_validation_rejects_repeat_without_async():
+    config = LMCacheEngineConfig.from_defaults(
+        enable_async_loading=False,
+        extra_config={"experimental_repeat_retrieval": True},
+    )
+    with pytest.raises(ValueError, match="experimental_repeat_retrieval"):
+        config.validate()
+
+
+def test_repeat_mode_cannot_change_before_post_init(cache_case, monkeypatch):
+    engine = cache_case.engine
+    config = copy.copy(engine.config)
+    config.enable_async_loading = True
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    engine.config = config
+    factory = MagicMock()
+    monkeypatch.setattr(cache_engine_module, "StorageManager", factory)
+    with pytest.raises(ValueError, match="cannot change at runtime"):
+        engine.post_init()
+    factory.assert_not_called()
