@@ -918,10 +918,16 @@ class StorageManager:
                     if self._tier_epoch_inflight.get(lookup_id) != epoch:
                         if pin:
                             self._unpin_deferred(deferred_tiers)
+                        self._consume_cancelled_epoch(lookup_id, epoch)
                         self._consume_tier_abort(lookup_id, epoch)
                         return
+                    if self._consume_cancelled_epoch(lookup_id, epoch):
+                        if pin:
+                            self._unpin_deferred(deferred_tiers)
+                        return
                     if self._abort_matches(lookup_id, epoch):
-                        self._unpin_deferred(deferred_tiers)
+                        if pin:
+                            self._unpin_deferred(deferred_tiers)
                         self._consume_tier_abort(lookup_id, epoch)
                         return
                     hit_tokens = (
@@ -1317,6 +1323,8 @@ class StorageManager:
             waiting = waiting_epoch(lookup_id)
             if waiting is not None:
                 if int(waiting) != epoch:
+                    if epoch in self._tier_active_epochs.get(lookup_id, set()):
+                        self._remember_cancelled_epoch(lookup_id, epoch)
                     return True
                 job = queue.drop_if_waiting(lookup_id)
                 if job is not None:
@@ -1326,6 +1334,8 @@ class StorageManager:
         if queue.is_reading(lookup_id):
             reading = queue.reading_epoch(lookup_id)
             if reading is not None and int(reading) != epoch:
+                if epoch in self._tier_active_epochs.get(lookup_id, set()):
+                    self._remember_cancelled_epoch(lookup_id, epoch)
                 return True
             self._tier_abort[lookup_id] = epoch if reading is None else int(reading)
             return False

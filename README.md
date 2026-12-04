@@ -180,6 +180,17 @@ builds and package checks passed. Object replacement between lookup and unpin,
 duplicate same-epoch requests, restart and real-device behavior remain open.
 Local only; not pushed.
 
+### Cancellation during overlapping generations
+
+Cancellation of an active metadata lookup is now recorded even if an older
+generation of the same ID is waiting or reading. The new lookup consumes its
+own cancellation after metadata lookup, without overwriting the older read's
+abort state or unpinning when it did not request a pin. Controlled overlap and
+pin tests and related regressions passed 221 tests with vLLM/device stubs;
+Ruff, Python compilation, source/wheel builds and package checks passed.
+Object replacement, repeated messages, restarts and real-device paths remain
+open. This change is local and not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or

@@ -506,7 +506,8 @@ class _AbortBackend(_Backend):
         return await super().batched_async_contains(lookup_id, keys, pin)
 
 
-def test_abort_during_contains_does_not_get():
+@pytest.mark.parametrize("pin", [False, True])
+def test_abort_during_contains_does_not_get(pin):
     holder: dict = {}
     backend = _AbortBackend(holder)
     manager = _manager(True, backend)
@@ -515,11 +516,11 @@ def test_abort_during_contains_does_not_get():
     keys = [object(), object()]
     asyncio.run(
         manager.async_lookup_and_prefetch(
-            "r", keys=keys, cum_chunk_lengths=[0, 4, 8], epoch=1
+            "r", keys=keys, cum_chunk_lengths=[0, 4, 8], epoch=1, pin=pin
         )
     )
     assert backend.gets == 0
-    assert backend.unpinned == keys
+    assert backend.unpinned == (keys if pin else [])
     assert manager.tier_queue.has_waiting() is False
     assert manager.async_lookup_server.responses == []
     assert manager._tier_abort == {}

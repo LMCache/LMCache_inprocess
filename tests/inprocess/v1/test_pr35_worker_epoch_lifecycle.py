@@ -4,6 +4,7 @@ import asyncio
 import pytest
 
 from tests.inprocess.v1.test_tier_pipeline import _Backend, _manager
+from lmcache.inprocess.v1.tier_pipeline import TierLoad
 
 
 @pytest.mark.parametrize("hits", [0, 1])
@@ -141,3 +142,106 @@ def test_distinct_lookup_ids_do_not_fence_each_other():
     assert manager.tier_queue.waiting_epoch("second") == 2
     assert not manager._tier_active_epochs
     assert not manager._tier_epoch_inflight
+
+
+@pytest.mark.parametrize("cancel_old", [False, True])
+@pytest.mark.parametrize("pin", [False, True])
+def test_cancel_new_lookup_while_old_generation_is_reading(cancel_old, pin):
+    class Backend:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.pins = 1  # Separate owner.
+
+        async def batched_async_contains(self, _lookup_id, _keys, should_pin):
+            self.started.set()
+            await self.release.wait()
+            if should_pin:
+                self.pins += 1
+            return 1
+
+        def unpin(self, _key):
+            self.pins -= 1
+
+    async def run():
+        backend = Backend()
+        manager = _manager(True, backend)
+        old = TierLoad(
+            num_chunks=1,
+            tiers=[],
+            cum_chunk_lengths_total=[0, 4],
+            tier_expected_chunks=[1],
+            keys_per_chunk=1,
+            epoch=1,
+        )
+        manager.tier_queue.note_lookup("req", 4, old)
+        assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
+        new = asyncio.create_task(
+            manager.async_lookup_and_prefetch("req", ["new"], [0, 4], pin=pin, epoch=2)
+        )
+        try:
+            await asyncio.wait_for(backend.started.wait(), 3)
+            if cancel_old:
+                assert manager.abort_tier_load("req", epoch=1) is False
+            assert manager.abort_tier_load("req", epoch=2) is True
+            assert manager.tier_queue.reading_epoch("req") == 1
+            manager.tier_queue.finish("req")
+            if cancel_old:
+                assert manager._consume_tier_abort("req", 1)
+            backend.release.set()
+            await new
+            assert manager.tier_queue.waiting_epoch("req") is None
+            assert backend.pins == 1
+            assert not manager._tier_cancelled
+            assert manager.async_lookup_server.epochs == []
+        finally:
+            backend.release.set()
+            await asyncio.gather(new, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_cancel_new_lookup_while_old_generation_is_waiting():
+    class Backend:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.unpinned = []
+
+        async def batched_async_contains(self, _lookup_id, _keys, _pin):
+            self.started.set()
+            await self.release.wait()
+            return 1
+
+        def unpin(self, key):
+            self.unpinned.append(key)
+
+    async def run():
+        backend = Backend()
+        manager = _manager(True, backend)
+        old = TierLoad(
+            num_chunks=1,
+            tiers=[],
+            cum_chunk_lengths_total=[0, 4],
+            tier_expected_chunks=[1],
+            keys_per_chunk=1,
+            epoch=1,
+        )
+        manager.tier_queue.note_lookup("req", 4, old)
+        new = asyncio.create_task(
+            manager.async_lookup_and_prefetch("req", ["new"], [0, 4], pin=True, epoch=2)
+        )
+        try:
+            await asyncio.wait_for(backend.started.wait(), 3)
+            assert manager.abort_tier_load("req", epoch=2) is True
+            assert manager.tier_queue.waiting_epoch("req") == 1
+            backend.release.set()
+            await new
+            assert manager.tier_queue.waiting_epoch("req") == 1
+            assert backend.unpinned == ["new"]
+            assert not manager._tier_cancelled
+        finally:
+            backend.release.set()
+            await asyncio.gather(new, return_exceptions=True)
+
+    asyncio.run(run())
