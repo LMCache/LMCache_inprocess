@@ -21,6 +21,7 @@ from lmcache.inprocess.v1.cache_controller.message import (
     ErrorMsg,
 )
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator import (
     PagedCpuGpuMemoryAllocator,
 )
@@ -615,20 +616,7 @@ class P2PBackend(StorageBackendInterface):
                 objects = task.result()
             except (Exception, asyncio.CancelledError):
                 objects = []
-            for obj in objects:
-                try:
-                    obj.unpin()
-                except Exception:
-                    logger.warning(
-                        "Failed to unpin abandoned P2P buffer", exc_info=True
-                    )
-                    continue
-                try:
-                    obj.ref_count_down()
-                except Exception:
-                    logger.warning(
-                        "Failed to release abandoned P2P buffer", exc_info=True
-                    )
+            self._release_memory_objects(objects, owns_pin=True)
             raise
 
     async def _batched_get_owned(
@@ -775,8 +763,7 @@ class P2PBackend(StorageBackendInterface):
         hit_mem_objs = mem_objs[:num_hit_chunks]
         for hit_mem_obj in hit_mem_objs:
             hit_mem_obj.pin()
-        for missed_mem_obj in mem_objs[num_hit_chunks:]:
-            missed_mem_obj.ref_count_down()
+        self._cleanup_memory_objects(mem_objs[num_hit_chunks:])
         return hit_mem_objs
 
     def _get_unfull_chunk_shapes(self, num_tokens: int) -> list[torch.Size]:
@@ -829,13 +816,18 @@ class P2PBackend(StorageBackendInterface):
     def get_allocator_backend(self):
         return self.local_cpu_backend
 
+    def _release_memory_objects(
+        self, mem_objs: list[MemoryObj], *, owns_pin: bool
+    ) -> None:
+        """Retain ownership of buffers whose release must be retried."""
+        queue = getattr(self.local_cpu_backend, "prefetch_release_queue", None)
+        if queue is None:
+            queue = PrefetchReleaseQueue()
+            self.local_cpu_backend.prefetch_release_queue = queue
+        queue.add((None, obj, owns_pin) for obj in mem_objs)
+
     def _cleanup_memory_objects(self, mem_objs: list[MemoryObj]) -> None:
-        """Safely cleanup memory objects by decrementing reference counts"""
-        for mem_obj in mem_objs:
-            try:
-                mem_obj.ref_count_down()
-            except Exception as e:
-                logger.error("Error cleaning up memory object: %s", e)
+        self._release_memory_objects(mem_objs, owns_pin=False)
 
     def close(
         self,

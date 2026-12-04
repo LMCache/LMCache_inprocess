@@ -252,3 +252,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：修正分层查询配置拒绝提示，不再把已支持的 chunk statistics 和命中率限制包装器错误列为不支持；scheduler bypass 与外部查询客户端仍明确拒绝。真实 vLLM/GPU、P2P/RDMA 和外部服务验证尚未完成。
 
 - 本次完成：P2P 对端连接缺失或重试次数无效时避免分配暂存缓冲；验证对端响应类型及命中数量，异常响应不再返回错配对象，并回收暂存引用。使用真实 CPU 对象和受控对端测试；真实 P2P/RDMA、GPU 传输和异常时远端写入是否终止仍未验证，P2P 重复读取配置限制仍在。
+
+- 本次完成：P2P 暂存对象清理、部分未命中及已完成读取被取消后的释放接入 CPU 后端共享重试队列；注入 unpin 和引用释放故障，验证失败步骤保留并可重试。持续释放失败可能积压；真实 P2P/RDMA/GPU 传输以及通信错误后远端写入是否已经停止仍未验证。

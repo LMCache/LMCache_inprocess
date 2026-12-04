@@ -15,7 +15,7 @@ import torch
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
-from lmcache.inprocess.v1.event_manager import EventManager
+from lmcache.inprocess.v1.event_manager import EventManager, PrefetchReleaseQueue
 from lmcache.inprocess.v1.storage_backend.p2p_backend import (
     BatchedLookupAndGetRetMsg,
     P2PBackend,
@@ -344,3 +344,97 @@ def test_p2p_preparation_failure_releases_only_acquired_buffers(stage):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("failure", ["unpin", "reference"])
+def test_cancelled_p2p_release_is_retained_for_retry(failure, patch_review_method):
+    peer = make_peer()
+    queue = PrefetchReleaseQueue()
+    peer.local_cpu_backend = SimpleNamespace(prefetch_release_queue=queue)
+    obj = SimpleNamespace(is_pinned=True, unpin=MagicMock(), ref_count_down=MagicMock())
+    failing = obj.unpin if failure == "unpin" else obj.ref_count_down
+    failing.side_effect = RuntimeError("release failed")
+
+    async def run():
+        entered, done = asyncio.Event(), asyncio.Event()
+
+        async def get(*_args):
+            entered.set()
+            await done.wait()
+            return [obj]
+
+        patch_review_method(peer, "_batched_get_owned", get)
+        pending = asyncio.create_task(peer.batched_get_non_blocking("r", []))
+        await entered.wait()
+        pending.cancel()
+        await asyncio.sleep(0)
+        done.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    asyncio.run(run())
+    assert queue.pending_count() == 1
+    if failure == "unpin":
+        obj.ref_count_down.assert_not_called()
+    else:
+        obj.unpin.assert_called_once()
+    failing.side_effect = None
+    assert queue.retry()
+    assert queue.pending_count() == 0
+    assert obj.unpin.call_count == (2 if failure == "unpin" else 1)
+    assert obj.ref_count_down.call_count == (1 if failure == "unpin" else 2)
+
+
+def test_p2p_preparation_cleanup_preserves_failed_reference_for_retry():
+    peer = make_peer()
+    queue = PrefetchReleaseQueue()
+    peer.local_cpu_backend = SimpleNamespace(prefetch_release_queue=queue)
+    obj = SimpleNamespace(ref_count_down=MagicMock(side_effect=RuntimeError("failed")))
+    peer._cleanup_memory_objects([obj])
+    assert queue.pending_count() == 1
+    obj.ref_count_down.side_effect = None
+    assert queue.retry()
+    assert queue.pending_count() == 0
+    assert obj.ref_count_down.call_count == 2
+
+
+def test_p2p_partial_miss_release_is_retained_for_retry():
+    peer = make_peer()
+    queue = PrefetchReleaseQueue()
+    hit = SimpleNamespace(pin=MagicMock())
+    miss = SimpleNamespace(ref_count_down=MagicMock(side_effect=RuntimeError("failed")))
+    peer.local_cpu_backend = SimpleNamespace(
+        prefetch_release_queue=queue, allocate=MagicMock(side_effect=[hit, miss])
+    )
+    peer.lookup_id_to_peer_mapping = {"r": ("peer", "cpu")}
+    peer.config = SimpleNamespace(save_unfull_chunk=False)
+    peer.full_size_shapes = [torch.Size([1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.BINARY
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+    peer.transfer_channel = SimpleNamespace(get_local_mem_indices=lambda _: [0, 1])
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+
+    class Socket:
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            return msgspec.msgpack.encode(BatchedLookupAndGetRetMsg(num_hit_chunks=1))
+
+    async def run():
+        peer.target_peer_info_mapping = {
+            "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+        }
+        return await peer.batched_get_non_blocking(
+            "r", keys, {"cum_chunk_lengths": [0, 4, 8]}
+        )
+
+    assert asyncio.run(run()) == [hit]
+    hit.pin.assert_called_once()
+    assert queue.pending_count() == 1
+    miss.ref_count_down.side_effect = None
+    assert queue.retry()
+    assert queue.pending_count() == 0
+    assert miss.ref_count_down.call_count == 2
