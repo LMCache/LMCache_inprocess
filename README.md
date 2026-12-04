@@ -232,3 +232,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：普通模式引擎关闭时先阻止新预取并将已完成未读取的结果转交释放重试队列，释放失败不关闭后端；兼容重复读取关闭等待。相关回归 249 项通过。真实 GPU/vLLM、RDMA、极端并发和旧协议迟到消息边界仍待验证或处理。
 
 - 本次完成：整理一处上游测试格式；全 PR 79 个变更 Python 文件的 Ruff 规则和格式检查通过，相关保存准入回归 72 项及编译打包通过。真实 GPU/vLLM、RDMA 和剩余评审项仍待验证。
+
+- 本次完成：按项目 CI 固定版本整理 7 个源文件的 import；Ruff、isort、codespell、Buildkite 静态检查、wheel 内容检查及 306 项相关回归通过。真实 GPU/vLLM、RDMA、外部服务及剩余评审项仍需验证。

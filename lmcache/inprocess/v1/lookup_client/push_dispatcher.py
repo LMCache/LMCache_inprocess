@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Thread-owned ordered sender for lookup worker sockets."""
 
+# Standard
 from concurrent.futures import Future
 from queue import Queue
 from threading import Lock, Thread, get_ident
 from typing import Any, Callable, Sequence
 import logging
-
 
 logger = logging.getLogger(__name__)
 

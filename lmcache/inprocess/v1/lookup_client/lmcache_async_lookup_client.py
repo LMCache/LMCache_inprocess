@@ -14,16 +14,16 @@ from lmcache.inprocess.observability import PrometheusLogger
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
-from lmcache.inprocess.v1.lookup_client.push_dispatcher import (
-    PushDispatcher,
-    PushSocketProxy,
-)
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
     LookupRequestMsg,
     LookupResponseKind,
     LookupResponseMsg,
     validate_response_kind,
+)
+from lmcache.inprocess.v1.lookup_client.push_dispatcher import (
+    PushDispatcher,
+    PushSocketProxy,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.rpc_utils import (

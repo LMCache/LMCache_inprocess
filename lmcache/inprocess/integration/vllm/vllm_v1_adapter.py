@@ -27,6 +27,10 @@ from vllm.version import __version__ as VLLM_VERSION
 import torch
 
 # First Party
+from lmcache.inprocess.integration.vllm.tier_scheduler import (
+    block_pool_has_free_block,
+    offer_request_lookup,
+)
 from lmcache.inprocess.integration.vllm.utils import (
     ENGINE_NAME,
     apply_mm_hashes_to_token_ids,
@@ -38,10 +42,6 @@ from lmcache.inprocess.integration.vllm.vllm_service_factory import (
     VllmServiceFactory,
 )
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
-from lmcache.inprocess.integration.vllm.tier_scheduler import (
-    block_pool_has_free_block,
-    offer_request_lookup,
-)
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.compute.blend import LMCBlenderBuilder
 from lmcache.inprocess.v1.config import (
