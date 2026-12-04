@@ -163,3 +163,30 @@ def test_remote_backend_propagates_close_error():
         loop.call_soon_threadsafe(loop.stop)
         thread.join()
         loop.close()
+
+
+@pytest.mark.parametrize("executor_type", [AsyncPQExecutor, AsyncPQThreadPoolExecutor])
+def test_cancelled_job_does_not_stop_worker(executor_type):
+    async def run():
+        executor = executor_type(asyncio.get_running_loop(), max_workers=1)
+
+        def sync_cancel():
+            raise asyncio.CancelledError()
+
+        async def async_cancel():
+            raise asyncio.CancelledError()
+
+        def sync_success():
+            return 42
+
+        async def async_success():
+            return 42
+
+        cancelled = async_cancel if executor_type is AsyncPQExecutor else sync_cancel
+        success = async_success if executor_type is AsyncPQExecutor else sync_success
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(executor.submit_job(cancelled), 1)
+        assert await asyncio.wait_for(executor.submit_job(success), 1) == 42
+        await asyncio.wait_for(executor.shutdown_async(), 1)
+
+    asyncio.run(run())

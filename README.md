@@ -246,3 +246,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：整理既有 legacy 文档空白及测试文件导入顺序，完整 `pre-commit run --all-files` 已通过。真实 S3、GPU/vLLM、RDMA 及极端并发场景仍待验证；AGENTS.md 的包边界描述与已合入上游的 TensorRT-LLM shim 仍需同步。
 
 - 本次完成：邮件评审点名的分层调度、磁盘写入和缓冲释放测试改用 `patch.object`，由测试结束回调恢复；相关 92 项测试通过。其他测试文件仍有方法直接赋值，尚未逐项清理。`get_event_future` 为上游已有公开接口且被测试用于检查事件，暂保留以避免兼容性变化。真实设备与外部服务验证仍未完成。
+
+- 本次完成：区分优先队列中单个任务主动取消与工作协程自身取消，避免取消一个任务后后续任务卡住及关闭无法完成；异步、线程池及相关存储回归 52 项通过。真实 S3、GPU/vLLM、RDMA 与极端并发环境仍待验证。

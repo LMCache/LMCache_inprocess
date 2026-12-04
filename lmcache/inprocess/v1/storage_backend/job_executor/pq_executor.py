@@ -41,6 +41,7 @@ class AsyncPQExecutor(BaseJobExecutor):
             for _ in range(max_workers)
         ]
         self._closed = False
+        self._force_shutdown = False
         self._shutdown_task: asyncio.Task[None] | None = None
 
     async def submit_job(
@@ -81,14 +82,21 @@ class AsyncPQExecutor(BaseJobExecutor):
                 break
 
             _, _, fn, args, kwargs, done = item
+            job = None
             try:
-                result = await fn(*args, **kwargs)
+                job = asyncio.ensure_future(fn(*args, **kwargs))
+                result = await asyncio.shield(job)
                 if not done.done():
                     done.set_result(result)
             except CancelledError:
                 if not done.done():
                     done.cancel()
-                raise
+                # A cancelled job must not stop this worker. A cancellation
+                # of the worker itself must also cancel its shielded job.
+                if self._force_shutdown or (job is not None and not job.cancelled()):
+                    if job is not None:
+                        job.cancel()
+                    raise
             except Exception as e:
                 if not done.done():
                     done.set_exception(e)
@@ -115,6 +123,7 @@ class AsyncPQExecutor(BaseJobExecutor):
                 )
             await self._queue.join()
         else:
+            self._force_shutdown = True
             for fut in self._workers:
                 if not fut.done():
                     fut.cancel()
@@ -162,6 +171,7 @@ class AsyncPQThreadPoolExecutor(AsyncPQExecutor):
                 asyncio.run_coroutine_threadsafe(self._worker(), self.loop)
             )
         self._closed = False
+        self._force_shutdown = False
         self._shutdown_task: asyncio.Task[None] | None = None
 
     async def _worker(self):
@@ -188,14 +198,21 @@ class AsyncPQThreadPoolExecutor(AsyncPQExecutor):
                 break
 
             _, _, fn, args, kwargs, done = item
+            job = None
             try:
-                result = await asyncio.to_thread(fn, *args, **kwargs)
+                job = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+                result = await asyncio.shield(job)
                 if not done.done():
                     done.set_result(result)
             except CancelledError:
                 if not done.done():
                     done.cancel()
-                raise
+                # A cancelled job must not stop this worker. A cancellation
+                # of the worker itself must also cancel its shielded job.
+                if self._force_shutdown or (job is not None and not job.cancelled()):
+                    if job is not None:
+                        job.cancel()
+                    raise
             except Exception as e:
                 if not done.done():
                     done.set_exception(e)
