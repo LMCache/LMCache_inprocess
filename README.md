@@ -91,9 +91,10 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 Completed locally: the disk write pool and the contiguous-prefix prefetch
 changes have been combined. Local tests cover failure cleanup and a write
 and prefetch running during backend close. Async prefetch admission is closed
-before shutdown; accepted async and synchronous reads complete first.
+before shutdown; accepted async and synchronous reads complete first. Sync
+batch allocation and submission failures reclaim undelivered buffers.
 
-Not yet verified: sync batch submission failure, crash recovery, other filesystems,
+Not yet verified: sync worker abnormal failures, crash recovery, other filesystems,
 non-CPU backend ownership and real vLLM/GPU execution. This candidate has not
 been submitted. The [combination plan](docs/pr35-disk-combination-plan.md) and
 individual plans record the validation and remaining limitations.

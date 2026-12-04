@@ -373,3 +373,90 @@ def test_sync_read_thread_cannot_close_its_own_backend(tmp_path, batch):
             cpu.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["allocate", "submit"])
+@pytest.mark.parametrize("failed_index", [0, 1])
+def test_sync_batch_prepare_failure_reclaims_allocations(tmp_path, stage, failed_index):
+    async def run():
+        config = create_test_config(str(tmp_path))
+        cpu = LocalCPUBackend(
+            config, memory_allocator=AdHocMemoryAllocator(device="cpu")
+        )
+        disk = LocalDiskBackend(
+            config, asyncio.get_running_loop(), cpu, dst_device="cpu"
+        )
+        keys = [create_test_key(930), create_test_key(931)]
+        shape = torch.Size([2, 4, 1, 1])
+        payload = bytes([6]) * (shape.numel() * 2)
+        for key in keys:
+            with open(disk._key_to_path(key), "wb") as stream:
+                stream.write(payload)
+            disk.insert_key(
+                key,
+                size=len(payload),
+                shape=shape,
+                dtype=torch.bfloat16,
+                fmt=MemoryFormat.KV_T2D,
+            )
+        entered, release, failed = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        allocated, alloc_count, submit_count = [], 0, 0
+        original_allocate, original_submit = cpu.allocate, disk._read_thread_pool.submit
+        original_read = disk.read_file
+
+        def allocate(*args, **kwargs):
+            nonlocal alloc_count
+            index = alloc_count
+            alloc_count += 1
+            if stage == "allocate" and index == failed_index:
+                failed.set()
+                raise RuntimeError("injected allocate failure")
+            obj = original_allocate(*args, **kwargs)
+            obj.ref_count_up()  # Independent holder.
+            allocated.append(obj)
+            return obj
+
+        def read(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("read gate")
+            return original_read(*args)
+
+        def submit(*args, **kwargs):
+            nonlocal submit_count
+            index = submit_count
+            submit_count += 1
+            if stage == "submit" and index == failed_index:
+                if index:
+                    assert entered.wait(5)
+                failed.set()
+                raise RuntimeError("injected submit failure")
+            return original_submit(*args, **kwargs)
+
+        cpu.allocate = allocate
+        disk.read_file = read
+        disk._read_thread_pool.submit = submit
+        task = asyncio.create_task(asyncio.to_thread(disk.batched_get_blocking, keys))
+        try:
+            assert await asyncio.to_thread(failed.wait, 5)
+            if stage == "submit" and failed_index:
+                assert not task.done()
+                assert allocated[0].get_ref_count() == 2
+            release.set()
+            with pytest.raises(RuntimeError, match=f"injected {stage}"):
+                await asyncio.wait_for(task, 5)
+            assert all(obj.get_ref_count() == 1 for obj in allocated)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.to_thread(disk.close)
+            for obj in allocated:
+                while obj.get_ref_count():
+                    obj.ref_count_down()
+            cpu.close()
+
+    asyncio.run(run())

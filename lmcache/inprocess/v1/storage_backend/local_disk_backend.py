@@ -720,16 +720,29 @@ class LocalDiskBackend(StorageBackendInterface):
         with self.disk_lock:
             metas = [self.dict.get(key) for key in keys]
 
-        # --- 2. Pre-allocate staging buffers (sequential) -----------------
-        memory_objs = [
-            self.local_cpu_backend.allocate(m.shape, m.dtype, m.fmt)
-            if m is not None
-            else None
-            for m in metas
-        ]
+        def release(memory_obj):
+            if memory_obj is None:
+                return
+            try:
+                memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk read buffer", exc_info=True)
 
-        # --- 3. Concurrent file reads via thread pool ---------------------
-        paths = [m.path if m is not None else None for m in metas]
+        # Record each successful allocation so a later failure can roll back.
+        memory_objs: List[Optional[MemoryObj]] = []
+        try:
+            for meta in metas:
+                memory_objs.append(
+                    self.local_cpu_backend.allocate(meta.shape, meta.dtype, meta.fmt)
+                    if meta is not None
+                    else None
+                )
+        except BaseException:
+            for memory_obj in memory_objs:
+                release(memory_obj)
+            raise
+
+        paths = [meta.path if meta is not None else None for meta in metas]
 
         def read_chunk(key, path, memory_obj):
             self._sync_read_worker_context.active = True
@@ -738,16 +751,44 @@ class LocalDiskBackend(StorageBackendInterface):
             finally:
                 self._sync_read_worker_context.active = False
 
-        results: List[Optional[MemoryObj]] = list(
-            self._read_thread_pool.map(read_chunk, keys, paths, memory_objs)
-        )
+        futures = []
+        error: Optional[BaseException] = None
+        try:
+            for key, path, memory_obj in zip(keys, paths, memory_objs, strict=True):
+                futures.append(
+                    self._read_thread_pool.submit(read_chunk, key, path, memory_obj)
+                )
+        except BaseException as exc:
+            error = exc
 
-        # --- 4. Update cache policy for successful loads ------------------
-        with self.disk_lock:
-            for key, mem_obj in zip(keys, results, strict=True):
-                if mem_obj is not None and key in self.dict:
-                    self.cache_policy.update_on_hit(key, self.dict)
+        results: List[Optional[MemoryObj]] = []
+        for index, future in enumerate(futures):
+            try:
+                results.append(future.result())
+            except BaseException as exc:
+                if future.cancelled():
+                    release(memory_objs[index])
+                results.append(None)
+                if error is None:
+                    error = exc
 
+        if error is not None:
+            # All submitted work has stopped before any successful buffer is freed.
+            for memory_obj in results:
+                release(memory_obj)
+            for memory_obj in memory_objs[len(futures) :]:
+                release(memory_obj)
+            raise error
+
+        try:
+            with self.disk_lock:
+                for key, memory_obj in zip(keys, results, strict=True):
+                    if memory_obj is not None and key in self.dict:
+                        self.cache_policy.update_on_hit(key, self.dict)
+        except BaseException:
+            for memory_obj in results:
+                release(memory_obj)
+            raise
         return results
 
     def _load_chunk_into_memory(
