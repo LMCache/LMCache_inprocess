@@ -2,15 +2,27 @@
 
 ## Local PR #35 integration status
 
+### Failed retrieve transfer ownership
+
+When broadcast or GPU-copy setup raises after claiming prefetch buffers, the
+engine synchronizes the current device before releasing its references and
+owned pins. If synchronization fails, it retains the buffers for a later
+retry and refuses to close the allocator while they remain unsafe to release.
+Seven controlled cases and 409 combined WSL tests passed; the disk suite
+emitted 23 asyncio worker teardown warnings. Ruff, Python compilation,
+source/wheel builds and package checks passed. Synchronization was stubbed in
+the fault tests: actual GPU errors, device-context selection and multi-device
+behavior still need validation.
+
 ### Upstream PR #26 comparison
 
 The upstream one-release PR remains open and overlaps this branch. Its five
 own tests passed in an isolated local checkout, but additional controlled
 tests reproduced an ownership leak on GPU-copy exceptions and removal of a
-separate request's pin. The integration copy already tracks CPU pin ownership
-but also reproduces the copy-exception leak. Details and test limitations are
-recorded in [the comparison](docs/pr26-prefetch-comparison.md); actual GPU
-error synchronization remains unverified and unresolved.
+separate request's pin. The integration copy tracks CPU pin ownership and now
+has controlled tests for transfer-exception recovery. Details and limitations
+are in [the comparison](docs/pr26-prefetch-comparison.md); actual GPU error
+synchronization remains unverified.
 
 ### Concurrent disk usage accounting
 
@@ -74,8 +86,8 @@ GPU copying begins, its returned references and owned pins are released and
 the preload drain is notified. Four real CPU-object cases and 375 combined WSL
 regressions passed; the disk suite emitted 23 asyncio worker teardown warnings.
 Ruff, Python compilation, source/wheel builds and package checks passed.
-Failures after device copying begins require separate synchronization and
-cleanup analysis; real vLLM/GPU execution remains unverified.
+Failures after device copying begins are addressed above for controlled tests;
+real vLLM/GPU execution remains unverified.
 
 ### HBM availability during scheduling
 

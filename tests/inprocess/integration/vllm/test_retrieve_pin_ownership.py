@@ -918,6 +918,106 @@ def test_async_retrieve_releases_prefetch_when_token_processing_fails(
         assert backend.unpin(key)
 
 
+@pytest.mark.parametrize("owns_pin", [False, True])
+@pytest.mark.parametrize("synchronize_later", [False, True])
+def test_copy_failure_releases_only_after_device_synchronization(
+    cache_case, monkeypatch, owns_pin, synchronize_later
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)  # Another request's pin.
+        if owns_pin:
+            assert backend.pin(key)
+    objs = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objs, strict=True)))
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(
+        future, PREFETCH_PIN_OWNERSHIP_ATTR, dict.fromkeys(cache_case.keys, owns_pin)
+    )
+    sync = MagicMock(
+        side_effect=[RuntimeError("device busy"), None] if synchronize_later else None
+    )
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", sync)
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+
+    with pytest.raises(RuntimeError, match="copy failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    if synchronize_later:
+        _assert_counts(cache_case.memory_objs, [2 if owns_pin else 1] * 3, refs=2)
+        assert len(engine._failed_transfers) == 1
+    else:
+        _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    engine.lookup_unpin("A")
+    engine.lookup_unpin("A")
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    assert not engine._failed_transfers
+    assert sync.call_count == (2 if synchronize_later else 1)
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+
+
+def test_broadcast_failure_releases_prefetch_after_sync(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine.save_only_first_rank = True
+    engine.broadcast_stream = MagicMock()
+    monkeypatch.setattr(
+        cache_engine_module.torch_dev, "stream", lambda _: nullcontext()
+    )
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", MagicMock())
+    monkeypatch.setattr(
+        engine,
+        "_broadcast_or_receive_memory_objs",
+        MagicMock(side_effect=RuntimeError("broadcast failed")),
+    )
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    objs = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objs, strict=True)))
+    with pytest.raises(RuntimeError, match="broadcast failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    cache_case.connector.batched_to_gpu.assert_not_called()
+
+
+def test_sync_copy_failure_keeps_lookup_pins_until_unpin(cache_case, monkeypatch):
+    engine = cache_case.engine
+    assert engine.lookup(cache_case.tokens, lookup_id="A", pin=True) == len(
+        cache_case.tokens
+    )
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", MagicMock())
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+    with pytest.raises(RuntimeError, match="copy failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    engine.lookup_unpin("A")
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_engine_does_not_close_allocator_when_failed_transfer_cannot_sync(
+    cache_case, monkeypatch
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    objs = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objs, strict=True)))
+    synchronize = MagicMock(side_effect=RuntimeError("device unavailable"))
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", synchronize)
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+    with pytest.raises(RuntimeError, match="copy failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    with pytest.raises(RuntimeError, match="Cannot close engine"):
+        engine.close()
+    _assert_counts(cache_case.memory_objs, [1, 1, 1], refs=2)
+    assert len(engine._failed_transfers) == 1
+    synchronize.side_effect = None
+    engine.lookup_unpin("A")
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
 @pytest.mark.parametrize("received_pins", [0, 1])
 def test_passive_retrieve_keeps_received_object_cleanup(
     cache_case: _CacheCase,

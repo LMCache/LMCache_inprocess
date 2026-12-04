@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 import asyncio
 import gc
 import multiprocessing
+import threading
 import time
 
 # Third Party
@@ -135,6 +136,8 @@ class LMCacheEngine:
         # Typed as List[MemoryObj] (the supertype) so the list can be
         # passed directly to batched_to_gpu without an invariance cast.
         self._leader_gpu_substitute_objs: List[MemoryObj] = []
+        self._failed_transfer_lock = threading.Lock()
+        self._failed_transfers: list[tuple[list, dict, bool, list]] = []
 
         self.enable_controller = config.enable_controller
 
@@ -957,72 +960,88 @@ class LMCacheEngine:
                         **kwargs,
                     )
 
-        if self.save_only_first_rank:
-            with retrieve_stats.profile_broadcast():
-                with torch_dev.stream(self.broadcast_stream):
-                    self._broadcast_or_receive_memory_objs(
-                        reordered_chunks,
-                        ret_mask,
-                    )
-
-                # if self.gpu_connector has load_stream, self.broadcast_stream is equals
-                # to self.gpu_connector.load_stream, the broadcast and to_gpu operation
-                # will execute sequentially within the stream.
-                # if self.gpu_connector does not have load_stream, self.broadcast_stream
-                # is created by torch_dev.Stream(), we need to synchronize broadcast
-                # operation, and then process to_cpu operation.
-                if not hasattr(self.gpu_connector, "load_stream"):
-                    self.broadcast_stream.synchronize()
-
-        # NOTE(Jiayi): memory_obj doesn't have to be a pinned
-        # cpu tensor for the sake of performance.
-        # For example, disk->gpu is faster than disk->cpu->gpu.
-        # RDMA is another example.
-        if len(reordered_chunks) > 0:
-            with retrieve_stats.profile_to_gpu():
-                _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
-                # When save_only_first_rank is enabled, the leader rank's
-                # memory_objs from L1 are CPU-resident. The broadcast above
-                # already created GPU-resident copies on the leader to use as
-                # the NCCL send buffer. Substitute those here so this kernel
-                # reads from HBM rather than re-reading the same L1 bytes
-                # over PCIe via zero-copy mapped pinned memory. Without this
-                # swap, batched_to_gpu on the leader takes ~9 ms (PCIe-bound)
-                # while passive ranks take ~0.5 ms (HBM-bound) — a structural
-                # asymmetry on the critical path of every retrieve.
-                if self.save_only_first_rank and self.metadata.is_first_rank():
-                    if len(self._leader_gpu_substitute_objs) == len(memory_objs):
-                        memory_objs_for_togpu = self._leader_gpu_substitute_objs
-                    else:
-                        # Substitute list should always match memory_objs after
-                        # _broadcast_or_receive_memory_objs has run on the
-                        # leader.  A mismatch indicates a bug or stale state;
-                        # fall back to the CPU L1 source so retrieval is still
-                        # correct, but warn so the issue is visible.
-                        logger.warning(
-                            "Leader rank: GPU substitute count (%d) does not "
-                            "match memory_objs count (%d); falling back to "
-                            "CPU L1 source for batched_to_gpu (PCIe-bound, "
-                            "~9 ms slower).",
-                            len(self._leader_gpu_substitute_objs),
-                            len(memory_objs),
+        try:
+            if self.save_only_first_rank:
+                with retrieve_stats.profile_broadcast():
+                    with torch_dev.stream(self.broadcast_stream):
+                        self._broadcast_or_receive_memory_objs(
+                            reordered_chunks,
+                            ret_mask,
                         )
-                        memory_objs_for_togpu = list(memory_objs)
-                else:
-                    memory_objs_for_togpu = list(memory_objs)
-                try:
-                    self.gpu_connector.batched_to_gpu(
-                        memory_objs_for_togpu, list(starts), list(ends), **kwargs
-                    )
-                finally:
-                    # Release GPU substitute references so the temporary
-                    # buffers can be freed; original memory_objs in
-                    # reordered_chunks are still tracked for the cleanup
-                    # loop below. Done in `finally` so a raise from
-                    # batched_to_gpu (e.g. CUDA OOM) does not leave the
-                    # references dangling on this long-lived engine.
+
+                    # A connector load stream orders broadcast and load. A
+                    # separate broadcast stream must be synchronized first.
+                    if not hasattr(self.gpu_connector, "load_stream"):
+                        self.broadcast_stream.synchronize()
+
+            # NOTE(Jiayi): memory_obj doesn't have to be a pinned
+            # cpu tensor for the sake of performance.
+            # For example, disk->gpu is faster than disk->cpu->gpu.
+            # RDMA is another example.
+            if len(reordered_chunks) > 0:
+                with retrieve_stats.profile_to_gpu():
+                    _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
+                    # When save_only_first_rank is enabled, the leader rank's
+                    # memory_objs from L1 are CPU-resident. The broadcast above
+                    # already created GPU-resident copies on the leader to use as
+                    # the NCCL send buffer. Substitute those here so this kernel
+                    # reads from HBM rather than re-reading the same L1 bytes
+                    # over PCIe via zero-copy mapped pinned memory. Without this
+                    # swap, batched_to_gpu on the leader takes ~9 ms (PCIe-bound)
+                    # while passive ranks take ~0.5 ms (HBM-bound) — a structural
+                    # asymmetry on the critical path of every retrieve.
                     if self.save_only_first_rank and self.metadata.is_first_rank():
-                        self._leader_gpu_substitute_objs = []
+                        if len(self._leader_gpu_substitute_objs) == len(memory_objs):
+                            memory_objs_for_togpu = self._leader_gpu_substitute_objs
+                        else:
+                            # Substitute list should always match memory_objs after
+                            # _broadcast_or_receive_memory_objs has run on the
+                            # leader.  A mismatch indicates a bug or stale state;
+                            # fall back to the CPU L1 source so retrieval is still
+                            # correct, but warn so the issue is visible.
+                            logger.warning(
+                                "Leader rank: GPU substitute count (%d) does not "
+                                "match memory_objs count (%d); falling back to "
+                                "CPU L1 source for batched_to_gpu (PCIe-bound, "
+                                "~9 ms slower).",
+                                len(self._leader_gpu_substitute_objs),
+                                len(memory_objs),
+                            )
+                            memory_objs_for_togpu = list(memory_objs)
+                    else:
+                        memory_objs_for_togpu = list(memory_objs)
+                    try:
+                        self.gpu_connector.batched_to_gpu(
+                            memory_objs_for_togpu, list(starts), list(ends), **kwargs
+                        )
+                    finally:
+                        # Release GPU substitute references so the temporary
+                        # buffers can be freed; original memory_objs in
+                        # reordered_chunks are still tracked for the cleanup
+                        # loop below. Done in `finally` so a raise from
+                        # batched_to_gpu (e.g. CUDA OOM) does not leave the
+                        # references dangling on this long-lived engine.
+                        if self.save_only_first_rank and self.metadata.is_first_rank():
+                            self._leader_gpu_substitute_objs = []
+
+        except BaseException:
+            keepalive = list(getattr(self, "_leader_gpu_substitute_objs", []))
+            if "memory_objs_for_togpu" in locals():
+                keepalive.extend(memory_objs_for_togpu)
+            if not hasattr(self, "_failed_transfer_lock"):
+                self._failed_transfer_lock = threading.Lock()
+                self._failed_transfers = []
+            ownership = {
+                key: bool(self.async_loading and async_pin_ownership.get(key, True))
+                for key, _obj, _start, _end in reordered_chunks
+            }
+            with self._failed_transfer_lock:
+                self._failed_transfers.append(
+                    (list(reordered_chunks), ownership, self._is_passive(), keepalive)
+                )
+            self._leader_gpu_substitute_objs = []
+            self._reclaim_failed_transfers()
+            raise
 
         # TODO(Jiayi): Remove the following for loop with batched operations
         # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
@@ -1492,6 +1511,50 @@ class LMCacheEngine:
             self.storage_manager.loop,
         )
 
+    def _synchronize_failed_transfer(self) -> None:
+        """Wait for device work before releasing sources from a failed copy."""
+        if torch_device_type == "cpu":
+            return
+        synchronize = getattr(torch_dev, "synchronize", None)
+        if not callable(synchronize):
+            raise RuntimeError("Device does not expose a synchronization operation")
+        synchronize()
+
+    def _reclaim_failed_transfers(self) -> bool:
+        """Release quarantined transfers only after device synchronization."""
+        if not getattr(self, "_failed_transfers", None):
+            return True
+        with self._failed_transfer_lock:
+            if not self._failed_transfers:
+                return True
+            try:
+                self._synchronize_failed_transfer()
+            except BaseException:
+                logger.warning("Cannot yet synchronize failed retrieval", exc_info=True)
+                return False
+            pending = self._failed_transfers
+            for chunks, ownership, passive, _keepalive in pending:
+                for key, obj, _, _ in chunks:
+                    try:
+                        if (passive or ownership.get(key, False)) and obj.is_pinned:
+                            obj.unpin()
+                    except Exception:
+                        logger.warning(
+                            "Failed to unpin failed retrieval", exc_info=True
+                        )
+                    try:
+                        obj.ref_count_down()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release failed retrieval", exc_info=True
+                        )
+            self._failed_transfers = []
+        try:
+            self._drain_after_host_return()
+        except Exception:
+            logger.warning("Failed to resume prefetch drain", exc_info=True)
+        return True
+
     def _drain_after_host_return(self) -> None:
         """Look at net free once after a prefetch body returns to the pool.
 
@@ -1685,6 +1748,7 @@ class LMCacheEngine:
 
     @_lmcache_nvtx_annotate
     def lookup_unpin(self, lookup_id: str) -> None:
+        self._reclaim_failed_transfers()
         if lookup_id in self.lookup_pins:
             assert self.storage_manager is not None
             for location, keys in self.lookup_pins.pop(lookup_id).items():
@@ -1754,6 +1818,11 @@ class LMCacheEngine:
     def close(self) -> None:
         """Close the cache engine and free all the resources"""
         logger.info("Closing LMCacheEngine...")
+
+        if not self._reclaim_failed_transfers():
+            raise RuntimeError(
+                "Cannot close engine while failed device transfers are active"
+            )
 
         if self.hidden_state_store is not None:
             try:
