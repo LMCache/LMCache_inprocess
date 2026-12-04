@@ -173,7 +173,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 
 - Completed: split lookup and prefetch ownership handling, bounded cancellation
   tracking, cleanup acknowledgements and retry of failed resource releases.
-  A batch skipped for missing attention metadata releases all its prefetches.
+  A batch skipped for missing attention metadata releases all its prefetches. A
+  concurrent cancellation at DONE publication releases each owned result once.
   Split lookup responses are counted once per configured worker; the scheduler
   and workers must use compatible versions that include worker identity. Legacy
   responses with worker identity are also deduplicated.
