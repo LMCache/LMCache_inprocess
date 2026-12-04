@@ -38,9 +38,9 @@ def test_preload_and_store_use_their_allocator_alignment(split, source):
         return SimpleNamespace(
             pin_allocator=SimpleNamespace(
                 address_manager=SimpleNamespace(
-                    compute_aligned_size=lambda size: (size + align - 1)
-                    // align
-                    * align
+                    compute_aligned_size=lambda size: (
+                        (size + align - 1) // align * align
+                    )
                 )
             )
         )
