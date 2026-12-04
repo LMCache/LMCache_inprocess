@@ -226,3 +226,9 @@ PD receiver 使用 `remove_after_retrieve`，其清理路径与普通读取的�
 先前引擎配置测试人工放入完成事件，不能证明新配置与查询、预取、回调连通。以真实构造的实验配置引擎、实际 StorageManager 查询/聚合方法、LocalCPUBackend 和独立事件循环线程执行旧协议 lookup/prefetch，等待真实完成事件后连续两次 retrieve，并通过 lookup_unpin 和 close 核对 pin、引用及后台状态。仅 GPU 复制和服务端发送使用替身；不声称真实 vLLM/GPU、完整 StorageManager 初始化或多进程。运行关联回归、Ruff、编译构建并本地提交；分层查询实际链另行覆盖。
 
 结果：真实配置引擎通过 StorageManager 的实际旧协议 CPU lookup/prefetch 和独立事件循环产生完成事件及一次正确长度响应；连续两次读取后正常 unpin 和 close，真实 CPU 对象 pin/引用恢复。关联回归 193 项通过；StorageManager 部分构造，GPU、服务端响应及关闭为替身，真实 vLLM/GPU、多进程及分层链仍待验证。
+
+## 实验配置的分层 CPU 查询链验证计划
+
+以实际配置启用租约和分层查询，使用真实引擎入口、StorageManager 查询与自动队列 drain、LocalCPUBackend 和独立事件循环，等待同一 epoch 的 lookup/reading/preloaded 响应及完成事件，随后连续两次读取、按 epoch 清理和关闭；检查两个读取与 pin/引用。StorageManager 仅构造必要状态，未知 CPU 容量路径以受控替身模拟，GPU 和响应发送为替身；不声称真实调度器、GPU 或跨进程验证。运行关联回归、编译构建、README 和本地提交。
+
+结果：实验配置的实际引擎与 CPU 后端，经独立事件循环自动 drain 后产生同一代次的 lookup、reading、preloaded 响应；完成事件被连续读取两次，按代次 unpin 和 close 后 CPU 对象引用及 pin 恢复。关联回归 194 项通过。StorageManager 部分构造并模拟未知容量，GPU、响应和关闭为替身，真实 vLLM/GPU、多进程及磁盘/PD 仍未验证。

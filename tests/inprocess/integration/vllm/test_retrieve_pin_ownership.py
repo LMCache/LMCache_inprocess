@@ -3206,3 +3206,75 @@ def test_configured_repeat_retrieval_with_real_legacy_cpu_prefetch(
         manager.loop.call_soon_threadsafe(manager.loop.stop)
         thread.join(5)
         manager.loop.close()
+
+
+def test_configured_repeat_retrieval_with_real_split_cpu_prefetch(
+    cache_case, monkeypatch
+):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.split_metadata_lookup = True
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    manager = original.storage_manager
+    engine.storage_manager = manager
+    manager.config = config
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager._tier_drain_task = None
+    manager._tier_drain_again = False
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.loop = asyncio.new_event_loop()
+    monkeypatch.setattr(manager, "_aligned_chunk_bytes", lambda: None)
+    monkeypatch.setattr(manager, "close", MagicMock())
+    thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        engine.async_lookup_and_prefetch(
+            "A", tokens=cache_case.tokens, pin=True, epoch=9
+        )
+        for _ in range(500):
+            if engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+                EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.DONE
+        )
+        for _ in range(2):
+            assert engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=9).all()
+        assert cache_case.connector.batched_to_gpu.call_count == 2
+        engine.lookup_unpin("A", epoch=9)
+        _assert_counts(cache_case.memory_objs, [0, 0, 0])
+        engine.close()
+        manager.close.assert_called_once()
+        assert (
+            manager.async_lookup_server.send_response_to_scheduler.call_args_list
+            == [
+                call("A", len(cache_case.tokens), "lookup", 9),
+                call("A", 0, "reading", 9),
+                call("A", len(cache_case.tokens), "preloaded", 9),
+            ]
+        )
+    finally:
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        thread.join(5)
+        manager.loop.close()
