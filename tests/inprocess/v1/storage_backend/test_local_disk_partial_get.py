@@ -41,6 +41,10 @@ class _Mem:
         self.byte_array = bytearray(1)
         self.pins = 0
 
+    @property
+    def is_pinned(self) -> bool:
+        return self.pins > 0
+
     def pin(self) -> None:
         self.pins += 1
 
@@ -220,7 +224,7 @@ def test_missing_key_returns_prepared_prefix(missing_first) -> None:
             memory.ref_count_down()
 
 
-@pytest.mark.parametrize("failure", ["allocate", "policy"])
+@pytest.mark.parametrize("failure", ["allocate", "policy", "dtype", "shape"])
 def test_preparation_failure_releases_owned_buffers_and_io_pins(failure):
     first, second = _key(1), _key(2)
     metas = {first: _meta("a"), second: _meta("b")}
@@ -242,13 +246,21 @@ def test_preparation_failure_releases_owned_buffers_and_io_pins(failure):
                 return original(*args, **kwargs)
 
             backend.local_cpu_backend.allocate = allocate
-        else:
+        elif failure == "policy":
 
             def fail_policy(*_args):
                 raise RuntimeError("injected preparation failure")
 
             backend.cache_policy.update_on_hit = fail_policy
-        with pytest.raises(RuntimeError, match="injected preparation failure"):
+        else:
+            setattr(metas[second], failure, None)
+        error = ValueError if failure in ("dtype", "shape") else RuntimeError
+        message = (
+            "Disk metadata lacks"
+            if error is ValueError
+            else "injected preparation failure"
+        )
+        with pytest.raises(error, match=message):
             asyncio.run(backend.batched_get_non_blocking("lookup", [first, second]))
         assert worker.calls == []
         assert memory.get_ref_count() == 1 and memory.metadata.pin_count == 1

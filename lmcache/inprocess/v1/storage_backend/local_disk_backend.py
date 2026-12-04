@@ -973,8 +973,10 @@ class LocalDiskBackend(StorageBackendInterface):
                         dtype = meta.dtype
                         shape = meta.shape
                         fmt = meta.fmt
-                        assert dtype is not None
-                        assert shape is not None
+                        if dtype is None or shape is None:
+                            raise ValueError(
+                                f"Disk metadata lacks shape or dtype for {key}"
+                            )
                         memory_obj = self.local_cpu_backend.allocate(
                             shape, dtype, fmt, busy_loop=False, purpose="preload"
                         )
@@ -1191,7 +1193,8 @@ class LocalDiskBackend(StorageBackendInterface):
 
         try:
             kv_chunk = memory_obj.tensor
-            assert kv_chunk is not None
+            if kv_chunk is None:
+                raise ValueError(f"Cannot save disk key {key} without a tensor")
             buffer = memory_obj.byte_array
             path = self._key_to_path(key)
             size = len(buffer)

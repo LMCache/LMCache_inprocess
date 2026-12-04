@@ -191,6 +191,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   pin rollbacks and failed disk prefetch buffer releases use the same retry
   mechanism, including preparation failures and cancelled reads. Failed disk
   write reference releases are retried after capacity and task rollback.
+  Missing disk metadata and write tensors use explicit runtime validation,
+  including when Python optimization disables assertions.
   When a later tier fails to start, failed CPU result reference releases are
   retained for retry without releasing another request's pin; the
   shared CPU allocator closes after dependent backends. Empty layerwise

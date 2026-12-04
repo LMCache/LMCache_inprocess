@@ -1245,6 +1245,33 @@ def test_failed_write_drops_ref_and_put_task(patch_review_method) -> None:
     memory_obj.ref_count_down.assert_called_once_with()
 
 
+def test_missing_tensor_rolls_back_disk_put(patch_review_method, caplog):
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.current_cache_size = 4096
+    key = _create_key(998)
+    memory_obj = _save_memory_obj(4096)
+    memory_obj.tensor = None
+    assert worker.try_insert_put_task(key)
+    try:
+        worker.submit_put(
+            backend.async_save_bytes_to_disk, key=key, memory_obj=memory_obj
+        )
+        _wait_until(lambda: worker.put_tasks == set())
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+    assert key not in backend.dict
+    assert backend.current_cache_size == backend.usage == 0
+    assert not list(Path(backend.path).iterdir())
+    assert "without a tensor" in caplog.text
+    memory_obj.ref_count_down.assert_called_once_with()
+
+
 def test_submit_failure_keeps_failed_reference_for_retry(patch_review_method):
     key = _create_key(800)
     backend = _create_backend(

@@ -50,7 +50,7 @@
 | 40 | nit | Trivial single-use helpers | 已移除邮件点名的调度桥接助手与单次调用的 `forget_preempt`；请求结束测试覆盖幂等清理与保留其他请求 |
 | 41 | minor | Reaches into private members of other classes and packages | 引擎已改用 `notify_host_memory_returned`；CPU 后端仍读取上游地址管理器的私有 `_explicit_list` 和 `_lock`。缺少任一项时返回未知并回退普通分配，但没有消除对私有接口的依赖；需要上游公开空闲区间接口或其他可靠方案。其他私有访问仍需逐项核实 |
 | 42 | minor | Duplicated alignment helpers and imports inside functions | 统一保存与预取 chunk 对齐计划；其他导入仍需逐项核实 |
-| 43 | minor | Stringly-typed protocol and weak typing on new APIs | 异步响应 kind 类型与消息兼容计划；其他接口仍需逐项核实 |
+| 43 | minor | Stringly-typed protocol and weak typing on new APIs | 用途、响应 kind 和查询阶段已有明确类型；邮件点名的 serializer 和缺失磁盘 key 使用显式处理，磁盘预取缺失 shape/dtype 与写入缺失 tensor 也改为运行时校验，优化模式回归通过。其他接口仍需逐项核实 |
 | 44 | nit | Benchmark changelog prepended to package README | README 已删除逐次工作流水，保留简短完成与未完成状态；历史可在 Git 记录中查看 |
 
 ## 当前交付缺口（核对时点：2026-12-05）
