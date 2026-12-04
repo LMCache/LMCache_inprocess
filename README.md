@@ -137,6 +137,11 @@ budget, and two unused prefix helpers were removed. The upstream disk
 `write_back` parameter remains for compatibility. Related regression: 134
 tests passed; allocator private free-list access remains unresolved.
 
+Split lookup now skips backend contains when an earlier GET for the same ID is
+already reading. A second check still releases pins if reading starts during
+contains. The related ownership and tier regression passed 127 tests with
+controlled backends; real multi-process and device behavior is unverified.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

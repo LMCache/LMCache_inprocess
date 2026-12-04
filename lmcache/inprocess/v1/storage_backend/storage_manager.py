@@ -957,6 +957,11 @@ class StorageManager:
             if split and self._abort_matches(lookup_id, epoch):
                 self._consume_tier_abort(lookup_id, epoch)
                 return
+            if split:
+                with self._tier_state_lock:
+                    if self.tier_queue.is_reading(lookup_id):
+                        self._send_tier_ack(lookup_id, 0, "lookup", epoch)
+                        return
             defer = self._split_metadata_lookup_enabled()
             for backend_name, backend in self.get_active_storage_backends(
                 search_range=search_range

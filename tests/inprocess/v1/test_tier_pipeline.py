@@ -294,10 +294,12 @@ class _Backend:
     def __init__(self, hits: int):
         self.hits = hits
         self.gets = 0
+        self.contains_calls = 0
         self.unpinned: list = []
 
     async def batched_async_contains(self, lookup_id, keys, pin):
         del lookup_id, pin
+        self.contains_calls += 1
         return self.hits if self.hits <= len(keys) else len(keys)
 
     def unpin(self, key):
@@ -724,7 +726,7 @@ def test_detach_restores_schedule_after_the_last_impl():
 
 
 @pytest.mark.parametrize("pin", [False, True])
-def test_lookup_while_reading_unpins_and_acks_miss(pin):
+def test_lookup_while_reading_skips_contains_and_acks_miss(pin):
     backend = _Backend(1)
     manager = _manager(True, backend)
     old_key = object()
@@ -745,8 +747,40 @@ def test_lookup_while_reading_unpins_and_acks_miss(pin):
         )
     )
     assert backend.gets == 0
-    assert backend.unpinned == ([new_key] if pin else [])
+    assert backend.contains_calls == 0
+    assert backend.unpinned == []
     assert manager.tier_queue.is_reading("r") is True
+    assert manager.async_lookup_server.responses == [("r", 0, "lookup")]
+    assert manager.async_lookup_server.epochs == [2]
+
+
+def test_lookup_racing_with_start_of_reading_releases_new_pin():
+    backend = _Backend(1)
+    manager = _manager(True, backend)
+    old = TierLoad(
+        num_chunks=1,
+        tiers=[(backend, [object()], 1, [0, 4])],
+        cum_chunk_lengths_total=[0, 4],
+        tier_expected_chunks=[1],
+        keys_per_chunk=1,
+        epoch=1,
+    )
+    manager.tier_queue.note_lookup("r", 4, old)
+    new_key = object()
+
+    async def contains(_lookup_id, _keys, _pin):
+        with manager._tier_state_lock:
+            assert manager.tier_queue.take_next_fitting(lambda _job: True) is not None
+        return 1
+
+    backend.batched_async_contains = contains
+    asyncio.run(
+        manager.async_lookup_and_prefetch(
+            "r", keys=[new_key], cum_chunk_lengths=[0, 4], epoch=2, pin=True
+        )
+    )
+    assert backend.unpinned == [new_key]
+    assert manager.tier_queue.is_reading("r")
     assert manager.async_lookup_server.responses == [("r", 0, "lookup")]
     assert manager.async_lookup_server.epochs == [2]
 
