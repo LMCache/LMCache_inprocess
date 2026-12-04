@@ -2,6 +2,16 @@
 
 ## Local PR #35 integration status
 
+### Failed async retrieve preparation
+
+If token processing fails after an async prefetch future is claimed but before
+GPU copying begins, its returned references and owned pins are released and
+the preload drain is notified. Four real CPU-object cases and 375 combined WSL
+regressions passed; the disk suite emitted 23 asyncio worker teardown warnings.
+Ruff, Python compilation, source/wheel builds and package checks passed.
+Failures after device copying begins require separate synchronization and
+cleanup analysis; real vLLM/GPU execution remains unverified.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

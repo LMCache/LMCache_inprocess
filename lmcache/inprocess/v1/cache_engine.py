@@ -1831,21 +1831,43 @@ class LMCacheEngine:
 
         # TODO(Jiayi): hashing inside `process_tokens` can be skipped.
         used_keys: set[CacheEngineKey] = set()
-        for start, end, key in self.token_database.process_tokens(
-            tokens=tokens,
-            mask=mask,
-            request_configs=request_configs,
-        ):
-            assert isinstance(key, CacheEngineKey)
-            memory_obj = memory_obj_map.get(key)
-            if memory_obj is None:
-                # returned chunks are expected to be contiguous.
-                # break at the first missing chunk.
-                break
-            chunks.append((key, memory_obj, start, end))
-            tot_kv_size += memory_obj.get_size()
-            ret_mask[start:end] = True
-            used_keys.add(key)
+        try:
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens,
+                mask=mask,
+                request_configs=request_configs,
+            ):
+                assert isinstance(key, CacheEngineKey)
+                memory_obj = memory_obj_map.get(key)
+                if memory_obj is None:
+                    # returned chunks are expected to be contiguous.
+                    # break at the first missing chunk.
+                    break
+                chunks.append((key, memory_obj, start, end))
+                tot_kv_size += memory_obj.get_size()
+                ret_mask[start:end] = True
+                used_keys.add(key)
+        except BaseException:
+            # The event has already been taken and no GPU copy has begun.
+            # Return every result, including chunks not yet visited.
+            for tier in keyed_memory_objs:
+                for key, mem_obj in tier:
+                    try:
+                        if prefetch_owns_pin(future, key) and mem_obj.is_pinned:
+                            mem_obj.unpin()
+                    except Exception:
+                        logger.warning("Failed to release prefetch pin", exc_info=True)
+                    try:
+                        mem_obj.ref_count_down()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release prefetch reference", exc_info=True
+                        )
+            try:
+                self._drain_after_host_return()
+            except Exception:
+                logger.warning("Failed to resume prefetch drain", exc_info=True)
+            raise
 
         # NOTE: free the memory objects that are not hit.
         for key, mem_obj in memory_obj_map.items():

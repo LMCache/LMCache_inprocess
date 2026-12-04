@@ -858,6 +858,46 @@ def test_async_retrieve_twice_consumes_prefetch_only_once(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+@pytest.mark.parametrize("owns_pin", [False, True])
+@pytest.mark.parametrize("after_first", [False, True])
+def test_async_retrieve_releases_prefetch_when_token_processing_fails(
+    cache_case, monkeypatch, owns_pin, after_first
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)  # A different request's pin.
+        if owns_pin:
+            assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(
+        future, PREFETCH_PIN_OWNERSHIP_ATTR, dict.fromkeys(cache_case.keys, owns_pin)
+    )
+    original_chunks = list(
+        engine.token_database.process_tokens(tokens=cache_case.tokens)
+    )
+
+    def fail_processing(**_kwargs):
+        if after_first:
+            yield original_chunks[0]
+        raise RuntimeError("injected token processing failure")
+
+    monkeypatch.setattr(engine.token_database, "process_tokens", fail_processing)
+    drain = MagicMock()
+    monkeypatch.setattr(engine, "_drain_after_host_return", drain)
+    with pytest.raises(RuntimeError, match="injected token processing failure"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    cache_case.connector.batched_to_gpu.assert_not_called()
+    drain.assert_called_once()
+    engine.cleanup_memory_objs("A")
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+
+
 @pytest.mark.parametrize("received_pins", [0, 1])
 def test_passive_retrieve_keeps_received_object_cleanup(
     cache_case: _CacheCase,
