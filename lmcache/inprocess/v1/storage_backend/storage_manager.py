@@ -690,6 +690,24 @@ class StorageManager:
         task.add_done_callback(release_if_unstarted)
         return task
 
+    def _release_unclaimed_prefetch(self, done, owns_pin):
+        try:
+            objects = done.result()
+        except (Exception, asyncio.CancelledError):
+            return
+        for obj in objects or ():
+            if obj is None:
+                continue
+            try:
+                if owns_pin and obj.is_pinned:
+                    obj.unpin()
+            except Exception:
+                logger.warning("Failed to unpin unclaimed prefetch", exc_info=True)
+            try:
+                obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release unclaimed prefetch", exc_info=True)
+
     async def async_lookup_and_prefetch(
         self,
         lookup_id: str,
@@ -765,78 +783,115 @@ class StorageManager:
         tier_expected_chunks = []
         # we also keep track of the keys for each tier and each chunk
         loading_task_keys: list[list[CacheEngineKey]] = []
-        for backend_name, backend in self.get_active_storage_backends(
-            search_range=search_range
-        ):
-            lookup_lease = None
-            if pin and isinstance(backend, LocalDiskBackend):
-                (
-                    num_hit_keys_raw,
-                    lookup_lease,
-                ) = await backend.batched_async_contains_with_pin_lease(lookup_id, keys)
-            else:
-                num_hit_keys_raw = await backend.batched_async_contains(
-                    lookup_id, keys, pin
-                )
-            # Round down to a whole-chunk boundary. If a backend has only
-            # some of a chunk's per-layer keys (e.g., partial eviction),
-            # we treat the chunk as a miss to keep the chunk-level
-            # invariant required by the prefix-match retrieval pattern.
-            num_hit_chunks = num_hit_keys_raw // keys_per_chunk
-            num_hit_keys = num_hit_chunks * keys_per_chunk
+        loading_task_owns_pin: list[bool] = []
+        try:
+            for backend_name, backend in self.get_active_storage_backends(
+                search_range=search_range
+            ):
+                lookup_lease = None
+                try:
+                    if pin and isinstance(backend, LocalDiskBackend):
+                        (
+                            num_hit_keys_raw,
+                            lookup_lease,
+                        ) = await backend.batched_async_contains_with_pin_lease(
+                            lookup_id, keys
+                        )
+                    else:
+                        num_hit_keys_raw = await backend.batched_async_contains(
+                            lookup_id, keys, pin
+                        )
+                except Exception:
+                    logger.warning(
+                        "Prefetch lookup failed for %s", backend_name, exc_info=True
+                    )
+                    break
+                # Round down to a whole-chunk boundary. If a backend has only
+                # some of a chunk's per-layer keys (e.g., partial eviction),
+                # we treat the chunk as a miss to keep the chunk-level
+                # invariant required by the prefix-match retrieval pattern.
+                num_hit_chunks = num_hit_keys_raw // keys_per_chunk
+                num_hit_keys = num_hit_chunks * keys_per_chunk
 
-            # `pin=True` pins every matching key inside batched_async_contains.
-            # The rounded-off tail (keys[num_hit_keys:num_hit_keys_raw]) is
-            # dropped from backend_keys and never retrieved, so release those
-            # pins here to avoid leaking refcount budget.
-            if pin and num_hit_keys < num_hit_keys_raw:
+                # `pin=True` pins every matching key inside batched_async_contains.
+                # The rounded-off tail (keys[num_hit_keys:num_hit_keys_raw]) is
+                # dropped from backend_keys and never retrieved, so release those
+                # pins here to avoid leaking refcount budget.
+                if pin and num_hit_keys < num_hit_keys_raw:
+                    if lookup_lease is not None:
+                        backend.release_lookup_pin_lease(lookup_lease[num_hit_keys:])
+                        lookup_lease = lookup_lease[:num_hit_keys]
+                    else:
+                        for k in keys[num_hit_keys:num_hit_keys_raw]:
+                            backend.unpin(k)
+
+                if num_hit_chunks == 0:
+                    continue
+
+                num_total_hit_chunks += num_hit_chunks
+                tier_expected_chunks.append(num_hit_chunks)
+
+                backend_keys = keys[:num_hit_keys]
+                spec = {"cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1]}
                 if lookup_lease is not None:
-                    backend.release_lookup_pin_lease(lookup_lease[num_hit_keys:])
-                    lookup_lease = lookup_lease[:num_hit_keys]
+                    spec["lookup_pin_lease"] = lookup_lease
+                    loading_task = self._schedule_disk_prefetch(
+                        backend,
+                        lookup_id,
+                        backend_keys,
+                        spec,
+                        num_hit_chunks,
+                        lookup_lease,
+                    )
                 else:
-                    for k in keys[num_hit_keys:num_hit_keys_raw]:
-                        backend.unpin(k)
-
-            if num_hit_chunks == 0:
-                continue
-
-            num_total_hit_chunks += num_hit_chunks
-            tier_expected_chunks.append(num_hit_chunks)
-
-            backend_keys = keys[:num_hit_keys]
-            loading_task_keys.append(backend_keys)
-
-            spec = {"cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1]}
-            if lookup_lease is not None:
-                spec["lookup_pin_lease"] = lookup_lease
-                loading_task = self._schedule_disk_prefetch(
-                    backend, lookup_id, backend_keys, spec, num_hit_chunks, lookup_lease
+                    assert self.async_serializer is not None, (
+                        "Async serializer must be initialized via post_init "
+                        "before using async_lookup_and_prefetch."
+                    )
+                    source = backend.batched_get_non_blocking(
+                        lookup_id, backend_keys, spec
+                    )
+                    get_coro = None
+                    try:
+                        get_coro = self.async_serializer.run(source, num_hit_chunks)
+                        loading_task = asyncio.create_task(get_coro)
+                    except BaseException:
+                        source.close()
+                        if get_coro is not None and get_coro is not source:
+                            close = getattr(get_coro, "close", None)
+                            if callable(close):
+                                close()
+                        raise
+                loading_task.add_done_callback(
+                    functools.partial(
+                        self.prefetch_single_done_callback,
+                        keys=keys,
+                        backend_name=backend_name,
+                    )
                 )
-            else:
-                assert self.async_serializer is not None, (
-                    "Async serializer must be initialized via post_init before using "
-                    "async_lookup_and_prefetch."
-                )
-                get_coro = self.async_serializer.run(
-                    backend.batched_get_non_blocking(lookup_id, backend_keys, spec),
-                    num_hit_chunks,
-                )
-                loading_task = asyncio.create_task(get_coro)
-            loading_task.add_done_callback(
-                functools.partial(
-                    self.prefetch_single_done_callback,
-                    keys=keys,
-                    backend_name=backend_name,
-                )
-            )
 
-            loading_tasks.append(loading_task)
+                loading_tasks.append(loading_task)
+                loading_task_keys.append(backend_keys)
+                loading_task_owns_pin.append(
+                    pin if isinstance(backend, LocalCPUBackend) else True
+                )
 
-            cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
+                cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
 
-            if num_total_hit_chunks == num_total_chunks:
-                break
-            keys = keys[num_hit_keys:]
+                if num_total_hit_chunks == num_total_chunks:
+                    break
+                keys = keys[num_hit_keys:]
+
+        except BaseException:
+            for task, owns_pin in zip(
+                loading_tasks, loading_task_owns_pin, strict=True
+            ):
+                task.add_done_callback(
+                    functools.partial(
+                        self._release_unclaimed_prefetch, owns_pin=owns_pin
+                    )
+                )
+            raise
 
         # If no chunks were hit across all backends, respond immediately and return.
         if num_total_hit_chunks == 0:
