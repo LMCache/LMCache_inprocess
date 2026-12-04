@@ -2,6 +2,16 @@
 
 ## Local PR #35 integration status
 
+### Store allocation rollback
+
+Normal and layerwise store defer publishing KV events until allocation is
+finished, so a drop-on-allocation-miss rollback does not announce discarded
+chunks. Layerwise rollback also reports zero stored tokens. Four cases with a
+real CPU allocator cover partial-allocation rollback and normal/partial store;
+362 combined WSL regression tests passed with 23 disk-worker teardown warnings.
+Ruff, Python compilation, source/wheel builds and package checks passed. Real
+GPU execution and successful layerwise copying remain unverified here.
+
 ### Disk prefetch cancellation and submission failure
 
 Disk prefetch retains its lookup lease, I/O pins, buffers and concurrency

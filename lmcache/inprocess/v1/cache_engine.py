@@ -508,6 +508,7 @@ class LMCacheEngine:
         ends: List[int] = []
         keys: List[CacheEngineKey] = []
         memory_objs: List[MemoryObj] = []
+        pending_store_events = []
 
         tot_kv_size = 0
         tot_token_num = 0
@@ -606,8 +607,11 @@ class LMCacheEngine:
                             % stored_event
                         )
                     )
-                    self.kv_events.append(stored_event)
+                    pending_store_events.append(stored_event)
                     prev_key = key.chunk_hash
+
+        if pending_store_events:
+            self.kv_events.extend(pending_store_events)
 
         # memory_objs might be empty, directly return to avoid sending tokens
         if not memory_objs:
@@ -719,6 +723,7 @@ class LMCacheEngine:
         ends = []
         keys = []
         memory_objs = []
+        pending_store_events = []
         tot_token_num = 0
         kv_dtype = self.metadata.kv_dtype
         request_configs = kwargs.get("request_configs")
@@ -771,6 +776,8 @@ class LMCacheEngine:
                             held.ref_count_down()
                     memory_objs = []
                     keys = []
+                    pending_store_events.clear()
+                    tot_token_num = 0
                     logger.warning(
                         "Dropping layerwise KV for request %s before D2H; "
                         "the next chunk did not fit.",
@@ -812,8 +819,11 @@ class LMCacheEngine:
                     "Added kv cache event '%s' to kv cache events queue",
                     stored_event,
                 )
-                self.kv_events.append(stored_event)
+                pending_store_events.append(stored_event)
                 prev_key = key.chunk_hash
+
+        if pending_store_events:
+            self.kv_events.extend(pending_store_events)
 
         if keys:
             # Transpose the keys and memory objects into layer major format
