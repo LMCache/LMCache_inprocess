@@ -1,27 +1,5 @@
 # LMCache InProcess
 
-## Local disk prefetch prefix candidate
-
-This local candidate makes disk prefetch return only a successfully read
-contiguous prefix when keys disappear or staging allocation is exhausted,
-and rolls back resources acquired during failed preparation. The scope and
-remaining work are recorded in [the plan](docs/pr35-disk-prefix-plan.md).
-The candidate has not been pushed or submitted as a PR.
-Read-time missing files, short reads and metadata replacement now also return
-only the completed prefix while releasing failed and later staging objects.
-Background prefetch now retains its buffers after caller cancellation and
-rolls back a failure before the read starts. Legacy asynchronous disk lookup
-uses metadata-bound pin leases. A later lookup or startup failure now keeps
-an already-started read owned until completion. Controlled tests also cover
-aggregate cancellation, GET runtime failure, and CPU pin ownership during
-failure. Exceptionally exiting workers attempt to reclaim undelivered buffers;
-if a buffer cannot be unpinned, its reference is retained and a warning is
-logged. Non-standard thread exceptions are reported to the awaiting caller
-without terminating the priority worker; the original cause is retained.
-Tests use CPU memory objects and backend substitutes. Non-CPU backend pin ownership, production worker and
-whole-loop shutdown, synchronous lookup-pin ownership, real vLLM and GPU
-behavior remain unverified.
-
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
 the main [LMCache](https://github.com/LMCache/LMCache) distribution. It keeps the
 existing Python import path, `lmcache.inprocess`, so current vLLM, TensorRT-LLM,
@@ -107,6 +85,17 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 `dev`. GPU end-to-end validation is available through the manual workflow in
 `.github/workflows/gpu-e2e.yml` on a repository runner labeled
 `self-hosted`, `linux`, `x64`, `gpu`, and `h200`.
+
+## Local disk integration candidate
+
+Completed locally: the disk write pool and the contiguous-prefix prefetch
+changes have been combined. Local tests cover failure cleanup and a write
+and prefetch running during backend close.
+
+Not yet verified: production shutdown races, crash recovery, other filesystems,
+non-CPU backend ownership and real vLLM/GPU execution. This candidate has not
+been submitted. The [combination plan](docs/pr35-disk-combination-plan.md) and
+individual plans record the validation and remaining limitations.
 
 ## Repository layout
 
