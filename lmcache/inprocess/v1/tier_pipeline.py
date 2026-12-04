@@ -243,6 +243,7 @@ class TierAdmission:
         self._preloaded: dict[str, int] = {}
         self._order: list[str] = []
         self._generation: dict[str, int] = {}
+        self._generation_counter = 0
         self._offered_at: dict[str, float] = {}
 
     def offer(self, req_id: str) -> bool:
@@ -252,7 +253,8 @@ class TierAdmission:
             phase = self._phase.get(key, PHASE_ABSENT)
             if phase != PHASE_ABSENT:
                 return False
-            self._generation[key] = self._generation.get(key, 0) + 1
+            self._generation_counter += 1
+            self._generation[key] = self._generation_counter
             self._phase[key] = PHASE_PENDING
             self._offered_at[key] = time.monotonic()
             self._order.append(key)
@@ -348,16 +350,17 @@ class TierAdmission:
     def retire(self, req_id: str) -> int:
         """Drop the phase and bump the generation so a late ACK cannot apply.
 
-        The id is absent afterwards, so a new offer can start. The generation
-        is not reset.
+        The id is absent afterwards, so a new offer can start with a new
+        globally unique generation for this client lifetime.
         """
         key = str(req_id)
         with self._lock:
-            self._generation[key] = self._generation.get(key, 0) + 1
+            self._generation_counter += 1
             self._forget_locked(key)
-            return self._generation[key]
+            return self._generation_counter
 
     def _forget_locked(self, key: str) -> None:
+        self._generation.pop(key, None)
         self._phase.pop(key, None)
         self._preloaded.pop(key, None)
         self._offered_at.pop(key, None)

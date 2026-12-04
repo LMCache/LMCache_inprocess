@@ -149,6 +149,16 @@ stubs; Ruff, Python compilation, source/wheel builds and package checks passed.
 Requests without a completion callback and generation/cancellation records
 still require lifecycle work. This change is local and not pushed.
 
+### Split lookup generation lifetime
+
+Generation identifiers now increase across the client lifetime while the
+per-request mapping is removed on clear or retire. Tests cover 1,000 finished
+IDs, concurrent offers and a reused ID receiving an old response through the
+async client; related regressions passed 203 tests with vLLM/device stubs.
+Ruff, Python compilation, source/wheel builds and package checks passed. Old
+messages across process restarts, worker cancellation records and requests
+without finish callbacks remain unresolved. Local only; not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or
