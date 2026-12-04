@@ -839,6 +839,25 @@ def test_async_cleanup_releases_one_prefetch_pin(
     assert "is negative" not in caplog.text
 
 
+def test_async_retrieve_twice_consumes_prefetch_only_once(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+
+    first = engine.retrieve(cache_case.tokens, req_id="A")
+    second = engine.retrieve(cache_case.tokens, req_id="A")
+
+    assert first.tolist() == [True] * len(cache_case.tokens)
+    assert second.tolist() == [False] * len(cache_case.tokens)
+    cache_case.connector.batched_to_gpu.assert_called_once()
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
 @pytest.mark.parametrize("received_pins", [0, 1])
 def test_passive_retrieve_keeps_received_object_cleanup(
     cache_case: _CacheCase,

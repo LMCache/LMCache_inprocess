@@ -2,6 +2,17 @@
 
 ## Local PR #35 integration status
 
+### Repeated lookup and retrieve verification
+
+Repeated split-protocol lookup was tested in pending, queued, timed-out, ready
+and miss states: both calls return the same result and cleanup is sent at most
+once. A separate test confirms that async retrieve currently consumes the
+prefetch once: a second call returns an empty mask and does not copy or release
+again. That differs from the review's suggested repeated-result behavior and
+remains open for a safe retry design. Six cases and 368 combined WSL tests
+passed; 23 disk-worker teardown warnings remain. Ruff, Python compilation,
+source/wheel builds and package checks passed. The GPU interface was stubbed.
+
 ### Store allocation rollback
 
 Normal and layerwise store defer publishing KV events until allocation is
