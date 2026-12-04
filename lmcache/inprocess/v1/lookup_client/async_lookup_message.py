@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 
 # Third Party
 import msgspec
+
+LookupResponseKind = Literal["", "lookup", "reading", "preloaded"]
+
+
+def validate_response_kind(kind: str) -> None:
+    """Reject unsupported ACK kinds before sending them on the wire."""
+    if kind not in ("", "lookup", "reading", "preloaded"):
+        raise ValueError(f"Unknown lookup response kind: {kind!r}")
 
 
 class AsyncLookupMsg(msgspec.Struct, tag=True):  # type: ignore
@@ -42,7 +50,7 @@ class LookupResponseMsg(AsyncLookupMsg):
 
     lookup_id: str
     num_hit_tokens: int
-    kind: str = ""
+    kind: LookupResponseKind = ""
     epoch: int = 0
 
     def describe(self) -> str:

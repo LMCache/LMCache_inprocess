@@ -62,6 +62,9 @@ from lmcache.v1.memory_management import (
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.cache_controller.worker import LMCacheWorker
+    from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+        LookupResponseKind,
+    )
     from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
         LMCacheAsyncLookupServer,
     )
@@ -1221,7 +1224,11 @@ class StorageManager:
         )
 
     def _send_tier_ack(
-        self, lookup_id: str, num_hit_tokens: int, kind: str, epoch: int = 0
+        self,
+        lookup_id: str,
+        num_hit_tokens: int,
+        kind: "LookupResponseKind",
+        epoch: int = 0,
     ) -> None:
         if self.async_lookup_server is None:
             return

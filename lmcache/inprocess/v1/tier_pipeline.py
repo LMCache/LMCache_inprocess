@@ -14,7 +14,7 @@ A miss does not start a GET. A prefix that does not fit in host stays queued.
 
 # Standard
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 import threading
 import time
 
@@ -94,7 +94,7 @@ def metadata_lookup_expired(
     return (float(now) - float(offered_at)) * 1000 > limit
 
 
-def completion_kind(split_enabled: bool) -> str:
+def completion_kind(split_enabled: bool) -> Literal["", "preloaded"]:
     """Legacy completion has an empty kind. The split path says ``preloaded``."""
     return "preloaded" if split_enabled else ""
 

@@ -150,7 +150,13 @@ GET enters reading and being cancelled or failing afterwards. The previous
 The allocation-purpose interface now documents and types `store` and `preload`;
 the manager and CPU pool selector reject other values before allocating. The
 related WSL regression passed 192 tests. Direct calls to other backend
-implementations and wire-message kind validation remain outside this change.
+implementations remain outside this allocation change.
+
+Async lookup responses now accept the four documented kinds and reject unknown
+values on send and decode. Legacy messages without kind or epoch keep their
+defaults; a future protocol kind requires a receiver upgrade. Message and tier
+regressions passed 164 tests, including real msgpack encoding and decoding;
+actual multi-process communication remains unverified.
 
 ### HBM availability during scheduling
 

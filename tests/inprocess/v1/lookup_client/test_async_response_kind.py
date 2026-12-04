@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import msgspec
+import pytest
+
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupServer,
+)
+
+
+@pytest.mark.parametrize("kind", ["", "lookup", "reading", "preloaded"])
+def test_response_kind_round_trips_without_changing_wire_fields(kind):
+    payload = msgspec.msgpack.encode(LookupResponseMsg("r", 4, kind=kind, epoch=3))
+    raw = msgspec.msgpack.decode(payload)
+    assert raw["kind"] == kind and raw["epoch"] == 3
+    result = msgspec.msgpack.decode(payload, type=LookupResponseMsg)
+    assert result.lookup_id == "r" and result.num_hit_tokens == 4
+    assert result.kind == kind and result.epoch == 3
+
+
+def test_legacy_response_without_kind_and_epoch_still_decodes():
+    raw = msgspec.msgpack.decode(msgspec.msgpack.encode(LookupResponseMsg("r", 4)))
+    raw.pop("kind")
+    raw.pop("epoch")
+    result = msgspec.msgpack.decode(msgspec.msgpack.encode(raw), type=LookupResponseMsg)
+    assert result.kind == "" and result.epoch == 0
+
+
+@pytest.mark.parametrize("kind", ["prelaoded", 1])
+def test_invalid_response_kind_is_rejected_by_decoder(kind):
+    raw = msgspec.msgpack.decode(msgspec.msgpack.encode(LookupResponseMsg("r", 4)))
+    raw["kind"] = kind
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.msgpack.decode(msgspec.msgpack.encode(raw), type=LookupResponseMsg)
+
+
+def test_invalid_response_kind_is_not_sent():
+    send = MagicMock()
+    server = SimpleNamespace(push_socket=SimpleNamespace(send=send))
+    with pytest.raises(ValueError, match="Unknown lookup response kind"):
+        LMCacheAsyncLookupServer.send_response_to_scheduler(server, "r", 4, "prelaoded")
+    send.assert_not_called()

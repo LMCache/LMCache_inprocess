@@ -16,7 +16,9 @@ from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInter
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
     LookupRequestMsg,
+    LookupResponseKind,
     LookupResponseMsg,
+    validate_response_kind,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.rpc_utils import (
@@ -505,9 +507,14 @@ class LMCacheAsyncLookupServer:
                 logger.error("Error processing request from scheduler: %s", e)
 
     def send_response_to_scheduler(
-        self, lookup_id: str, num_hit_tokens: int, kind: str = "", epoch: int = 0
+        self,
+        lookup_id: str,
+        num_hit_tokens: int,
+        kind: LookupResponseKind = "",
+        epoch: int = 0,
     ):
         # Create structured response message. Empty kind is the legacy ACK.
+        validate_response_kind(kind)
         msg = LookupResponseMsg(
             lookup_id=lookup_id,
             num_hit_tokens=num_hit_tokens,
