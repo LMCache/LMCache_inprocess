@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
     LMCacheConnectorMetadata,
@@ -85,3 +86,74 @@ def test_normal_load_or_sync_does_not_clean_prefetch(async_loading):
     connector.use_layerwise = not async_loading
     connector.wait_for_save()
     engine.cleanup_memory_objs.assert_not_called()
+
+
+@pytest.mark.parametrize("ongoing", [False, True])
+def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        events = EventManager()
+        events.add_event(EventType.LOADING, "req", future)
+        other = loop.create_future()
+        other.set_result([])
+        events.add_event(EventType.LOADING, "other", other)
+        events.update_event_status(EventType.LOADING, "other", EventStatus.DONE)
+        if not ongoing:
+            events.update_event_status(EventType.LOADING, "req", EventStatus.DONE)
+        engine = LMCacheEngine.__new__(LMCacheEngine)
+        engine.event_manager = events
+        request = SimpleNamespace(
+            req_id="req", load_spec=SimpleNamespace(can_load=True)
+        )
+        metadata = LMCacheConnectorMetadata(requests=[request])
+        connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+        connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+        connector._manager = SimpleNamespace(lmcache_engine=engine)
+        connector.kv_caches = {"layer": torch.zeros(1)}
+        connector.async_loading = True
+        connector.start_load_kv(SimpleNamespace(attn_metadata=None))
+        connector.start_load_kv(SimpleNamespace(attn_metadata=None))
+        if ongoing:
+            assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
+            manager = StorageManager.__new__(StorageManager)
+            manager.event_manager = events
+            manager.async_lookup_server = SimpleNamespace(
+                send_response_to_scheduler=MagicMock()
+            )
+            manager.tier_queue = SimpleNamespace(finish=MagicMock())
+            manager._consume_tier_abort = lambda *_: False
+            manager._split_metadata_lookup_enabled = lambda: False
+            manager.prefetch_all_done_callback(future, "req", [0, 4], [1])
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 0
+        assert (
+            events.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
+        )
+        assert events.get_event_status(EventType.LOADING, "other") == EventStatus.DONE
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+@pytest.mark.parametrize("engine_present", [False, True])
+def test_missing_attention_metadata_sync_or_no_engine_does_not_cleanup(engine_present):
+    engine = (
+        SimpleNamespace(cleanup_memory_objs=MagicMock()) if engine_present else None
+    )
+    request = SimpleNamespace(req_id="req", load_spec=SimpleNamespace(can_load=True))
+    metadata = LMCacheConnectorMetadata(requests=[request])
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector.kv_caches = {"layer": torch.zeros(1)}
+    connector.async_loading = not engine_present
+    connector.start_load_kv(SimpleNamespace(attn_metadata=None))
+    if engine is not None:
+        engine.cleanup_memory_objs.assert_not_called()

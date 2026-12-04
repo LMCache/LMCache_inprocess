@@ -807,6 +807,13 @@ class LMCacheConnectorV1Impl:
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
             logger.debug("In connector.start_load_kv, but the attn_metadata is None")
+            if self.lmcache_engine is not None and getattr(
+                self, "async_loading", False
+            ):
+                for request in metadata.requests:
+                    load_spec = request.load_spec
+                    if load_spec is not None and load_spec.can_load:
+                        self.lmcache_engine.cleanup_memory_objs(request.req_id)
             return
 
         # LMCache failed to initialize and is running in degraded mode; skip the

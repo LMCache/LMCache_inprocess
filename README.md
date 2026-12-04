@@ -73,8 +73,19 @@ normal retrieve does not claim. Real CPU objects and event-manager tests cover
 completed and in-progress events, repeated cleanup, normal retrieval and sync
 mode. The combined suite passed 148 tests with vLLM/device stubs; Ruff, Python
 compilation, source/wheel builds and package checks passed. A normal-load path
-that exits before retrieve, cleanup before event registration, tier-state races,
-cross-generation and real-device behavior remain open. Not pushed.
+that exits before retrieve due to absent attention metadata is handled below;
+other early exits, event registration, tier-state races, cross-generation and
+real-device behavior remain open. Not pushed.
+
+### Missing attention metadata
+
+When attention metadata is absent, async requests that would otherwise load
+now release or abandon their unconsumed prefetch before returning. Real CPU
+objects covered completed and in-progress events, repeated calls, and an
+unrelated event; sync and absent-engine paths remain unchanged. Related
+regressions passed 152 tests with vLLM/device stubs; Ruff, Python compilation,
+source/wheel builds and package checks passed. Other early exits and real vLLM
+or GPU behavior remain unverified. Not pushed.
 
 ## 2026-11-21 LMCache dev 烟雾测试
 
