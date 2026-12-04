@@ -868,17 +868,18 @@ class LocalDiskBackend(StorageBackendInterface):
         path = self._key_to_path(key)
 
         size = len(buffer)
-        self.usage += size
-        self.stats_monitor.update_local_storage_usage(self.usage)
+        with self.disk_lock:
+            self.usage += size
+            self.stats_monitor.update_local_storage_usage(self.usage)
 
         # TODO(Jiayi): need to add ref count in disk memory object
         try:
             self.write_file(buffer, path)
         except Exception:
             logger.exception("Disk put failed for key %s", key)
-            self.usage -= size
-            self.stats_monitor.update_local_storage_usage(self.usage)
             with self.disk_lock:
+                self.usage -= size
+                self.stats_monitor.update_local_storage_usage(self.usage)
                 self.current_cache_size -= memory_obj.get_physical_size()
                 self.cache_policy.update_on_force_evict(key)
                 self.disk_worker.remove_put_task(key)

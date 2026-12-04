@@ -2,17 +2,27 @@
 
 ## Local PR #35 integration status
 
+### Concurrent disk usage accounting
+
+Disk writes now update usage and its monitor under the same lock used by
+removal; failed writes roll back usage, capacity and policy in one critical
+section. A controlled four-writer mixed success/failure test passed in both
+copies. The integration WSL regression passed 402 tests and the isolated disk
+candidate passed 90; each run reported 23 disk-worker teardown warnings.
+Ruff, Python compilation, source/wheel builds and package checks passed. Real
+disk performance and crash recovery remain unverified.
+
 ### Disk write split candidate
 
 A separate local clone at `.git/pr35-disk-put-candidate`, based on `15b228d`,
-isolates the disk-write thread pool and its tests in commit `9103c33`. Its
-isolated WSL storage regression passed 89 tests. In both copies, failed disk
+isolates the disk-write thread pool and its tests, currently at `67c747b`. Its
+isolated WSL storage regression passed 90 tests. In both copies, failed disk
 write submission or execution now removes the failed key from the cache policy
 along with its reservation and in-flight marker; the integration regression
-passed 401 tests. Both runs had 23 disk-worker teardown warnings. Ruff, Python
+passed 402 tests. Both runs had 23 disk-worker teardown warnings. Ruff, Python
 compilation, source/wheel builds and package checks passed. The candidate has
 not been pushed; the other PR changes remain in the integration copy. Current
-upstream compatibility, disk performance and concurrent usage accounting still
+upstream compatibility and disk performance still
 need verification.
 
 ### Lookup epoch through retrieval
