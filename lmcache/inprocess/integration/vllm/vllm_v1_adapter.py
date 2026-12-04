@@ -1270,6 +1270,13 @@ class LMCacheConnectorV1Impl:
         connector_metadata = self._parent._get_connector_metadata()
         assert isinstance(connector_metadata, LMCacheConnectorMetadata)
 
+        # The normal retrieve claims the event. Other load paths do not.
+        if getattr(self, "async_loading", False):
+            for request in connector_metadata.requests:
+                load_spec = getattr(request, "load_spec", None)
+                if self.use_layerwise or load_spec is None or not load_spec.can_load:
+                    self.lmcache_engine.cleanup_memory_objs(request.req_id)
+
         if self.kv_role == "kv_consumer":
             # Don't do save if the role is kv_consumer
             # But still need to unpin the kv caches according to req_id

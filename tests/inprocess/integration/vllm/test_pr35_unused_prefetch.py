@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
+    LMCacheConnectorMetadata,
+    LMCacheConnectorV1Impl,
+)
+from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+from tests.inprocess.utils import create_test_memory_obj
+
+
+@pytest.mark.parametrize("scenario", ["no_load", "cannot_load", "layerwise", "blend"])
+@pytest.mark.parametrize("ongoing", [False, True])
+def test_unused_prefetch_released_after_wait_for_save(scenario, ongoing):
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        events = EventManager()
+        events.add_event(EventType.LOADING, "req", future)
+        if not ongoing:
+            events.update_event_status(EventType.LOADING, "req", EventStatus.DONE)
+        engine = LMCacheEngine.__new__(LMCacheEngine)
+        engine.event_manager = events
+        engine.lookup_pins = {}
+        load = (
+            None
+            if scenario == "no_load"
+            else SimpleNamespace(can_load=scenario != "cannot_load")
+        )
+        metadata = LMCacheConnectorMetadata(
+            requests=[SimpleNamespace(req_id="req", load_spec=load)]
+        )
+        connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+        connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+        connector._manager = SimpleNamespace(lmcache_engine=engine)
+        connector.kv_role = "kv_consumer"
+        connector.async_loading = True
+        connector.use_layerwise = scenario in ("layerwise", "blend")
+        connector.enable_blending = scenario == "blend"
+        connector.wait_for_save()
+        connector.wait_for_save()
+        if ongoing:
+            assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
+            manager = StorageManager.__new__(StorageManager)
+            manager.event_manager = events
+            manager.async_lookup_server = SimpleNamespace(
+                send_response_to_scheduler=MagicMock()
+            )
+            manager.tier_queue = SimpleNamespace(finish=MagicMock())
+            manager._consume_tier_abort = lambda *_: False
+            manager._split_metadata_lookup_enabled = lambda: False
+            manager.prefetch_all_done_callback(future, "req", [0, 4], [1])
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 0
+        assert (
+            events.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
+        )
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+@pytest.mark.parametrize("async_loading", [False, True])
+def test_normal_load_or_sync_does_not_clean_prefetch(async_loading):
+    engine = SimpleNamespace(cleanup_memory_objs=MagicMock(), lookup_unpin=MagicMock())
+    request = SimpleNamespace(req_id="req", load_spec=SimpleNamespace(can_load=True))
+    metadata = LMCacheConnectorMetadata(requests=[request])
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector.kv_role = "kv_consumer"
+    connector.async_loading = async_loading
+    connector.use_layerwise = not async_loading
+    connector.wait_for_save()
+    engine.cleanup_memory_objs.assert_not_called()

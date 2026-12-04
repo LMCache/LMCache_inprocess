@@ -65,6 +65,17 @@ source/wheel builds and package checks passed. Cleanup before event registration
 tier-state races, overlapping generations, backend failures and real devices
 remain open. This change is local and has not been pushed.
 
+### Unused asynchronous prefetch
+
+At `wait_for_save`, async requests without a usable load specification, or
+using layerwise retrieval or blending, now clean up prefetch results that the
+normal retrieve does not claim. Real CPU objects and event-manager tests cover
+completed and in-progress events, repeated cleanup, normal retrieval and sync
+mode. The combined suite passed 148 tests with vLLM/device stubs; Ruff, Python
+compilation, source/wheel builds and package checks passed. A normal-load path
+that exits before retrieve, cleanup before event registration, tier-state races,
+cross-generation and real-device behavior remain open. Not pushed.
+
 ## 2026-11-21 LMCache dev 烟雾测试
 
 上游 `main` 已把 `kv_format` 迁到 `lmcache.v1.common`。`Smoke (3.12, dev)` 在收集 `tests/smoke` 时因旧路径导入失败。`gpu_connectors.py` 与 `musa_connectors.py` 按上游写法在 `ModuleNotFoundError` 时改从 `common.kv_format` / `common.utils` 导入。提交 `b42a998`，已推到 PR #35 分支。
