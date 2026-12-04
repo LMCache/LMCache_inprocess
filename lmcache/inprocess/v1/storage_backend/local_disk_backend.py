@@ -675,22 +675,27 @@ class LocalDiskBackend(StorageBackendInterface):
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-
-            def reclaim(done):
+            # The shielded read owns storage and staging buffers until it ends.
+            # Keep the caller's lifecycle active even if cancellation is repeated.
+            while not task.done():
                 try:
-                    objects = done.result()
-                except (Exception, asyncio.CancelledError):
-                    return
-                for obj in objects:
-                    try:
-                        obj.unpin()
-                        obj.ref_count_down()
-                    except Exception:
-                        logger.warning(
-                            "Failed to release abandoned disk buffer", exc_info=True
-                        )
-
-            task.add_done_callback(reclaim)
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            try:
+                objects = task.result()
+            except (Exception, asyncio.CancelledError):
+                objects = []
+            for obj in objects:
+                try:
+                    obj.unpin()
+                    obj.ref_count_down()
+                except Exception:
+                    logger.warning(
+                        "Failed to release abandoned disk buffer", exc_info=True
+                    )
             raise
 
     async def _batched_get_with_leases(

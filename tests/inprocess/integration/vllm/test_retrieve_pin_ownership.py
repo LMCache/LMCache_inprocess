@@ -39,6 +39,7 @@ from lmcache.inprocess.v1.gpu_connector import GPUConnectorInterface
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskBackend
 from lmcache.inprocess.v1.storage_backend.pd_backend import PDBackend
 from lmcache.inprocess.v1.storage_backend.pd_backend_async import PDBackendAsync
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
@@ -1627,6 +1628,40 @@ def test_split_second_get_start_failure_cancels_first_and_finishes_tracking(
     tracker.stop_and_wait(timeout=0)
     assert not pins[0].active and obj.metadata.pin_count == 0
     assert not manager.tier_queue.is_reading("A")
+
+
+@pytest.mark.parametrize("cancel_count", [1, 2])
+def test_cancelled_disk_get_waits_for_internal_read_and_reclaims_buffer(
+    cache_case, monkeypatch, cancel_count
+):
+    backend = object.__new__(LocalDiskBackend)
+    obj = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    obj.pin()
+
+    async def run():
+        entered, proceed = asyncio.Event(), asyncio.Event()
+
+        async def delayed_read(_lookup_id, _keys, _leases):
+            entered.set()
+            await proceed.wait()
+            return [obj]
+
+        monkeypatch.setattr(backend, "_batched_get_with_leases", delayed_read)
+        task = asyncio.create_task(
+            backend.batched_get_non_blocking("A", cache_case.keys[:1])
+        )
+        await entered.wait()
+        for _ in range(cancel_count):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 1
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert obj.metadata.pin_count == 0 and obj.get_ref_count() == 0
 
 
 def test_split_start_failure_reclaims_completed_cpu_result(cache_case, monkeypatch):
