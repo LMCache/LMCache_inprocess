@@ -927,7 +927,7 @@ class LMCacheConnectorV1Impl:
                     # Blocking retrieve releases get references, not lookup pins.
                     # Release this request's pins before the next load may need
                     # CPU staging space; wait_for_save cleanup is idempotent.
-                    self.lmcache_engine.lookup_unpin(request.req_id)
+                    self._unpin_request(request)
 
                 # Check the result
                 num_retrieved_tokens = ret_token_mask.sum().item()
@@ -1215,7 +1215,7 @@ class LMCacheConnectorV1Impl:
         free_slots = None
         if first_pass:
             for request in connector_metadata.requests:
-                self.lmcache_engine.lookup_unpin(request.req_id)
+                self._unpin_request(request)
             free_slots = self._pre_evict_save_batch(
                 connector_metadata.requests, layerwise=True
             )
@@ -1299,6 +1299,16 @@ class LMCacheConnectorV1Impl:
 
             next(layerwise_storer)
 
+    def _unpin_request(self, request) -> None:
+        """Retire the request's lookup generation when leases are enabled."""
+        engine = self.lmcache_engine
+        if getattr(engine, "_repeat_retrieval_leases", None) is not None:
+            load = getattr(request, "load_spec", None)
+            epoch = int(getattr(load, "lookup_epoch", 0) or 0)
+            engine.lookup_unpin(request.req_id, epoch=epoch)
+        else:
+            engine.lookup_unpin(request.req_id)
+
     @_lmcache_nvtx_annotate
     def wait_for_save(self):
         """Blocking until the KV cache is saved to the connector buffer."""
@@ -1331,7 +1341,7 @@ class LMCacheConnectorV1Impl:
                 "LMCacheEngine must be initialized to unpin requests."
             )
             for request in connector_metadata.requests:
-                self.lmcache_engine.lookup_unpin(request.req_id)
+                self._unpin_request(request)
 
             return
 
@@ -1343,7 +1353,7 @@ class LMCacheConnectorV1Impl:
                 if layerwise_storer is not None:
                     next(layerwise_storer)
                 # unpin the kv caches according to req_id
-                self.lmcache_engine.lookup_unpin(request.req_id)
+                self._unpin_request(request)
             return
 
         assert len(self.kv_caches) > 0
@@ -1357,7 +1367,7 @@ class LMCacheConnectorV1Impl:
         # Unpin the whole batch before eviction. Async lookup pins would
         # otherwise make can_evict false and the pass would free nothing.
         for request in connector_metadata.requests:
-            self.lmcache_engine.lookup_unpin(request.req_id)
+            self._unpin_request(request)
         free_slots = self._pre_evict_save_batch(
             connector_metadata.requests, layerwise=False
         )

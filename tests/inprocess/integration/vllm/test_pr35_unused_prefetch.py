@@ -18,6 +18,7 @@ from lmcache.inprocess.v1.event_manager import (
     EventStatus,
     EventType,
 )
+from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from tests.inprocess.utils import create_test_memory_obj
 
@@ -93,6 +94,55 @@ def test_normal_load_or_sync_does_not_clean_prefetch(async_loading):
     connector.use_layerwise = not async_loading
     connector.wait_for_save()
     engine.cleanup_memory_objs.assert_not_called()
+
+
+def test_wait_for_save_retires_only_request_lookup_epoch():
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.lookup_pins = {}
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine._drain_after_host_return = MagicMock()
+    old, new = create_test_memory_obj(), create_test_memory_obj()
+    try:
+        for obj in (old, new):
+            obj.pin()
+            obj.ref_count_up()
+        assert engine._repeat_retrieval_leases.publish("req", 1, [("old", old, True)])
+        assert engine._repeat_retrieval_leases.publish("req", 2, [("new", new, True)])
+        request = SimpleNamespace(
+            req_id="req", load_spec=SimpleNamespace(can_load=True, lookup_epoch=1)
+        )
+        metadata = LMCacheConnectorMetadata(requests=[request])
+        connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+        connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+        connector._manager = SimpleNamespace(lmcache_engine=engine)
+        connector.kv_role = "kv_consumer"
+        connector.async_loading = True
+        connector.use_layerwise = False
+        connector.wait_for_save()
+        assert old.get_ref_count() == 1 and old.metadata.pin_count == 0
+        assert new.get_ref_count() == 2 and new.metadata.pin_count == 1
+        engine.lookup_unpin("req", epoch=2)
+        assert new.get_ref_count() == 1 and new.metadata.pin_count == 0
+    finally:
+        for obj in (old, new):
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unpin_missing_load_spec_uses_compatible_call(enabled):
+    engine = SimpleNamespace(lookup_unpin=MagicMock())
+    if enabled:
+        engine._repeat_retrieval_leases = object()
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector._unpin_request(SimpleNamespace(req_id="req"))
+    if enabled:
+        engine.lookup_unpin.assert_called_once_with("req", epoch=0)
+    else:
+        engine.lookup_unpin.assert_called_once_with("req")
 
 
 @pytest.mark.parametrize("ongoing", [False, True])
