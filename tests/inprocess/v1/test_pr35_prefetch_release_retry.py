@@ -773,3 +773,89 @@ def test_engine_close_preserves_done_prefetch_while_query_is_active():
         manager.finish_prefetch_query()
     finally:
         loop.close()
+
+
+@pytest.mark.parametrize("failure", ["pin", "reference"])
+def test_engine_fallback_release_retains_ownership_until_retry(failure):
+    # Standard
+    from types import SimpleNamespace
+    import asyncio
+
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = SimpleNamespace(
+        abort_tier_load=MagicMock(return_value=False),
+        notify_host_memory_returned=MagicMock(),
+        close=MagicMock(),
+    )
+    engine.event_manager = EventManager()
+    engine._reclaim_failed_transfers = MagicMock(return_value=True)
+    engine.hidden_state_store = None
+    engine.lmcache_worker = None
+    obj = MagicMock(is_pinned=True)
+    method = obj.unpin if failure == "pin" else obj.ref_count_down
+    method.side_effect = RuntimeError("injected release failure")
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        engine.event_manager.add_event(EventType.LOADING, "r", future)
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "r", EventStatus.DONE
+        )
+        assert engine.cleanup_memory_objs("r") is True
+        assert engine._fallback_release_queue.pending_count() == 1
+        assert engine.cleanup_memory_objs("r") is True
+        with pytest.raises(RuntimeError, match="failed fallback prefetch releases"):
+            engine.close()
+        engine.storage_manager.close.assert_not_called()
+        method.side_effect = None
+        engine.close()
+        assert engine._fallback_release_queue.pending_count() == 0
+        engine.storage_manager.close.assert_called_once()
+        if failure == "pin":
+            obj.ref_count_down.assert_called_once()
+        else:
+            obj.unpin.assert_called_once()
+    finally:
+        loop.close()
+
+
+def test_engine_close_fallback_respects_entry_pin_ownership():
+    # Standard
+    from types import SimpleNamespace
+    import asyncio
+
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from lmcache.inprocess.v1.event_manager import (
+        EventManager,
+        EventStatus,
+        EventType,
+        PrefetchEntry,
+    )
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = SimpleNamespace(close=MagicMock())
+    engine.event_manager = EventManager()
+    engine._reclaim_failed_transfers = MagicMock(return_value=True)
+    engine.hidden_state_store = None
+    engine.lmcache_worker = None
+    obj = MagicMock(is_pinned=True)  # An independent owner holds this pin.
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[PrefetchEntry("key", obj, False)]])
+        engine.event_manager.add_event(EventType.LOADING, "r", future)
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "r", EventStatus.DONE
+        )
+        engine.close()
+        obj.unpin.assert_not_called()
+        obj.ref_count_down.assert_called_once()
+        engine.storage_manager.close.assert_called_once()
+    finally:
+        loop.close()

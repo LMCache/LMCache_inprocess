@@ -43,10 +43,9 @@ from lmcache.inprocess.v1.event_manager import (
     EventManager,
     EventStatus,
     EventType,
+    PrefetchReleaseQueue,
     prefetch_entry_owner,
     prefetch_owns_pin,
-    prefetch_pin_owner,
-    release_prefetch_pin,
 )
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
 from lmcache.inprocess.v1.gpu_connector.utils import assert_layerwise_gpu_connector
@@ -121,6 +120,7 @@ class LMCacheEngine:
         logger.info("Creating LMCacheEngine with config: %s", config)
         repeat_retrieval = validate_repeat_retrieval_config(config)
         self._repeat_retrieval_leases = RetrievalLeases() if repeat_retrieval else None
+        self._fallback_release_queue = PrefetchReleaseQueue()
         self.config = config
         self.metadata = metadata
         self.token_database = token_database
@@ -1766,6 +1766,19 @@ class LMCacheEngine:
         if storage is not None:
             storage.notify_host_memory_returned()
 
+    def _release_cleanup_fallback(self, tiers, future) -> None:
+        """Retain failed releases when storage has no release queue interface."""
+        queue = getattr(self, "_fallback_release_queue", None)
+        if queue is None:
+            queue = self.__dict__.setdefault(
+                "_fallback_release_queue", PrefetchReleaseQueue()
+            )
+        queue.add(
+            (entry[0], entry[1], prefetch_entry_owner(future, entry))
+            for tier in tiers
+            for entry in tier
+        )
+
     def cleanup_memory_objs(self, lookup_id: str, epoch: int = 0) -> bool:
         """
         Cleanup memory objects allocated during prefetch for an aborted lookup.
@@ -1821,25 +1834,14 @@ class LMCacheEngine:
 
             # Get memory objects from the future result
             memory_objs = future.result()
-            # Flatten nested lists (each backend returns a list of chunks)
-            memory_objs_flat = [mm for m in memory_objs for mm in m]
-
-            # Use the storage release queue so failures retain their ownership.
+            # Use a release queue so failures retain their ownership.
             release = getattr(
                 getattr(self, "storage_manager", None), "release_prefetch_result", None
             )
             if callable(release):
                 release(memory_objs, future)
             else:
-                for key, memory_obj in memory_objs_flat:
-                    try:
-                        release_prefetch_pin(
-                            prefetch_pin_owner(future, key), memory_obj
-                        )
-                        memory_obj.ref_count_down()
-                    except Exception as e:
-                        accepted = False
-                        logger.error("Error releasing memory object: %s", e)
+                self._release_cleanup_fallback(memory_objs, future)
             self._drain_after_host_return()
             return accepted
         except Exception as e:
@@ -2134,18 +2136,23 @@ class LMCacheEngine:
                 leases.retire_detached(lookup_id, epoch, entries)
         elif isinstance(events, EventManager):
             release = getattr(storage, "release_prefetch_result", None)
-            if callable(release):
-                while event := events.pop_next_done(EventType.LOADING):
-                    _, future = event
-                    try:
-                        tiers = future.result()
-                    except Exception:
-                        logger.warning(
-                            "Completed prefetch failed during close", exc_info=True
-                        )
-                        continue
+            while event := events.pop_next_done(EventType.LOADING):
+                _, future = event
+                try:
+                    tiers = future.result()
+                except Exception:
+                    logger.warning(
+                        "Completed prefetch failed during close", exc_info=True
+                    )
+                    continue
+                if callable(release):
                     release(tiers, future)
+                else:
+                    self._release_cleanup_fallback(tiers, future)
 
+        fallback = getattr(self, "_fallback_release_queue", None)
+        if fallback is not None and not fallback.retry():
+            raise RuntimeError("Cannot close with failed fallback prefetch releases")
         retry_prefetch = getattr(self.storage_manager, "retry_prefetch_releases", None)
         if callable(retry_prefetch) and retry_prefetch() is False:
             raise RuntimeError("Cannot close with failed prefetch releases")
