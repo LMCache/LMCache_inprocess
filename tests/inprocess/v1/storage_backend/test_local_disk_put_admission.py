@@ -53,6 +53,7 @@ def _create_backend(
     backend = object.__new__(LocalDiskBackend)
     backend._lifecycle_condition = threading.Condition()
     backend._active_put_submissions = 0
+    backend._put_submission_threads = {}
     backend._close_started = False
     backend._closing = False
     backend._closed = False
@@ -298,6 +299,7 @@ def _save_backend(worker: LocalDiskWorker) -> LocalDiskBackend:
     backend = object.__new__(LocalDiskBackend)
     backend._lifecycle_condition = threading.Condition()
     backend._active_put_submissions = 0
+    backend._put_submission_threads = {}
     backend._close_started = False
     backend._closing = False
     backend._closed = False
@@ -535,6 +537,46 @@ def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
             if closer.ident is not None:
                 closer.join(5)
         worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_close_rejected_from_active_submission_thread() -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    backend.write_file = MagicMock()
+    obj = _save_memory_obj(4096)
+    errors = []
+
+    def acquire():
+        try:
+            backend.close()
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    obj.ref_count_up.side_effect = acquire
+    thread = threading.Thread(
+        target=backend.submit_put_task, args=(_create_key(505), obj), daemon=True
+    )
+    try:
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert errors and "active put submission" in errors[0]
+        assert not backend._close_started
+        assert not backend._put_submission_threads
+        backend.close()
+        assert backend._closed
+        obj.ref_count_down.assert_called_once()
+    finally:
+        if not thread.is_alive() and not worker._closed:
+            worker.close()
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(5)
         loop.close()

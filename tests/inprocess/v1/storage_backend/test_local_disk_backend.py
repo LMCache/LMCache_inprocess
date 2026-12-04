@@ -635,6 +635,7 @@ class TestSubmitPutTask:
         backend = object.__new__(LocalDiskBackend)
         backend._lifecycle_condition = threading.Condition()
         backend._active_put_submissions = 0
+        backend._put_submission_threads = {}
         backend._close_started = False
         backend._closing = False
         backend._closed = False

@@ -215,6 +215,7 @@ class LocalDiskBackend(StorageBackendInterface):
         self.disk_lock = threading.Lock()
         self._lifecycle_condition = threading.Condition()
         self._active_put_submissions = 0
+        self._put_submission_threads: dict[int, int] = {}
         self._close_started = False
         self._closing = False
         self._closed = False
@@ -416,15 +417,24 @@ class LocalDiskBackend(StorageBackendInterface):
         memory_obj: MemoryObj,
         on_complete_callback: Optional[Callable[[CacheEngineKey], None]] = None,
     ):
+        ident = threading.get_ident()
         with self._lifecycle_condition:
             if self._close_started:
                 return None
             self._active_put_submissions += 1
+            self._put_submission_threads[ident] = (
+                self._put_submission_threads.get(ident, 0) + 1
+            )
         try:
             return self._submit_put_task(key, memory_obj, on_complete_callback)
         finally:
             with self._lifecycle_condition:
                 self._active_put_submissions -= 1
+                remaining = self._put_submission_threads[ident] - 1
+                if remaining:
+                    self._put_submission_threads[ident] = remaining
+                else:
+                    del self._put_submission_threads[ident]
                 self._lifecycle_condition.notify_all()
 
     def _submit_put_task(
@@ -959,6 +969,10 @@ class LocalDiskBackend(StorageBackendInterface):
         if callable(is_put_thread) and is_put_thread() is True:
             raise RuntimeError("Cannot close disk backend from its put thread")
         with self._lifecycle_condition:
+            if self._put_submission_threads.get(threading.get_ident(), 0):
+                raise RuntimeError(
+                    "Cannot close disk backend from an active put submission"
+                )
             while self._closing:
                 self._lifecycle_condition.wait()
             if self._closed:
