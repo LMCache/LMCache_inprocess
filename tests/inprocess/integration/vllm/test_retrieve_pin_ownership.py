@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Literal, cast
 from unittest.mock import MagicMock, call
 import asyncio
+import inspect
 import logging
 import threading
 
@@ -1626,6 +1627,21 @@ def test_split_second_get_start_failure_cancels_first_and_finishes_tracking(
     tracker.stop_and_wait(timeout=0)
     assert not pins[0].active and obj.metadata.pin_count == 0
     assert not manager.tier_queue.is_reading("A")
+
+
+def test_aggregate_task_creation_failure_closes_coroutine(cache_case, monkeypatch):
+    manager = cache_case.engine.storage_manager
+    observed = []
+
+    def fail_create(coroutine):
+        observed.append(coroutine)
+        raise RuntimeError("injected task creation failure")
+
+    monkeypatch.setattr(asyncio, "create_task", fail_create)
+    with pytest.raises(RuntimeError, match="injected task creation failure"):
+        manager._aggregate_prefetch([], [])
+    assert len(observed) == 1
+    assert inspect.getcoroutinestate(observed[0]) == inspect.CORO_CLOSED
 
 
 def test_split_aggregate_creation_failure_cancels_get_and_finishes_tracking(

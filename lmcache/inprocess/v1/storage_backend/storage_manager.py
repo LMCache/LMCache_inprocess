@@ -805,7 +805,12 @@ class StorageManager:
                     tiers.append(list(zip(keys, result, strict=False)))
             return tiers
 
-        aggregate = asyncio.create_task(gather_with_keys())
+        coroutine = gather_with_keys()
+        try:
+            aggregate = asyncio.create_task(coroutine)
+        except BaseException:
+            coroutine.close()
+            raise
 
         def reclaim_if_failed(future):
             if not future.cancelled() and future.exception() is None:

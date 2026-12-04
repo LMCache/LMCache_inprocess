@@ -149,7 +149,8 @@ keep storage open through their completion callback; startup and error-response
 failure also clear the background tracker. A controlled two-tier test covers
 cancellation when the second GET fails before the first task executes.
 Synchronous aggregate creation failure also cancels unstarted GETs and releases
-their pins. Tier event registration failures retain a completion callback to
+their pins, and a task-creation exception closes the unscheduled aggregate
+coroutine. Tier event registration failures retain a completion callback to
 reclaim the prefetched objects.
 **Not yet completed:** duplicate-key ownership, split lookup in-flight shutdown,
 cleanup failure retry in every path, production enablement, real GPU and PD
