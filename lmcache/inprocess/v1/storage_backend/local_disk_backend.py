@@ -478,9 +478,10 @@ class LocalDiskBackend(StorageBackendInterface):
         finally:
             if task_registered and not admission_succeeded:
                 self.disk_worker.remove_put_task(key)
-        memory_obj.ref_count_up()
-
+        ref_acquired = False
         try:
+            memory_obj.ref_count_up()
+            ref_acquired = True
             self.disk_worker.submit_put(
                 self.async_save_bytes_to_disk,
                 key=key,
@@ -489,7 +490,8 @@ class LocalDiskBackend(StorageBackendInterface):
             )
         except Exception:
             logger.exception("Failed to submit disk put for key %s", key)
-            memory_obj.ref_count_down()
+            if ref_acquired:
+                memory_obj.ref_count_down()
             with self.disk_lock:
                 self.current_cache_size -= required_size
                 self.cache_policy.update_on_force_evict(key)

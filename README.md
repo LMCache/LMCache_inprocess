@@ -32,6 +32,8 @@ Partial lookup-send failures retire the matching local generation and attempt
 nonblocking worker cleanup; cleanup delivery is not guaranteed on failure.
 Disk put preparation failures roll back their reservations; failures sending
 an ADMIT notification after local publication are logged and are not retried.
+Reference acquisition failure also rolls back admission when the failed
+acquisition has not changed the reference count.
 The disk test fixture waits for its event-loop workers to exit. Backend close
 waits for disk workers before closing the notification sender; concurrent new
 submissions and real notification delivery during shutdown remain unverified.
