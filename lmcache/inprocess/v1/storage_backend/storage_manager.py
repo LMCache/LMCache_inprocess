@@ -1733,8 +1733,9 @@ class StorageManager:
             self._tier_epoch_inflight.pop(lookup_id, None)
             self._tier_open.discard(lookup_id)
         elif self._tier_epoch_inflight.get(lookup_id) == epoch:
-            self._tier_epoch_inflight[lookup_id] = max(active)
-            self._tier_open.add(lookup_id)
+            # Keep the failed newer epoch as a fence until older attempts
+            # finish; promoting an older one could publish a stale result.
+            self._tier_open.discard(lookup_id)
 
     @_locked_tier_state
     def abort_tier_load(self, lookup_id: str, epoch: int = 0) -> bool:

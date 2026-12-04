@@ -281,8 +281,8 @@ def test_engine_rolls_back_only_new_registration_on_schedule_failure(
         assert not manager._tier_epoch_inflight
     else:
         assert manager._tier_active_epochs == {"req": {other_epoch}}
-        assert manager._tier_epoch_inflight == {"req": other_epoch}
-        assert manager._tier_open == {"req"}
+        assert manager._tier_epoch_inflight == {"req": max(2, other_epoch)}
+        assert manager._tier_open == ({"req"} if other_epoch > 2 else set())
 
 
 def test_duplicate_tier_registration_is_not_claimed_twice():
@@ -290,3 +290,59 @@ def test_duplicate_tier_registration_is_not_claimed_twice():
     assert manager.note_tier_lookup_started("req", 2)
     assert not manager.note_tier_lookup_started("req", 2)
     assert manager._tier_active_epochs == {"req": {2}}
+
+
+def test_failed_newer_schedule_does_not_revive_older_lookup(monkeypatch):
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    class Backend:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.pins = 1
+
+        async def batched_async_contains(self, _id, _keys, should_pin):
+            self.started.set()
+            await self.release.wait()
+            if should_pin:
+                self.pins += 1
+            return 1
+
+        def unpin(self, _key):
+            self.pins -= 1
+
+    async def run():
+        backend = Backend()
+        manager = _manager(True, backend)
+        old = asyncio.create_task(
+            manager.async_lookup_and_prefetch("req", ["old"], [0, 4], pin=True, epoch=1)
+        )
+        try:
+            await asyncio.wait_for(backend.started.wait(), 3)
+            engine = LMCacheEngine.__new__(LMCacheEngine)
+            engine.storage_manager = manager
+            engine.token_database = SimpleNamespace(process_tokens=lambda **kwargs: [])
+            engine.retrieve_locations = None
+            engine.use_layerwise = False
+
+            def fail(*_args, **_kwargs):
+                raise RuntimeError("cannot schedule")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(asyncio, "run_coroutine_threadsafe", fail)
+                with pytest.raises(RuntimeError, match="cannot schedule"):
+                    engine.async_lookup_and_prefetch(
+                        "req", hashes=[], offsets=[], epoch=2
+                    )
+            assert manager._tier_epoch_inflight["req"] == 2
+            backend.release.set()
+            await old
+            assert backend.pins == 1
+            assert manager.async_lookup_server.epochs == []
+            assert not manager.tier_queue.has_waiting()
+            assert not manager._tier_epoch_inflight
+        finally:
+            backend.release.set()
+            await asyncio.gather(old, return_exceptions=True)
+
+    asyncio.run(run())
