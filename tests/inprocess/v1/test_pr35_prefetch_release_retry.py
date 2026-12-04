@@ -528,3 +528,133 @@ def test_close_blocks_while_split_drain_is_queued():
         assert not manager.tier_queue.has_waiting()
 
     asyncio.run(run())
+
+
+def test_cancelled_split_aggregate_waits_for_child_reclaim():
+    import asyncio
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+    from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
+
+    class Backend:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.gate = asyncio.Event()
+            self.close = MagicMock()
+            self.obj = MagicMock(is_pinned=False)
+
+        async def batched_get_non_blocking(self, *_args):
+            self.started.set()
+            await self.gate.wait()
+            return [self.obj]
+
+    async def run():
+        backend = Backend()
+        manager = _manager(True, backend)
+        manager._prefetch_lifecycle_lock = threading.Lock()
+        manager._prefetch_inflight = 0
+        manager._prefetch_closing = False
+        manager.storage_backends = {"backend": backend}
+        manager.event_manager = EventManager()
+        manager.async_serializer = SimpleNamespace(run=lambda coro, _n: coro)
+        manager.thread = MagicMock()
+        manager.thread.is_alive.return_value = False
+        load = TierLoad(
+            num_chunks=1,
+            tiers=[TierRead(backend, ["key"], 1, [0, 4])],
+            cum_chunk_lengths_total=[0, 4],
+            tier_expected_chunks=[1],
+            keys_per_chunk=1,
+            epoch=1,
+            owns_lookup_pins=False,
+        )
+        assert manager.tier_queue.note_lookup("r", 4, load)[0]
+        assert manager.tier_queue.take_next_fitting(lambda _load: True) is not None
+        assert manager.begin_prefetch_query()
+        manager._launch_tier_get("r", load)
+        manager.finish_prefetch_query()
+        await asyncio.wait_for(backend.started.wait(), 3)
+        future = manager.event_manager.events[EventType.LOADING][EventStatus.ONGOING][
+            "r"
+        ]
+        future.cancel()
+        for _ in range(100):
+            if (
+                manager.event_manager.get_event_status(EventType.LOADING, "r")
+                == EventStatus.NOT_FOUND
+            ):
+                break
+            await asyncio.sleep(0.01)
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            manager.close()
+        backend.close.assert_not_called()
+        backend.gate.set()
+        for _ in range(100):
+            if not manager._prefetch_inflight:
+                break
+            await asyncio.sleep(0.01)
+        assert manager._prefetch_inflight == 0
+        backend.obj.ref_count_down.assert_called_once_with()
+        manager.close()
+        backend.close.assert_called_once_with()
+
+    asyncio.run(run())
+
+
+def test_split_partial_launch_failure_releases_close_count():
+    import asyncio
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.event_manager import EventManager
+    from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
+
+    class Backend:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def batched_get_non_blocking(self, *_args):
+            if self.fail:
+                raise RuntimeError("injected GET setup")
+
+            async def read():
+                await asyncio.sleep(0.01)
+                return []
+
+            return read()
+
+    async def run():
+        first, second = Backend(), Backend(fail=True)
+        manager = _manager(True, first)
+        manager._prefetch_lifecycle_lock = threading.Lock()
+        manager._prefetch_inflight = 0
+        manager._prefetch_closing = False
+        manager.storage_backends = {}
+        manager.event_manager = EventManager()
+        manager.async_serializer = SimpleNamespace(run=lambda coro, _n: coro)
+        manager.thread = MagicMock()
+        manager.thread.is_alive.return_value = False
+        load = TierLoad(
+            num_chunks=2,
+            tiers=[
+                TierRead(first, ["a"], 1, [0, 4]),
+                TierRead(second, ["b"], 1, [0, 4]),
+            ],
+            cum_chunk_lengths_total=[0, 4, 8],
+            tier_expected_chunks=[1, 1],
+            keys_per_chunk=1,
+            epoch=1,
+            owns_lookup_pins=False,
+        )
+        assert manager.tier_queue.note_lookup("r", 8, load)[0]
+        assert manager.tier_queue.take_next_fitting(lambda _load: True) is not None
+        assert manager.begin_prefetch_query()
+        with pytest.raises(RuntimeError, match="injected GET setup"):
+            manager._launch_tier_get("r", load)
+        manager.finish_prefetch_query()
+        for _ in range(100):
+            if not manager._prefetch_inflight:
+                break
+            await asyncio.sleep(0.01)
+        assert manager._prefetch_inflight == 0
+        manager.close()
+
+    asyncio.run(run())
