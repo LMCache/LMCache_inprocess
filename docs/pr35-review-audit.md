@@ -2,31 +2,31 @@
 
 来源：用户提供的 2026-12-01 邮件，针对 PR 原始提交 `3239d2c5f9`。编号按邮件出现顺序，并非 GitHub 讨论编号。邮件中的 AI 评审可能有误，逐条需核实。
 
-本表用于定位证据，不代表对应问题已解决。候选测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、完整部署和远端 PR 状态需另行核验。候选尚未完整拆分；调度 hook、重复读取与磁盘候选已在本地组合并经受控测试，真实 vLLM/GPU 和完整运行时尚未验证。
+本表用于定位证据，不代表对应问题已全部解决。2026-12-05 核对时，PR #35 已更新至 `6f94b21`、仍开放、GitHub 显示无合并冲突但需要审查批准，尚无 CI 检查结果。用户决定暂不拆分大 PR。测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、RDMA 和完整部署尚未验证。GitHub 原 AI 评审后来显示已撤回；本表仍依据用户提供的邮件核对问题。
 
 “候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的本地异步 CPU/磁盘重复读取已在本地默认启用；其他后端和逐层模式尚未实现或验证。编号 6 的 chunk statistics 与命中率限制包装已本地支持；bypass 和外部客户端组合仍被拒绝。所有条目都需要按当前最终 diff 和适用场景重新核验。
 
 | 序号 | 邮件级别 | 原评审主题 | 线索与下一步 |
 | --- | --- | --- | --- |
 | 1 | blocker | Unconditional pre-evict/drop drops every store when pre_evict_for_save returns 0 (PD, Maru, local_cpu off, hidden free list) | 保存准入不可用时的回退计划；适配器与实际引擎准入方法的受控组合测试见 [验证计划](pr35-save-fallback-integration-plan.md)，真实 PD/GPU 未验证 |
-| 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | 未消费预取的结束清理计划；注意力元数据缺失时的预取清理计划 |
-| 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | PR #35 与上游 main 整合计划 |
+| 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | `test_pr35_unused_prefetch.py` 覆盖无法读取、逐层、blending、正在进行及缺失注意力元数据；普通引擎关闭的未消费结果和失败重试见 [计划](pr35-close-unconsumed-prefetch-plan.md)。真实 GPU/vLLM 与全部并发交错尚未验证 |
+| 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | 上游 `5ce4eeb` 已合入当前分支；固定依赖环境下 wheel 冒烟 6 项及导入检查通过。上游 dev、其他 Python 版本和真实 CI 仍未验证 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | tier 查询和读取交接的线程同步计划 |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
 | 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计及命中率限制包装见 [统计计划](pr35-split-statistics-plan.md) 和 [限额计划](pr35-split-hit-limit-plan.md)，bypass 与外部客户端仍待处理 |
 | 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | epoch 0 清理已完成预取计划 |
-| 8 | major | Per-request tier dictionaries grow without bound | 分层代次回收计划；未匹配取消的保留上限及指标见 [计划](pr35-cancelled-epochs-plan.md)，超时/超限后迟到消息不再保证拦截 |
+| 8 | major | Per-request tier dictionaries grow without bound | 未匹配取消有 TTL、容量限制及指标；超时/超限后迟到消息不再保证拦截。失败释放队列有积压指标，但持续故障时仍可能增长 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |
 | 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 磁盘部分读取前缀与准备失败回滚计划 |
 | 11 | major | Split-pool eviction ignores the configured cache policy | 分池淘汰遵循缓存策略计划 |
-| 12 | major | PR mixes six independent changes; split it | 拆分候选：独立磁盘写线程池计划；尚未形成完整拆分 |
+| 12 | major | PR mixes six independent changes; split it | 用户明确决定暂不拆分，当前 PR 保持完整改动；维护者是否接受尚未知 |
 | 13 | major | Tier abort state is changed from two threads without a lock | tier 查询和读取交接的线程同步计划 |
-| 14 | major | New per-lookup maps can grow for the life of the process | 分层请求代次记录回收计划；请求结束后的调度状态清理计划 |
+| 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理及调度端代次、部分响应指标已实现；仍需核查异常及长期运行边界，见 [计划](pr35-scheduler-metrics-plan.md) |
 | 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
 | 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，其他后端仍未完成 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | 保存中途分配失败回滚与事件计划 |
-| 19 | minor | Other in-flight containers need the same safeguard | 请求结束后的调度状态清理计划；仍需逐容器核对 |
+| 19 | minor | Other in-flight containers need the same safeguard | 已过滤旧协议未知/完成后的迟到响应，并跟踪部分发送；同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，仍需核对其他容器 |
 | 20 | minor | Exceptions are swallowed without a warning log | 审查中的异常回退日志计划；仍需逐处核对 |
 | 21 | minor | Unused parameters, methods and fields are kept | 删除审查指出的无用预算与前缀助手计划；仍需逐项核对 |
 | 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |
@@ -53,9 +53,10 @@
 | 43 | minor | Stringly-typed protocol and weak typing on new APIs | 异步响应 kind 类型与消息兼容计划；其他接口仍需逐项核实 |
 | 44 | nit | Benchmark changelog prepended to package README | README 审查整理计划 |
 
-## 当前交付缺口
+## 当前交付缺口（核对时点：2026-12-05）
 
-- 完整功能候选相对于 `15b228d` 当前涉及 82 个文件；不能把它当作已完成拆分的小 PR。
-- 磁盘、重复读取和 vLLM hook 已本地组合并通过受控回归；这些测试尚不能证明组合满足所有生产场景。
-- 每个评审项需要在拟提交的最终差异上对应代码和测试，再核实兼容性、资源所有权、故障恢复与实际设备。
-- 远端 PR 尚需根据最新 GitHub 状态重新核对；本表不代表已经更新远端或回复维护者。
+- 相对已合入的上游 `5ce4eeb`，当前变更涉及 124 个文件；用户决定暂不拆分，维护者尚未批准。
+- CI 固定版本的 Ruff、isort、codespell、Buildkite 静态检查和 wheel 内容检查在本地通过；安装后冒烟测试 6 项、指定 CPU 测试 137 项通过，但 GitHub 当前未报告检查结果，不能称为远端 CI 通过。
+- 旧协议同 ID 重用时无法辨别极迟响应；取消记录超过 TTL/容量后无法保证拦截；持续释放失败可能积压。后台关闭的极端交错仍需检查。
+- P2P/远程等后端及逐层/blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
+- 编号 1–44 均需在最终差异上逐条核实，现有测试和链接不代表全部问题已经解决。没有代用户发送新的维护者回复。
