@@ -41,7 +41,7 @@
 | 31 | minor | Public APIs lack precise types and docstrings | 分配用途类型与运行时校验计划；异步响应 kind 类型与消息兼容计划，仍需逐项检查 |
 | 32 | minor | Violates team rule v0016c1-002 | 当前非零 epoch 提前返回后仍在队列分支前计算 current；需判断是否继续收窄 |
 | 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
-| 34 | minor | Violates team rule v0027c1-002 | README 审查整理计划；`abort_tier_load` 等说明仍需精简核对 |
+| 34 | minor | Violates team rule v0027c1-002 | README 已改为当前状态摘要，逐次历史可在 Git 记录中查看；`abort_tier_load` 等说明仍需精简核对 |
 | 35 | nit | Comments justify code by outside modules and benchmarks | 需逐处核实 |
 | 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 需核实当前路径 |
 | 37 | nit | String parameters with fixed values do not list them | 分配用途类型与运行时校验计划；异步响应 kind 类型与消息兼容计划，仍需逐项检查 |
@@ -51,7 +51,7 @@
 | 41 | minor | Reaches into private members of other classes and packages | 空闲列表无锁时回退计划；其他私有接口仍需逐项核实 |
 | 42 | minor | Duplicated alignment helpers and imports inside functions | 统一保存与预取 chunk 对齐计划；其他导入仍需逐项核实 |
 | 43 | minor | Stringly-typed protocol and weak typing on new APIs | 异步响应 kind 类型与消息兼容计划；其他接口仍需逐项核实 |
-| 44 | nit | Benchmark changelog prepended to package README | README 审查整理计划 |
+| 44 | nit | Benchmark changelog prepended to package README | README 已删除逐次工作流水，保留简短完成与未完成状态；历史可在 Git 记录中查看 |
 
 ## 当前交付缺口（核对时点：2026-12-05）
 
