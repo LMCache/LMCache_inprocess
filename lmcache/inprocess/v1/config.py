@@ -725,7 +725,6 @@ def validate_split_lookup_config(config) -> None:
     ratio = getattr(config, "hit_miss_ratio", None)
     if (
         getattr(config, "enable_scheduler_bypass_lookup", False)
-        or getattr(config, "enable_chunk_statistics", False)
         or (ratio is not None and 0 <= ratio <= 1)
         or getattr(config, "external_lookup_client", None) is not None
     ):

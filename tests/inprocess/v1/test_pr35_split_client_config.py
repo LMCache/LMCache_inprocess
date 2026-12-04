@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -8,6 +9,14 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import LMCacheConnectorV
 from lmcache.inprocess.integration.vllm import vllm_v1_adapter as adapter_module
 from lmcache.inprocess.v1 import config as config_module
 from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory
+from lmcache.inprocess.v1.lookup_client.chunk_statistics_lookup_client import (
+    ChunkStatisticsLookupClient,
+)
+from tests.inprocess.integration.vllm.test_pr35_public_schedule_hook import (
+    Client,
+    make_impl,
+    request,
+)
 
 
 def config(**kwargs):
@@ -27,7 +36,6 @@ def config(**kwargs):
     "option,value",
     [
         ("enable_scheduler_bypass_lookup", True),
-        ("enable_chunk_statistics", True),
         ("hit_miss_ratio", 0.5),
         ("external_lookup_client", "plugin"),
     ],
@@ -72,6 +80,7 @@ def test_scheduler_accepts_client_with_all_split_capabilities():
         "preloaded_tokens",
         "submit_lookup",
         "cancel_lookup",
+        "retire_lookup",
     )
     admission = SimpleNamespace(
         **{
@@ -119,3 +128,100 @@ def test_incompatible_scheduler_client_closes_manager_before_start(monkeypatch):
         )
     manager.stop_services.assert_called_once()
     manager.start_services.assert_not_called()
+
+
+def test_split_allows_statistics_wrapper_config():
+    config_module.validate_split_lookup_config(config(enable_chunk_statistics=True))
+
+
+def statistics_wrapper(inner):
+    wrapper = ChunkStatisticsLookupClient.__new__(ChunkStatisticsLookupClient)
+    wrapper.actual_lookup_client = inner
+    wrapper.lock = threading.RLock()
+    wrapper.enabled = True
+    wrapper.request_seen = set()
+    wrapper.lookup_time = 0.0
+    wrapper.record_time = 0.0
+    wrapper.check_exit_time = 0.0
+    wrapper.recorder = SimpleNamespace(record_async=MagicMock())
+    wrapper._check_exit_conditions = MagicMock()
+    return wrapper
+
+
+def test_split_statistics_wrapper_records_once_through_scheduler_hook():
+    inner = Client()
+    wrapper = statistics_wrapper(inner)
+    connector = make_impl(wrapper)
+    connector._validate_split_lookup_client()
+    req = request("wrapped")
+    assert connector.get_num_new_matched_tokens(req, 0) is None
+    assert connector.get_num_new_matched_tokens(req, 0) is None
+    assert inner.sent == ["wrapped"]
+    wrapper.recorder.record_async.assert_called_once_with(req.all_token_ids, "wrapped")
+    inner.tier_admission.note("wrapped", "preloaded", 8)
+    assert connector.get_num_new_matched_tokens(req, 0) == 8
+    assert connector.get_num_new_matched_tokens(req, 0) == 8
+    wrapper.retire_lookup("wrapped")
+    assert inner.retired == ["wrapped"]
+    assert wrapper.lookup_phase("wrapped") == "absent"
+
+
+def test_split_statistics_submit_failure_is_not_recorded():
+    inner = SimpleNamespace(
+        submit_lookup=MagicMock(side_effect=RuntimeError("send failed"))
+    )
+    wrapper = statistics_wrapper(inner)
+    with pytest.raises(RuntimeError, match="send failed"):
+        wrapper.submit_lookup([1, 2], "r")
+    wrapper.recorder.record_async.assert_not_called()
+    assert not wrapper.request_seen
+
+
+def test_split_statistics_forwards_cancel_and_duplicate_submission():
+    inner = Client()
+    wrapper = statistics_wrapper(inner)
+    assert wrapper.submit_lookup([1, 2], "r") is True
+    assert wrapper.submit_lookup([1, 2], "r") is False
+    wrapper.recorder.record_async.assert_called_once_with([1, 2], "r")
+    wrapper.cancel_lookup("r")
+    assert inner.cancelled == ["r"]
+    assert wrapper.lookup_phase("r") == "miss"
+
+
+def test_factory_creates_real_statistics_wrapper_for_split(monkeypatch):
+    from lmcache.inprocess.v1.lookup_client import lmcache_async_lookup_client
+
+    inner = Client()
+    inner.close = MagicMock()
+    monkeypatch.setattr(
+        lmcache_async_lookup_client, "LMCacheAsyncLookupClient", lambda *_args: inner
+    )
+    cfg = config_module.LMCacheEngineConfig.from_defaults(
+        split_metadata_lookup=True,
+        enable_async_loading=True,
+        enable_chunk_statistics=True,
+        extra_config={
+            "chunk_statistics_mem_bf_expected_chunks": 1000,
+            "chunk_statistics_mem_bf_false_positive_rate": 0.01,
+        },
+    )
+    wrapper = LookupClientFactory.create_lookup_client(cfg, None)
+    assert isinstance(wrapper, ChunkStatisticsLookupClient)
+    try:
+        wrapper.start_statistics()
+        assert wrapper.submit_lookup(list(range(16)), "r")
+        assert not wrapper.submit_lookup(list(range(16)), "r")
+        assert wrapper.get_statistics()["total_requests"] == 1
+        assert wrapper.tier_admission is inner.tier_admission
+    finally:
+        wrapper.close()
+    inner.close.assert_called_once_with()
+
+
+def test_statistics_wrapper_cannot_mask_missing_inner_split_method():
+    inner = Client()
+    inner.cancel_lookup = None
+    wrapper = statistics_wrapper(inner)
+    connector = make_impl(wrapper)
+    with pytest.raises(ValueError, match="actual_lookup_client.cancel_lookup"):
+        connector._validate_split_lookup_client()

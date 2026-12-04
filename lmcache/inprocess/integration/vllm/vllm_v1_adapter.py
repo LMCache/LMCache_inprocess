@@ -1605,10 +1605,18 @@ class LMCacheConnectorV1Impl:
             "preloaded_tokens",
             "submit_lookup",
             "cancel_lookup",
+            "retire_lookup",
         )
         missing = [
             name for name in methods if not callable(getattr(client, name, None))
         ]
+        wrapped = getattr(client, "actual_lookup_client", None)
+        if wrapped is not None and wrapped is not client:
+            missing.extend(
+                f"actual_lookup_client.{name}"
+                for name in methods
+                if not callable(getattr(wrapped, name, None))
+            )
         admission = getattr(client, "tier_admission", None)
         missing.extend(
             f"tier_admission.{name}"

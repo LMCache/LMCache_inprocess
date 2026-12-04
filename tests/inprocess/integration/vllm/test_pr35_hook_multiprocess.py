@@ -12,7 +12,11 @@ import pytest
 import torch
 import zmq
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+from lmcache.inprocess.v1.lookup_client.chunk_statistics_lookup_client import (
+    ChunkStatisticsLookupClient,
+)
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupClient,
@@ -72,9 +76,12 @@ def wait_for_file(path, process, timeout=30):
     raise AssertionError(f"worker did not produce {path.name}")
 
 
+@pytest.mark.parametrize("statistics", [False, True])
 @pytest.mark.parametrize("hbm_free", [False, True])
 @pytest.mark.parametrize("skip_phase", [None, "pending", "ready"])
-def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free, skip_phase):
+def test_request_hook_uses_real_ipc_across_processes(
+    tmp_path, hbm_free, skip_phase, statistics
+):
     engine_id = "pr35_" + uuid.uuid4().hex[:12]
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
@@ -105,7 +112,19 @@ def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free, skip_ph
             (),
             {"process_tokens": lambda self, tokens, make_key: [(0, 4, 123)]},
         )()
-        impl = make_impl(client)
+        wrapper = None
+        if statistics:
+            wrapper = ChunkStatisticsLookupClient.__new__(ChunkStatisticsLookupClient)
+            wrapper.actual_lookup_client = client
+            wrapper.lock = threading.RLock()
+            wrapper.enabled = True
+            wrapper.request_seen = set()
+            wrapper.lookup_time = 0.0
+            wrapper.record_time = 0.0
+            wrapper.check_exit_time = 0.0
+            wrapper.recorder = SimpleNamespace(record_async=MagicMock())
+            wrapper._check_exit_conditions = MagicMock()
+        impl = make_impl(wrapper if wrapper is not None else client)
         if hbm_free:
             impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
         req = request("request")
@@ -131,6 +150,10 @@ def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free, skip_ph
                 assert impl.get_num_new_matched_tokens(req, 0) == 0
                 assert impl.get_num_new_matched_tokens(req, 0) == 0
         assert (tmp_path / "requests").read_text().splitlines() == [f"request:{epoch}"]
+        if wrapper is not None:
+            wrapper.recorder.record_async.assert_called_once_with(
+                req.all_token_ids, "request"
+            )
         if skip_phase is None:
             client.retire_lookup("request")
         wait_for_file(tmp_path / "cleanup", process)
