@@ -36,7 +36,9 @@ IPC tests cover retiring pending and ready lookups, including late responses;
 the worker engine is a stand-in that records cleanup calls. In legacy mode, a
 completed lookup switched to prefix bypass is retired on the calling thread,
 with retry after send failure and ID reuse blocked until the send completes.
-A still-pending legacy lookup switched to bypass remains unresolved.
+A pending legacy lookup switched to bypass is retained for later scheduler-thread
+cleanup; if its response arrives after the last scheduler cleanup opportunity,
+automatic cleanup remains unresolved.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 

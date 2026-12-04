@@ -1718,8 +1718,12 @@ class LMCacheConnectorV1Impl:
                 retire_completed = getattr(
                     self.lookup_client, "retire_completed_legacy_lookup", None
                 )
-                if callable(retire_completed):
-                    retire_completed(req_id)
+                if callable(retire_completed) and not retire_completed(req_id):
+                    abandon = getattr(
+                        self.lookup_client, "abandon_pending_legacy_lookup", None
+                    )
+                    if callable(abandon):
+                        abandon(req_id)
             return 0
 
         lookup_epoch = 0
@@ -2231,6 +2235,10 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        if self.lookup_client is not None:
+            drain = getattr(self.lookup_client, "drain_completed_legacy_aborts", None)
+            if callable(drain):
+                drain()
         for state in (
             getattr(self, "load_specs", None),
             getattr(self, "_requests_priority", None),

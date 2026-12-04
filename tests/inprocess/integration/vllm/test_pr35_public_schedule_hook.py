@@ -173,6 +173,45 @@ def test_legacy_skip_retries_failed_completed_cleanup():
     assert client._send_cleanup_message.call_count == 2
 
 
+@pytest.mark.parametrize("complete_before_finish", [False, True])
+def test_legacy_pending_skip_keeps_cleanup_until_scheduler_can_send(
+    complete_before_finish,
+):
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.tier_admission = None
+    client.lock = threading.Lock()
+    client.reqs_status = {"skip": None}
+    client.first_lookup_time = {"skip": 1.0}
+    client.aborted_lookups = set()
+    client._legacy_retiring = set()
+    client._send_cleanup_message = MagicMock()
+    impl = make_impl(client)
+    impl.config.split_metadata_lookup = False
+    impl.config.get_extra_config_value = lambda *_args: False
+    req = request("skip")
+    req.skip_reading_prefix_cache = True
+    req.status = None
+
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.aborted_lookups == {"skip"}
+    client.clear_lookup_status("skip")
+    assert "skip" in client.reqs_status
+    if complete_before_finish:
+        client.reqs_status["skip"] = 8
+    impl.request_finished(req, [])
+    if complete_before_finish:
+        client._send_cleanup_message.assert_called_once_with("skip")
+        assert "skip" not in client.reqs_status
+    else:
+        client._send_cleanup_message.assert_not_called()
+        assert client.reqs_status["skip"] is None
+        assert "skip" in client.aborted_lookups
+        client.reqs_status["skip"] = 8
+        client.drain_completed_legacy_aborts()
+        client._send_cleanup_message.assert_called_once_with("skip")
+    assert client.lookup_cache("skip") == -1
+
+
 def test_legacy_cleanup_blocks_id_reuse_until_send_finishes():
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
     client.tier_admission = None
