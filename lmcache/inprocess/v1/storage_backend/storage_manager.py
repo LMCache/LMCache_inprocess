@@ -1887,6 +1887,19 @@ class StorageManager:
             if backend_name == "LocalCPUBackend" or backend_name == "LocalDiskBackend":
                 backend.touch_cache()
 
+    def remove_pd_if_owned(
+        self,
+        key: CacheEngineKey,
+        memory_obj: MemoryObj,
+        locations: Optional[List[str]] = None,
+    ) -> bool:
+        """Remove a matching PD object without touching other storage tiers."""
+        if locations is not None and "PDBackend" not in locations:
+            return False
+        backend = self.storage_backends.get("PDBackend")
+        remove = getattr(backend, "remove_if_owned", None)
+        return bool(remove(key, memory_obj)) if callable(remove) else False
+
     def remove(
         self,
         key: CacheEngineKey,

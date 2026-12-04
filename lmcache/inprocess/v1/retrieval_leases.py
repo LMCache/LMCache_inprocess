@@ -25,6 +25,7 @@ class RetrievalLeases:
         self._reader_threads: dict[int, int] = {}
         self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, bool], ...]] = {}
         self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
+        self._retiring_remove: dict[tuple[str, int], Any] = {}
         self._pending: dict[tuple[str, int], list[bool]] = {}
 
     def begin_lookup(self, req_id: str, epoch: int):
@@ -173,7 +174,7 @@ class RetrievalLeases:
                 )
             return self.borrow(req_id, epoch)
 
-    def retire_or_abandon(self, event_manager, req_id: str, epoch: int):
+    def retire_or_abandon(self, event_manager, req_id: str, epoch: int, remove=None):
         """Retire owned results or return a done event for caller cleanup."""
         with self._lock:
             key = (req_id, epoch)
@@ -181,13 +182,13 @@ class RetrievalLeases:
             if pending is not None:
                 pending[0] = True
             if key in self._entries or key in self._retiring:
-                self.retire(req_id, epoch)
+                self.retire(req_id, epoch, remove=remove)
                 return None
             return event_manager.abandon_or_take_done(
                 EventType.LOADING, req_id, epoch=epoch or None
             )
 
-    def retire(self, req_id: str, epoch: int) -> bool:
+    def retire(self, req_id: str, epoch: int, remove=None) -> bool:
         """Retire this generation; retry failed releases on a later call."""
         key = (req_id, epoch)
         failures = []
@@ -197,10 +198,23 @@ class RetrievalLeases:
                 entries = self._entries.pop(key, None)
                 if entries is None:
                     return False
-                pending = [[obj, owns_pin, True] for _, obj, owns_pin in entries]
+                pending = [
+                    [obj, owns_pin, True, item_key, remove is not None]
+                    for item_key, obj, owns_pin in entries
+                ]
                 self._retiring[key] = pending
+                if remove is not None:
+                    self._retiring_remove[key] = remove
+            remove = self._retiring_remove.get(key)
             for item in pending:
-                obj, owns_pin, owns_ref = item
+                obj, owns_pin, owns_ref, item_key, needs_remove = item
+                if needs_remove:
+                    try:
+                        remove(item_key, obj)
+                        item[4] = False
+                    except Exception as exc:
+                        failures.append(exc)
+                        continue
                 if owns_pin:
                     try:
                         obj.unpin()
@@ -216,18 +230,19 @@ class RetrievalLeases:
                         failures.append(exc)
             if not failures:
                 del self._retiring[key]
+                self._retiring_remove.pop(key, None)
         if failures:
             raise RuntimeError("Failed to retire retrieval lease") from failures[0]
         return True
 
-    def retire_all(self) -> None:
+    def retire_all(self, remove=None) -> None:
         """Attempt every currently owned or partially retired generation."""
         with self._lock:
             keys = set(self._entries) | set(self._retiring)
         failures = []
         for req_id, epoch in keys:
             try:
-                self.retire(req_id, epoch)
+                self.retire(req_id, epoch, remove=remove)
             except Exception as exc:
                 failures.append(exc)
         if failures:
@@ -240,6 +255,7 @@ class RetrievalLeases:
             if not self._closing or key in self._entries or key in self._retiring:
                 raise RuntimeError("Cannot adopt detached retrieval results")
             self._retiring[key] = [
-                [obj, owns_pin, True] for _, obj, owns_pin in entries
+                [obj, owns_pin, True, item_key, False]
+                for item_key, obj, owns_pin in entries
             ]
         self.retire(req_id, epoch)

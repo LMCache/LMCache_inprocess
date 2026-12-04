@@ -38,6 +38,8 @@ from lmcache.inprocess.v1.gpu_connector import GPUConnectorInterface
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+from lmcache.inprocess.v1.storage_backend.pd_backend import PDBackend
+from lmcache.inprocess.v1.storage_backend.pd_backend_async import PDBackendAsync
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
 from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
@@ -918,7 +920,7 @@ def test_repeatable_lease_respects_new_mask(cache_case):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="remove-after-retrieve does not yet transfer pin/reference ownership",
+    reason="CPU-tier deferred removal after independent unpin is not implemented",
 )
 def test_repeatable_lease_preserves_independent_pins_with_remove_after(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
@@ -938,6 +940,76 @@ def test_repeatable_lease_preserves_independent_pins_with_remove_after(cache_cas
     assert [obj.metadata.pin_count for obj in cache_case.memory_objs] == [2, 2, 2]
     engine.lookup_unpin("A")
     assert [obj.metadata.pin_count for obj in cache_case.memory_objs] == [1, 1, 1]
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+        assert not backend.contains(key)
+
+
+@pytest.mark.parametrize("backend_type", [PDBackend, PDBackendAsync])
+@pytest.mark.parametrize("retire_during_copy", [False, True])
+def test_repeatable_pd_lease_removes_owner_by_identity(
+    cache_case, backend_type, retire_during_copy
+):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine.config.enable_pd = True
+    engine.config.pd_backend_mode = "sync" if backend_type is PDBackend else "async"
+    engine.remove_after_retrieve = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key = cache_case.keys[0]
+    obj = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    backend = backend_type.__new__(backend_type)
+    backend.data_lock = threading.Lock()
+    backend.data = {key: obj}
+    engine.storage_manager.storage_backends = OrderedDict([("PDBackend", backend)])
+    obj.ref_count_up()  # Prefetch event owns a separate reference.
+    _complete_prefetch(engine, [(key, obj)])
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {key: False})
+    if retire_during_copy:
+
+        def retire_during_transfer(*args, **kwargs):
+            engine.lookup_unpin("A")
+            assert key not in backend.data
+            assert obj.get_ref_count() == 1
+
+        cache_case.connector.batched_to_gpu.side_effect = retire_during_transfer
+        assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    else:
+        for _ in range(2):
+            assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+        assert obj.get_ref_count() == 2 and backend.data[key] is obj
+        engine.lookup_unpin("A")
+    assert key not in backend.data
+    assert obj.get_ref_count() == 0
+
+
+@pytest.mark.parametrize("backend_type", [PDBackend, PDBackendAsync])
+def test_repeatable_pd_lease_does_not_remove_replacement(cache_case, backend_type):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine.config.enable_pd = True
+    engine.remove_after_retrieve = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key = cache_case.keys[0]
+    old = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    new = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    backend = backend_type.__new__(backend_type)
+    backend.data_lock = threading.Lock()
+    backend.data = {key: old}
+    engine.storage_manager.storage_backends = OrderedDict([("PDBackend", backend)])
+    old.ref_count_up()
+    _complete_prefetch(engine, [(key, old)])
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {key: False})
+    assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+    old.ref_count_down()  # Model the old backend owner releasing on replacement.
+    backend.data[key] = new
+    engine.lookup_unpin("A")
+    assert old.get_ref_count() == 0
+    assert backend.data[key] is new and new.get_ref_count() == 1
+    backend.data.clear()
+    new.ref_count_down()
 
 
 @pytest.mark.parametrize("fail_extra_ref", [False, True])

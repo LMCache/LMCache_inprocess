@@ -1095,6 +1095,12 @@ class LMCacheEngine:
         # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
         for key, memory_obj, _, _ in reordered_chunks:
             if self.remove_after_retrieve and not self._is_passive():
+                if (
+                    self.async_loading
+                    and getattr(self, "_repeat_retrieval_leases", None) is not None
+                ):
+                    memory_obj.ref_count_down()
+                    continue
                 assert self.storage_manager is not None
                 self.storage_manager.remove(key, self.retrieve_locations)
                 # Sync PDBackend.remove() does NOT call ref_count_down() internally
@@ -1698,7 +1704,10 @@ class LMCacheEngine:
             future = None
             if leases is not None:
                 future = leases.retire_or_abandon(
-                    self.event_manager, lookup_id, int(epoch)
+                    self.event_manager,
+                    lookup_id,
+                    int(epoch),
+                    remove=self._repeat_pd_remove_callback(),
                 )
             storage = getattr(self, "storage_manager", None)
             abort = getattr(storage, "abort_tier_load", None) if storage else None
@@ -1872,11 +1881,27 @@ class LMCacheEngine:
 
         return num_tokens
 
+    def _repeat_pd_remove_callback(self):
+        if not getattr(self, "async_loading", False) or not getattr(
+            self, "remove_after_retrieve", False
+        ):
+            return None
+
+        def remove(key, memory_obj):
+            assert self.storage_manager is not None
+            self.storage_manager.remove_pd_if_owned(
+                key, memory_obj, self.retrieve_locations
+            )
+
+        return remove
+
     @_lmcache_nvtx_annotate
     def lookup_unpin(self, lookup_id: str, epoch: int = 0) -> None:
         self._reclaim_failed_transfers()
         leases = getattr(self, "_repeat_retrieval_leases", None)
-        if leases is not None and leases.retire(lookup_id, int(epoch)):
+        if leases is not None and leases.retire(
+            lookup_id, int(epoch), remove=self._repeat_pd_remove_callback()
+        ):
             self._drain_after_host_return()
         if lookup_id in self.lookup_pins:
             assert self.storage_manager is not None
@@ -1966,7 +1991,7 @@ class LMCacheEngine:
             )
 
         if leases is not None:
-            leases.retire_all()
+            leases.retire_all(remove=self._repeat_pd_remove_callback())
             while event := self.event_manager.pop_next_done(EventType.LOADING):
                 lookup_id, future = event
                 try:

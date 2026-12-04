@@ -144,6 +144,21 @@ def test_concurrent_retirement_releases_once():
     obj.ref_count_down.assert_called_once()
 
 
+def test_retirement_retries_identity_removal_before_releasing_lease():
+    obj = MagicMock()
+    remove = MagicMock(side_effect=[RuntimeError("remove failed"), None])
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("k", obj, True)])
+    with pytest.raises(RuntimeError, match="Failed to retire"):
+        leases.retire("r", 1, remove=remove)
+    obj.unpin.assert_not_called()
+    obj.ref_count_down.assert_not_called()
+    assert leases.retire("r", 1)
+    assert remove.call_count == 2
+    obj.unpin.assert_called_once()
+    obj.ref_count_down.assert_called_once()
+
+
 def _done_event(manager, obj, epoch):
     loop = asyncio.new_event_loop()
     try:

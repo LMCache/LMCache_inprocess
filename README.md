@@ -37,12 +37,12 @@ to avoid waiting on work that only that thread can complete.
 Waiting for tracked work uses `blocking_timeout_secs`; a timeout keeps storage
 open and allows close to be retried after the work finishes.
 The remove-after-retrieve combination has a documented expected-failure test:
-forced CPU removal currently clears independent pins held by another owner.
+CPU-tier deletion after independent pins are released is not implemented.
 Controlled tests of the actual PD remove methods show different sync/async
 reference ownership and a possible stale async dictionary entry after the
 last external reference is released; transport was not exercised.
-Experimental PD identity-based removal methods are tested but are not yet
-connected to lease retirement or production retrieval.
+Experimental PD identity-based removal is connected to test-path lease
+retirement; production retrieval does not enable it.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see
