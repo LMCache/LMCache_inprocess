@@ -44,10 +44,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# One vLLM step stores at most max_num_batched_tokens / chunk_size chunks.
-# This bench is 8192 / 256 = 32. The cap is that step limit, not a new config key.
-STORE_PREEVICT_CHUNK_CAP = 32
-
 def _configured_preload_gib(config: LMCacheEngineConfig) -> float:
     value = float(config.preload_pool_size)
     if not math.isfinite(value) or value < 0:
@@ -99,23 +95,19 @@ def aligned_savable_tokens(
 def chunks_for_save_batch(
     savable_tokens: list[int],
     chunk_size: int,
-    cap: int = STORE_PREEVICT_CHUNK_CAP,
 ) -> int:
     """Chunk count for one store batch.
 
     ``savable_tokens`` is the aligned token count of each request. Partial
-    tails count as zero chunks. The sum is clamped to ``cap`` so one batch
-    cannot ask for more than one engine step.
+    tails count as zero chunks. The sum covers all requests in this batch.
     """
-    if chunk_size <= 0 or cap <= 0:
+    if chunk_size <= 0:
         return 0
     total = 0
     for count in savable_tokens:
         if count <= 0:
             continue
         total += int(count) // chunk_size
-        if total >= cap:
-            return cap
     return total
 
 

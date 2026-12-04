@@ -49,14 +49,18 @@ def test_engine_preserves_actual_or_unknown_capacity(capacity):
 @pytest.mark.parametrize("layerwise", [False, True])
 def test_adapter_store_falls_back_only_when_capacity_unknown(capacity, layerwise):
     req = SimpleNamespace(
-        req_id="A", token_ids=[1, 2, 3, 4],
+        req_id="A",
+        token_ids=[1, 2, 3, 4],
         slot_mapping=torch.arange(4),
         save_spec=SaveSpec(skip_leading_tokens=0, can_save=True),
-        is_last_prefill=True, disagg_spec=None, request_configs=None,
+        is_last_prefill=True,
+        disagg_spec=None,
+        request_configs=None,
     )
     meta = LMCacheConnectorMetadata(requests=[req])
     engine = SimpleNamespace(
-        lookup_unpin=MagicMock(), store=MagicMock(),
+        lookup_unpin=MagicMock(),
+        store=MagicMock(),
         store_layer=MagicMock(side_effect=lambda *args, **kwargs: iter([None])),
         pre_evict_for_save=MagicMock(return_value=capacity),
     )
@@ -85,3 +89,35 @@ def test_adapter_store_falls_back_only_when_capacity_unknown(capacity, layerwise
     else:
         store.assert_called_once()
         assert store.call_args.kwargs["drop_on_alloc_miss"] is (capacity is not None)
+
+
+def test_large_batch_is_not_limited_to_32_chunks():
+    req = SimpleNamespace(
+        req_id="large",
+        token_ids=list(range(260)),
+        slot_mapping=torch.arange(260),
+        save_spec=SaveSpec(skip_leading_tokens=0, can_save=True),
+        is_last_prefill=True,
+        disagg_spec=None,
+        request_configs=None,
+    )
+    meta = LMCacheConnectorMetadata(requests=[req])
+    engine = SimpleNamespace(
+        lookup_unpin=MagicMock(),
+        store=MagicMock(),
+        pre_evict_for_save=MagicMock(side_effect=lambda chunks, *_: chunks),
+    )
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._parent = SimpleNamespace(_get_connector_metadata=lambda: meta)
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector.kv_role = "kv_both"
+    connector.use_layerwise = False
+    connector.enable_blending = False
+    connector.config = SimpleNamespace(pd_bidirectional=False)
+    connector.num_layers = 1
+    connector._lmcache_chunk_size = 4
+    connector.device = "cpu"
+    connector.kv_caches = {"layer0": torch.zeros(1)}
+    connector.wait_for_save()
+    assert engine.pre_evict_for_save.call_args.args[0] == 65
+    engine.store.assert_called_once()

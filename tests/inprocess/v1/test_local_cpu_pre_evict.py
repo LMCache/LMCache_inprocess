@@ -3,15 +3,16 @@
 
 # Standard
 import logging
+from types import SimpleNamespace
 
 # Third Party
 import torch
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
+from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
-    STORE_PREEVICT_CHUNK_CAP,
     LocalCPUBackend,
     aligned_free_slot_count,
     aligned_savable_tokens,
@@ -89,11 +90,11 @@ class _FreeBlock:
         self.size = size
 
 
-def test_chunks_for_save_batch_uses_the_step_cap():
+def test_chunks_for_save_batch_counts_all_chunks():
     """One 2048-token request is 8 chunks. A partial tail is not an extra chunk."""
     assert chunks_for_save_batch([2048], 256) == 8
     assert chunks_for_save_batch([2048, 1024, 0], 256) == 12
-    assert chunks_for_save_batch([8192, 8192], 256) == STORE_PREEVICT_CHUNK_CAP
+    assert chunks_for_save_batch([8192, 8192], 256) == 64
     assert chunks_for_save_batch([2000], 256) == 7
     assert chunks_for_save_batch([100], 0) == 0
     assert chunks_for_save_batch([], 256) == 0
@@ -464,4 +465,41 @@ def test_ensure_free_chunks_returns_unknown_when_the_free_list_is_hidden():
         assert len(backend.hot_cache) == before
     finally:
         allocator.close()
+        LMCStatsMonitor.DestroyInstance()
+
+
+def test_large_store_admission_reclaims_multiple_batches():
+    backend, store = _backend(8 * 1024 * 1024)
+    preload = MixedMemoryAllocator(1 << 20)
+    backend.store_allocator = store
+    backend.preload_allocator = preload
+    backend._split_pools = True
+    allocated = []
+    try:
+        assert len(_fill(backend)) >= 65
+        preload_obj = backend.allocate(
+            _SHAPE, _DTYPE, eviction=False, purpose="preload"
+        )
+        assert preload_obj is not None
+        preload_key = _key(10000)
+        backend.submit_put_task(preload_key, preload_obj)
+        preload_obj.ref_count_down()
+        engine = SimpleNamespace(
+            storage_manager=SimpleNamespace(allocator_backend=backend),
+            config=SimpleNamespace(
+                split_metadata_lookup=True, enable_async_loading=True
+            ),
+        )
+        free = LMCacheEngine.pre_evict_for_save(engine, 65)
+        assert free is not None and free >= 65
+        for _ in range(65):
+            obj = backend.allocate(_SHAPE, _DTYPE, eviction=False, purpose="store")
+            assert obj is not None
+            allocated.append(obj)
+        assert preload_key in backend.hot_cache
+    finally:
+        for obj in allocated:
+            obj.ref_count_down()
+        store.close()
+        preload.close()
         LMCStatsMonitor.DestroyInstance()

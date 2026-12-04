@@ -32,8 +32,17 @@ for preload when local CPU caching, async loading and split metadata lookup
 are enabled. Unsupported allocator modes reject a nonzero value. Config,
 allocator, store and tier regressions passed 129 tests with vLLM/device
 stubs; Ruff, Python compilation, source/wheel builds and package checks passed.
-The pre-eviction batch limit, disk concurrency, real-device behavior and other
-review findings remain open. This change is local and has not been pushed.
+Disk concurrency, real-device behavior and other review findings remain open.
+This change is local and has not been pushed.
+
+### Store batch budget
+
+The store admission budget now counts all full chunks in the save batch rather
+than capping the batch at 32. A 65-chunk adapter test and a real CPU allocator
+test covering multiple eviction batches passed; the combined suite passed 131
+tests using vLLM/device stubs. Ruff, Python compilation, source/wheel builds
+and package checks passed. Partial-tail accounting, actual GPU execution and
+the remaining review findings are not yet verified or resolved. Not pushed.
 
 ## 2026-11-21 LMCache dev 烟雾测试
 
