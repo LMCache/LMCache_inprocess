@@ -163,9 +163,22 @@ class LocalDiskWorker:
         with self.put_lock:
             return key in self.put_tasks
 
-    def close(self):
+    def check_close_context(self) -> None:
         if self.is_put_thread():
             raise RuntimeError("Cannot close disk worker from its put thread")
+        if self._closed:
+            return
+        if not self.loop.is_running():
+            raise RuntimeError("Cannot close disk worker while storage loop is stopped")
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is self.loop:
+            raise RuntimeError("Cannot close disk worker from storage loop thread")
+
+    def close(self):
+        self.check_close_context()
         with self._close_condition:
             while self._closing:
                 self._close_condition.wait()
@@ -1024,6 +1037,9 @@ class LocalDiskBackend(StorageBackendInterface):
         is_put_thread = getattr(self.disk_worker, "is_put_thread", None)
         if callable(is_put_thread) and is_put_thread() is True:
             raise RuntimeError("Cannot close disk backend from its put thread")
+        check_context = getattr(self.disk_worker, "check_close_context", None)
+        if callable(check_context):
+            check_context()
         with self._lifecycle_condition:
             if self._put_submission_threads.get(threading.get_ident(), 0):
                 raise RuntimeError(

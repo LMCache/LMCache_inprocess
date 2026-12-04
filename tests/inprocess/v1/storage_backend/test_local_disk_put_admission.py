@@ -39,6 +39,7 @@ def _create_key(key_id: int) -> CacheEngineKey:
 def _create_worker() -> LocalDiskWorker:
     worker = object.__new__(LocalDiskWorker)
     worker._put_thread = threading.local()
+    worker.check_close_context = MagicMock()
     worker.put_lock = threading.Lock()
     worker.put_tasks = set()
     worker.submit_task = MagicMock(  # type: ignore[method-assign]
@@ -968,6 +969,32 @@ def test_put_callback_cannot_close_its_own_backend(close_concurrently: bool) -> 
             worker.close()
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(5)
+        loop.close()
+
+
+def test_disk_close_rejects_stopped_and_current_loop_then_retries() -> None:
+    loop = asyncio.new_event_loop()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend._read_thread_pool = MagicMock()
+    try:
+        with pytest.raises(RuntimeError, match="storage loop is stopped"):
+            backend.close()
+        assert not backend._close_started
+        backend._read_thread_pool.shutdown.assert_not_called()
+
+        async def run():
+            with pytest.raises(RuntimeError, match="storage loop thread"):
+                backend.close()
+            assert not backend._close_started
+            await asyncio.to_thread(backend.close)
+
+        loop.run_until_complete(run())
+        assert backend._closed and worker._closed
+        backend.close()
+    finally:
+        if not worker._closed:
+            loop.run_until_complete(asyncio.to_thread(worker.close))
         loop.close()
 
 
