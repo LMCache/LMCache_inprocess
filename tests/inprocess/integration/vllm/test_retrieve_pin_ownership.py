@@ -48,7 +48,7 @@ from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead, TierWorkerQueue
 from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
 from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryFormat, MemoryObj
 from tests.inprocess.utils import create_test_memory_obj
 import lmcache.inprocess.v1.cache_engine as cache_engine_module
 
@@ -3275,6 +3275,97 @@ def test_configured_repeat_retrieval_with_real_split_cpu_prefetch(
             ]
         )
     finally:
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        thread.join(5)
+        manager.loop.close()
+
+
+def test_repeat_retrieval_with_real_disk_prefetch(cache_case, monkeypatch, tmp_path):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    manager = original.storage_manager
+    engine.storage_manager = manager
+    manager.config = config
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.loop = asyncio.new_event_loop()
+    monkeypatch.setattr(manager, "close", MagicMock())
+    thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    thread.start()
+    disk = None
+    try:
+        disk_config = copy.copy(config)
+        disk_config.local_disk = str(tmp_path)
+        disk_config.max_local_disk_size = 1.0
+        disk = LocalDiskBackend(
+            disk_config,
+            manager.loop,
+            cache_case.backend,
+            dst_device="cpu",
+            metadata=engine.metadata,
+        )
+        manager.storage_backends = OrderedDict([("LocalDiskBackend", disk)])
+        shape = torch.Size([2, CHUNK_SIZE, 1, 1])
+        payloads = []
+        for index, key in enumerate(cache_case.keys):
+            payload = bytes([index + 1]) * (shape.numel() * torch.bfloat16.itemsize)
+            payloads.append(payload)
+            path = disk._key_to_path(key)
+            with open(path, "wb") as stream:
+                stream.write(payload)
+            disk.insert_key(
+                key,
+                size=len(payload),
+                shape=shape,
+                dtype=torch.bfloat16,
+                fmt=MemoryFormat.KV_T2D,
+            )
+        copies, staged = [], []
+
+        def record_copy(objects, *_args, **_kwargs):
+            copies.append([bytes(obj.byte_array) for obj in objects])
+            staged[:] = objects
+
+        cache_case.connector.batched_to_gpu.side_effect = record_copy
+        engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
+        for _ in range(500):
+            if engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+                EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.DONE
+        )
+        for _ in range(2):
+            assert engine.retrieve(cache_case.tokens, req_id="A").all()
+        assert copies == [payloads, payloads]
+        engine.lookup_unpin("A")
+        assert [obj.get_ref_count() for obj in staged] == [0, 0, 0]
+        assert [obj.metadata.pin_count for obj in staged] == [0, 0, 0]
+        assert [disk.dict[key].pin_count for key in cache_case.keys] == [0, 0, 0]
+        engine.close()
+    finally:
+        if disk is not None:
+            disk.close()
         manager.loop.call_soon_threadsafe(manager.loop.stop)
         thread.join(5)
         manager.loop.close()

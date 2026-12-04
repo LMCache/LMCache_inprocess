@@ -29,7 +29,9 @@ Event claims and cleanup use one lock. A local test runs legacy CPU lookup
 and prefetch on a separate event-loop thread before two reads and cleanup. A
 split-lookup test also exercises automatic queue draining and epoch-tagged
 responses. The storage manager is partially constructed, and capacity, GPU and
-response delivery are mocked.
+response delivery are mocked. A separate legacy-path test attaches a real
+local disk backend after engine construction and verifies bytes across two
+reads; the experimental configuration still rejects disk storage.
 The lease-enabled path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
 A controlled two-tier test also covers one key backed by two CPU objects,
