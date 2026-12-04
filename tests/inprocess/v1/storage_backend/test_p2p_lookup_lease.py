@@ -293,7 +293,7 @@ def test_p2p_preparation_failure_releases_only_acquired_buffers(stage):
     peer.fmt = MemoryFormat.BINARY
     peer.peer_init_url = "local"
     peer.max_retry_count = 1
-    peer.target_peer_info_mapping = {}
+    peer.target_peer_info_mapping = {"peer": object()}
     values = {
         "none_first": [None],
         "none_second": [objects[0], None],

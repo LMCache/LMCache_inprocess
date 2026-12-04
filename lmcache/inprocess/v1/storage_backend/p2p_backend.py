@@ -651,6 +651,14 @@ class P2PBackend(StorageBackendInterface):
             else:
                 target_peer_init_url, _ = self.lookup_id_to_peer_mapping.pop(lookup_id)
 
+        peer_info = self.target_peer_info_mapping.get(target_peer_init_url)
+        if peer_info is None:
+            logger.warning("P2P peer connection missing for lookup %s", lookup_id)
+            return []
+        if self.max_retry_count <= 0:
+            logger.warning("P2P retry count is not positive for lookup %s", lookup_id)
+            return []
+
         cum_chunk_lengths = transfer_spec.get("cum_chunk_lengths", None)
         assert cum_chunk_lengths is not None, "cum_chunk_lengths must be provided"
         assert isinstance(cum_chunk_lengths, list), "cum_chunk_lengths must be a list"
@@ -690,7 +698,6 @@ class P2PBackend(StorageBackendInterface):
 
         retry_count = 0
         while retry_count < self.max_retry_count:
-            peer_info = self.target_peer_info_mapping[target_peer_init_url]
             lookup_lock = peer_info.lookup_lock
             async with lookup_lock:
                 lookup_socket = peer_info.lookup_socket
@@ -744,8 +751,26 @@ class P2PBackend(StorageBackendInterface):
                 ret_msg.error_code,
             )
             num_hit_chunks = 0
-        else:
+        elif isinstance(ret_msg, BatchedLookupAndGetRetMsg):
             num_hit_chunks = ret_msg.num_hit_chunks
+        else:
+            logger.warning(
+                "Unexpected P2P response type %s for lookup %s",
+                type(ret_msg).__name__,
+                lookup_id,
+            )
+            self._cleanup_memory_objects(mem_objs)
+            return []
+
+        if not 0 <= num_hit_chunks <= len(mem_objs):
+            logger.warning(
+                "Invalid P2P hit count %s for lookup %s with %s buffers",
+                num_hit_chunks,
+                lookup_id,
+                len(mem_objs),
+            )
+            self._cleanup_memory_objects(mem_objs)
+            return []
 
         hit_mem_objs = mem_objs[:num_hit_chunks]
         for hit_mem_obj in hit_mem_objs:

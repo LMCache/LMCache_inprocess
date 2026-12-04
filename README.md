@@ -250,3 +250,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：区分优先队列中单个任务主动取消与工作协程自身取消，避免取消一个任务后后续任务卡住及关闭无法完成；异步、线程池及相关存储回归 52 项通过。真实 S3、GPU/vLLM、RDMA 与极端并发环境仍待验证。
 
 - 本次完成：修正分层查询配置拒绝提示，不再把已支持的 chunk statistics 和命中率限制包装器错误列为不支持；scheduler bypass 与外部查询客户端仍明确拒绝。真实 vLLM/GPU、P2P/RDMA 和外部服务验证尚未完成。
+
+- 本次完成：P2P 对端连接缺失或重试次数无效时避免分配暂存缓冲；验证对端响应类型及命中数量，异常响应不再返回错配对象，并回收暂存引用。使用真实 CPU 对象和受控对端测试；真实 P2P/RDMA、GPU 传输和异常时远端写入是否终止仍未验证，P2P 重复读取配置限制仍在。

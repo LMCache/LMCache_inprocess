@@ -3819,6 +3819,76 @@ def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
                 obj.ref_count_down()
 
 
+@pytest.mark.parametrize("peer_result", ["missing", "no_retry", "unexpected", -1, 3, 0])
+def test_p2p_rejects_missing_peer_and_invalid_hit_count(cache_case, peer_result):
+    # Third Party
+    import msgspec
+
+    # First Party
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        BatchedLookupAndGetRetMsg,
+        BatchedLookupAndPutRetMsg,
+        P2PBackend,
+    )
+
+    objects = [create_test_memory_obj() for _ in range(2)]
+    backend = P2PBackend.__new__(P2PBackend)
+    backend.lookup_id_to_peer_mapping = {"A": ("peer", "location")}
+    backend._lookup_mapping_lock = threading.Lock()
+    backend.config = SimpleNamespace(save_unfull_chunk=False)
+    backend.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
+    backend.dtypes = [torch.bfloat16]
+    backend.fmt = MemoryFormat.KV_T2D
+    backend.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    backend.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda values: list(range(len(values)))
+    )
+    backend.peer_init_url = "local"
+    backend.max_retry_count = 0 if peer_result == "no_retry" else 1
+
+    class Socket:
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            response = (
+                BatchedLookupAndPutRetMsg(num_read_chunks=0)
+                if peer_result == "unexpected"
+                else BatchedLookupAndGetRetMsg(num_hit_chunks=peer_result)
+            )
+            return msgspec.msgpack.encode(response)
+
+    async def load():
+        backend.target_peer_info_mapping = (
+            {}
+            if peer_result == "missing"
+            else {
+                "peer": SimpleNamespace(
+                    lookup_lock=asyncio.Lock(), lookup_socket=Socket()
+                )
+            }
+        )
+        return await backend.batched_get_non_blocking(
+            "A",
+            cache_case.keys[:2],
+            {"cum_chunk_lengths": [0, CHUNK_SIZE, 2 * CHUNK_SIZE]},
+        )
+
+    try:
+        assert asyncio.run(load()) == []
+        if peer_result in ("missing", "no_retry"):
+            backend.local_cpu_backend.allocate.assert_not_called()
+        else:
+            assert [obj.get_ref_count() for obj in objects] == [0, 0]
+            assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
 @pytest.mark.parametrize("hits", [1, 2])
 @pytest.mark.parametrize("timing", ["normal", "during_transfer"])
 def test_repeat_p2p_through_engine_and_storage_manager(
