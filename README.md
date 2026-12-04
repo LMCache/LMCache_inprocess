@@ -2,6 +2,15 @@
 
 ## Local PR #35 integration status
 
+### vLLM scheduling module boundary
+
+The vLLM scheduler bridge, HBM block check and waiting-request submission now
+live under the vLLM integration package; the shared tier module keeps protocol
+and queue state. Existing scheduling tests and 368 combined WSL regressions
+passed, with 23 disk-worker teardown warnings. Ruff, Python compilation and
+source/wheel package checks passed. The class-level scheduler patch remains;
+real vLLM/GPU integration and a public scheduling-hook replacement are open.
+
 ### Repeated lookup and retrieve verification
 
 Repeated split-protocol lookup was tested in pending, queued, timed-out, ready

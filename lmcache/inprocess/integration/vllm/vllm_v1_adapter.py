@@ -38,6 +38,12 @@ from lmcache.inprocess.integration.vllm.vllm_service_factory import (
     VllmServiceFactory,
 )
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
+from lmcache.inprocess.integration.vllm.tier_scheduler import (
+    detach_tier_schedule_bridge,
+    install_tier_schedule_bridge,
+    offer_waiting_lookups,
+    scheduler_hbm_has_free_block,
+)
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.compute.blend import LMCBlenderBuilder
 from lmcache.inprocess.v1.config import (
@@ -53,12 +59,8 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
 from lmcache.inprocess.v1.tier_pipeline import (
     admission_cancels_lookup,
     admission_tokens,
-    detach_tier_schedule_bridge,
     forget_preempt,
-    install_tier_schedule_bridge,
     metadata_lookup_expired,
-    offer_waiting_lookups,
-    scheduler_hbm_has_free_block,
 )
 from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.logging import init_logger
@@ -1572,8 +1574,11 @@ class LMCacheConnectorV1Impl:
     def _validate_split_lookup_client(self) -> None:
         client = self.lookup_client
         methods = (
-            "lookup_phase", "lookup_offered_at", "preloaded_tokens",
-            "submit_lookup", "cancel_lookup",
+            "lookup_phase",
+            "lookup_offered_at",
+            "preloaded_tokens",
+            "submit_lookup",
+            "cancel_lookup",
         )
         missing = [
             name for name in methods if not callable(getattr(client, name, None))

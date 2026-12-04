@@ -13,6 +13,12 @@ import pytest
 
 # First Party
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.integration.vllm.tier_scheduler import (
+    detach_tier_schedule_bridge,
+    install_tier_schedule_bridge,
+    offer_waiting_lookups,
+    scheduler_hbm_has_free_block,
+)
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
     PHASE_MISS,
@@ -25,12 +31,8 @@ from lmcache.inprocess.v1.tier_pipeline import (
     admission_cancels_lookup,
     admission_tokens,
     completion_kind,
-    detach_tier_schedule_bridge,
     forget_preempt,
-    install_tier_schedule_bridge,
     metadata_lookup_expired,
-    offer_waiting_lookups,
-    scheduler_hbm_has_free_block,
 )
 
 
