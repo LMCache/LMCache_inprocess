@@ -227,3 +227,12 @@ def test_real_event_claim_races_cleanup_without_double_ownership():
         assert result["future"] is None
         assert obj.metadata.pin_count == 0
         result["borrowed"][0][1].ref_count_down()
+
+
+def test_close_from_active_reader_fails_without_blocking():
+    leases = RetrievalLeases()
+    with leases.read_operation():
+        with pytest.raises(RuntimeError, match="active retrieval"):
+            leases.stop_and_wait()
+    with leases.read_operation():
+        pass

@@ -875,9 +875,46 @@ class LMCacheEngine:
         self.stats_monitor.on_store_finished(monitor_req_id, tot_token_num)
         yield
 
+    def retrieve(
+        self,
+        tokens: Union[torch.Tensor, list[int]],
+        mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Retrieve the KV caches from the cache engine. And put the retrieved
+        KV cache to the serving engine via the GPU connector.
+
+        :param torch.Tensor tokens: The tokens of the corresponding KV caches.
+
+        :param Optional[torch.Tensor] mask: The mask for the tokens. Should
+            have the same length as tokens. And the mask should ALWAYS be like
+            FFFFFTTTTTTT, where True means the tokens needs to be matched,
+            and the Falses will ALWAYS be at the PREFIX of the tensor.
+
+        :param **kwargs: The additional arguments for the storage backend which
+            will be passed into the gpu_connector.
+            Should include KV cache specific information (e.g., paged KV buffer
+            and the page tables).
+
+        :return: the boolean mask indicating which tokens are retrieved. The
+            length of the mask should be the same as the tokens. On CPU.
+
+        :raises: ValueError if the number of Falses in the mask is not a
+            multiple of the chunk size.
+
+        Active synchronous retrieval does not release lookup pins. After
+        retrieval, the caller must release its pins with ``lookup_unpin(lookup_id)``
+        before issuing further blocking retrievals that may need cache space.
+        """
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is None:
+            return self._retrieve_impl(tokens, mask, **kwargs)
+        with leases.read_operation():
+            return self._retrieve_impl(tokens, mask, **kwargs)
+
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
-    def retrieve(
+    def _retrieve_impl(
         self,
         tokens: Union[torch.Tensor, list[int]],
         mask: Optional[torch.Tensor] = None,
@@ -1886,12 +1923,15 @@ class LMCacheEngine:
         """Close the cache engine and free all the resources"""
         logger.info("Closing LMCacheEngine...")
 
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is not None:
+            leases.stop_and_wait()
+
         if not self._reclaim_failed_transfers():
             raise RuntimeError(
                 "Cannot close engine while failed device transfers are active"
             )
 
-        leases = getattr(self, "_repeat_retrieval_leases", None)
         if leases is not None:
             leases.retire_all()
 

@@ -26,6 +26,8 @@ The injected path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
 It conservatively synchronizes relevant devices before releasing successful
 transfer borrows; real GPU behavior and the performance cost are unverified.
+The test lease path blocks new retrievals during close and waits for active
+ones before retiring leases; other operations during shutdown remain untested.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see

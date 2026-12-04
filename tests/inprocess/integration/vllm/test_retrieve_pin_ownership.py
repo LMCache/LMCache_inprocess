@@ -1066,6 +1066,82 @@ def test_repeatable_lease_holds_borrow_until_device_sync(
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_close_waits_for_active_repeatable_retrieve(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    engine.storage_manager = MagicMock()
+    entered = threading.Event()
+    release = threading.Event()
+    result = []
+
+    def copy(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+
+    def read():
+        result.append(engine.retrieve(cache_case.tokens, req_id="A"))
+
+    cache_case.connector.batched_to_gpu.side_effect = copy
+    reader = threading.Thread(target=read)
+    closer = threading.Thread(target=engine.close)
+    try:
+        reader.start()
+        assert entered.wait(5)
+        closer.start()
+        with leases._condition:
+            assert leases._condition.wait_for(lambda: leases._closing, timeout=5)
+        engine.storage_manager.close.assert_not_called()
+        with pytest.raises(RuntimeError, match="closing"):
+            engine.retrieve(cache_case.tokens, req_id="other")
+        release.set()
+        reader.join(timeout=5)
+        closer.join(timeout=5)
+        assert not reader.is_alive() and not closer.is_alive()
+        assert len(result) == 1 and result[0].all()
+        engine.storage_manager.close.assert_called_once()
+        _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    finally:
+        release.set()
+        reader.join(timeout=5)
+        if closer.ident is not None:
+            closer.join(timeout=5)
+
+
+def test_close_retries_quarantined_repeatable_transfer(cache_case, monkeypatch):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    engine.storage_manager = MagicMock()
+    monkeypatch.setattr(engine, "_capture_failed_transfer_devices", lambda: ("gpu",))
+    sync = MagicMock(side_effect=RuntimeError("device busy"))
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", sync)
+    with pytest.raises(RuntimeError, match="device busy"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    with pytest.raises(RuntimeError, match="failed device transfers"):
+        engine.close()
+    engine.storage_manager.close.assert_not_called()
+    with pytest.raises(RuntimeError, match="closing"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    sync.side_effect = None
+    engine.close()
+    engine.storage_manager.close.assert_called_once()
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
 def test_async_retrieve_only_consumes_matching_lookup_epoch(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     engine.async_loading = True

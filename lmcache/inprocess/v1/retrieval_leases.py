@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental ownership for repeatable reads; not wired into the engine."""
 
-from threading import RLock
+from contextlib import contextmanager
+from threading import Condition, RLock, get_ident
 from typing import Any
 
 from lmcache.inprocess.v1.event_manager import EventType, prefetch_owns_pin
@@ -18,6 +19,10 @@ class RetrievalLeases:
 
     def __init__(self) -> None:
         self._lock = RLock()
+        self._condition = Condition(self._lock)
+        self._closing = False
+        self._readers = 0
+        self._reader_threads: dict[int, int] = {}
         self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, bool], ...]] = {}
         self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
 
@@ -26,10 +31,41 @@ class RetrievalLeases:
         key = (req_id, epoch)
         owned = tuple(entries)
         with self._lock:
-            if key in self._entries or key in self._retiring:
+            if self._closing or key in self._entries or key in self._retiring:
                 return False
             self._entries[key] = owned
             return True
+
+    @contextmanager
+    def read_operation(self):
+        """Keep storage alive across a complete retrieval and its cleanup."""
+        ident = get_ident()
+        with self._condition:
+            if self._closing:
+                raise RuntimeError("Retrieval leases are closing")
+            self._readers += 1
+            self._reader_threads[ident] = self._reader_threads.get(ident, 0) + 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._readers -= 1
+                remaining = self._reader_threads[ident] - 1
+                if remaining:
+                    self._reader_threads[ident] = remaining
+                else:
+                    del self._reader_threads[ident]
+                self._condition.notify_all()
+
+    def stop_and_wait(self) -> None:
+        """Reject new reads and wait until already admitted reads finish."""
+        with self._condition:
+            if self._reader_threads.get(get_ident(), 0):
+                raise RuntimeError("Cannot close from an active retrieval")
+            self._closing = True
+            self._condition.notify_all()
+            while self._readers:
+                self._condition.wait()
 
     def borrow(self, req_id: str, epoch: int):
         """Acquire independent references or return None for a missing lease."""
