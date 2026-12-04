@@ -168,6 +168,14 @@ class LocalDiskBackend(StorageBackendInterface):
         else:
             super().__init__("cpu")
 
+        prefetch_limit = config.get_extra_config_value("disk_prefetch_concurrency", 128)
+        if (
+            isinstance(prefetch_limit, bool)
+            or not isinstance(prefetch_limit, int)
+            or prefetch_limit <= 0
+        ):
+            raise ValueError("disk_prefetch_concurrency must be a positive integer")
+
         self.cache_policy = get_cache_policy(config.cache_policy)
         self.dict = self.cache_policy.init_mutable_mapping()
 
@@ -176,9 +184,8 @@ class LocalDiskBackend(StorageBackendInterface):
         self.local_cpu_backend = local_cpu_backend
 
         self.disk_lock = threading.Lock()
-        # Cap concurrent host GETs. A full CPU tier must not pile allocations
-        # onto the storage loop. 128 matches one scheduler window.
-        self._disk_prefetch_slots = asyncio.Semaphore(128)
+        # Limit concurrent prefetch batches; disk_io_threads limits reads inside them.
+        self._disk_prefetch_slots = asyncio.Semaphore(prefetch_limit)
 
         assert config.local_disk is not None
 
@@ -645,11 +652,7 @@ class LocalDiskBackend(StorageBackendInterface):
         logger.debug(
             "lookup_id: %s; Prefetching %s keys from disk.", lookup_id, len(keys)
         )
-        slots = getattr(self, "_disk_prefetch_slots", None)
-        if slots is None:
-            slots = asyncio.Semaphore(128)
-            self._disk_prefetch_slots = slots
-        async with slots:
+        async with self._disk_prefetch_slots:
             for key in keys:
                 memory_obj = None
                 with self.disk_lock:

@@ -346,6 +346,7 @@ Settings shared by disk-based storage backends (local disk and GDS). These confi
     extra_config:
       use_odirect: true
       disk_io_threads: 8
+      disk_prefetch_concurrency: 128
 
 .. list-table::
    :header-rows: 1
@@ -360,6 +361,9 @@ Settings shared by disk-based storage backends (local disk and GDS). These confi
    * - disk_io_threads
      - 4
      - Number of worker threads in the disk I/O thread pool. Applies to both the local disk backend and the GDS backend. Increase for higher parallelism on fast NVMe drives. (Replaces the deprecated ``gds_io_threads`` key.)
+   * - disk_prefetch_concurrency
+     - 128
+     - Positive integer limiting the number of concurrent local disk prefetch batches. Individual reads in each batch are also limited by ``disk_io_threads``.
 
 Nixl (as a storage backend) Configurations
 ------------------------------------------

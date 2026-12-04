@@ -32,7 +32,7 @@ for preload when local CPU caching, async loading and split metadata lookup
 are enabled. Unsupported allocator modes reject a nonzero value. Config,
 allocator, store and tier regressions passed 129 tests with vLLM/device
 stubs; Ruff, Python compilation, source/wheel builds and package checks passed.
-Disk concurrency, real-device behavior and other review findings remain open.
+Real-device behavior and other review findings remain open.
 This change is local and has not been pushed.
 
 ### Store batch budget
@@ -86,6 +86,16 @@ is off. Configuration, startup and related regressions passed 164 tests with
 vLLM/device stubs; Ruff, Python compilation, source/wheel builds and package
 checks passed. Support for these client combinations and real vLLM/multiprocess
 validation remain open. This change is local and not pushed.
+
+### Disk prefetch concurrency
+
+Set `extra_config.disk_prefetch_concurrency` to a positive integer to limit
+simultaneous local-disk prefetch batches; the default is 128. Disk reads within
+each batch remain limited by `disk_io_threads`. Real backend tests with
+controlled I/O covered limits 1 and 2, default and invalid settings; related
+regressions passed 172 tests. Ruff, Python compilation, source/wheel builds and
+package checks passed. Cancellation while waiting, real disk throughput and
+device faults remain unverified. This change is local and not pushed.
 
 ### Unused asynchronous prefetch
 
