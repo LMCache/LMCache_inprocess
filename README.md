@@ -192,3 +192,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 补充完成：增加工作端指标跨进程自动回归，子进程写入、父进程采集并检查清零；该测试仅在支持 `fork` 的系统运行，Python 3.12 在多线程测试进程中提示 fork 可能死锁，仍需改进测试启动方式。调度端指标仍未接入。
 
 - 补充完成：跨进程测试改为全新 Python 子进程，不再使用多线程进程内 `fork`；86 项相关测试通过。调度端指标及实机验证仍未完成。
+
+- 本次大 PR 整合：根据作者选择暂不拆分；已合入上游 main 的 `5ce4eeb`，本机 WSL CPU 和替身环境相关回归 251 项通过，Python 编译及 wheel/sdist 检查通过。真实 GPU/vLLM、RDMA 和调度端状态监控仍未验证或完成；非本地后端重复读取尚未完整支持，评审项目仍需逐项核对。
