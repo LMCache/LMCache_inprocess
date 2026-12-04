@@ -2,6 +2,15 @@
 
 ## Local PR #35 integration status
 
+### Disk prefetch prefix split candidate
+
+A second standalone local candidate at `.git/pr35-disk-prefix-candidate`
+uses upstream `15b228d` and commit `7034094`. It isolates preparation-stage
+missing-key, staging-allocation and rollback handling; 91 isolated WSL storage
+tests passed with 23 disk-worker teardown warnings. Ruff, Python compilation,
+source/wheel builds and package checks passed. Read-time exceptions and
+metadata replacement require further work; the candidate is not pushed.
+
 ### Failed transfer device identity
 
 Failed retrievals now record explicit device identities on the transfer
