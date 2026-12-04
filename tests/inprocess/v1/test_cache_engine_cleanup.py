@@ -109,3 +109,18 @@ def test_cleanup_ignores_a_different_epoch() -> None:
 
     assert memory_obj.metadata.pin_count == 0
     assert manager.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
+
+
+def test_zero_epoch_cleans_current_completed_event_only_once():
+    memory_obj = create_test_memory_obj()
+    memory_obj.pin()
+    memory_obj.ref_count_up()
+    manager = _done_loading("req", memory_obj, epoch=2)
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = manager
+    engine.cleanup_memory_objs("req", epoch=0)
+    engine.cleanup_memory_objs("req", epoch=0)
+    assert memory_obj.metadata.pin_count == 0
+    assert memory_obj.get_ref_count() == 1
+    assert manager.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
+    memory_obj.ref_count_down()

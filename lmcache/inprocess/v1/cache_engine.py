@@ -1508,7 +1508,7 @@ class LMCacheEngine:
             # retrieve that was already admitted. No epoch on the future keeps
             # the previous cleanup behavior.
             future = self.event_manager.pop_event_if_done(
-                EventType.LOADING, lookup_id, epoch=int(epoch)
+                EventType.LOADING, lookup_id, epoch=int(epoch) or None
             )
             if future is None:
                 logger.debug(
