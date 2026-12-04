@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded unmatched cancellation tracking, preserving active attempts."""
 
+import multiprocessing
+import os
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -107,3 +109,58 @@ def test_invalid_bounds_fail_before_storage_thread(monkeypatch, field, value):
     with pytest.raises(ValueError, match=field):
         StorageManager(cfg, MagicMock(), EventManager())
     thread.assert_not_called()
+
+
+def _multiprocess_metric_writer(directory, connection):
+    # The child inherits imports from the test runner. Select the multiprocess
+    # value class before constructing its gauges, as a fresh process would.
+    from prometheus_client import Gauge, values
+
+    os.environ["PROMETHEUS_MULTIPROC_DIR"] = str(directory)
+    values.ValueClass = values.MultiProcessValue()
+    manager = manager_with_limits()
+    names = ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts")
+    manager._tier_metrics = {
+        name: Gauge(f"pr35_test_{name}", "test", multiprocess_mode="sum")
+        for name in names
+    }
+    manager._remember_cancelled_epoch("request", 1)
+    connection.send("created")
+    if connection.recv() == "clear":
+        manager._consume_cancelled_epoch("request", 1)
+        connection.send("cleared")
+    connection.close()
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(), reason="requires fork"
+)
+def test_tier_gauge_across_processes(tmp_path):
+    from prometheus_client import CollectorRegistry, multiprocess
+
+    context = multiprocessing.get_context("fork")
+    reader, writer = context.Pipe()
+    process = context.Process(
+        target=_multiprocess_metric_writer, args=(tmp_path, writer)
+    )
+    process.start()
+    writer.close()
+    try:
+        assert reader.poll(15) and reader.recv() == "created"
+
+        def value():
+            registry = CollectorRegistry()
+            multiprocess.MultiProcessCollector(registry, path=str(tmp_path))
+            return registry.get_sample_value("pr35_test_cancelled_epochs")
+
+        assert value() == 1
+        reader.send("clear")
+        assert reader.poll(15) and reader.recv() == "cleared"
+        assert value() == 0
+    finally:
+        reader.close()
+        process.join(timeout=15)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+    assert process.exitcode == 0

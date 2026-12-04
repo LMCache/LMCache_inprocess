@@ -188,3 +188,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 
 - 已完成：工作端分层状态 Gauge 在状态变化时写入数值，支持 Prometheus 多进程采集；本地使用实际 `MultiProcessCollector` 验证取消记录由 1 降为 0。相关分层、配置、发送失败及监控回归 108 项通过。
 - 未完成：调度端代次、部分响应与阶段状态的指标接入；真实多进程生产部署、GPU/vLLM 和 RDMA 场景尚未验证。取消记录的 TTL 是惰性清理，空闲期间计数可能保留至下一次状态操作。PR 拆分及上游提交仍未完成。
+
+- 补充完成：增加工作端指标跨进程自动回归，子进程写入、父进程采集并检查清零；该测试仅在支持 `fork` 的系统运行，Python 3.12 在多线程测试进程中提示 fork 可能死锁，仍需改进测试启动方式。调度端指标仍未接入。
