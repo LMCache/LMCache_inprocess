@@ -27,7 +27,7 @@
 | 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，其他后端仍未完成 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | 保存中途分配失败回滚与事件计划 |
 | 19 | minor | Other in-flight containers need the same safeguard | 已过滤旧协议未知/完成后的迟到响应，并跟踪部分发送；同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，仍需核对其他容器 |
-| 20 | minor | Exceptions are swallowed without a warning log | 审查中的异常回退日志计划；仍需逐处核对 |
+| 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。相关异常与资源回归 73 项通过；不能据此声称全部代码中的异常都已逐处核查 |
 | 21 | minor | Unused parameters, methods and fields are kept | 删除审查指出的无用预算与前缀助手计划；仍需逐项核对 |
 | 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |
 | 23 | minor | StorageManager re-derives the aligned chunk size | 统一保存与预取 chunk 对齐计划 |
