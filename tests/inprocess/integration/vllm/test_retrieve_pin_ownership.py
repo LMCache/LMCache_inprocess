@@ -4668,12 +4668,14 @@ def test_p2p_configuration_initializes_repeat_retrieval(
 
 
 @pytest.mark.parametrize("selection", ["default", "explicit_true", "explicit_false"])
-def test_p2p_repeat_configuration_and_opt_out(cache_case, selection):
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_p2p_repeat_configuration_and_opt_out(cache_case, selection, layerwise):
     # First Party
     from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
 
     config = copy.copy(cache_case.engine.config)
     config.enable_async_loading = True
+    config.use_layerwise = layerwise
     config.enable_p2p = True
     config.extra_config = (
         {}
@@ -4684,8 +4686,13 @@ def test_p2p_repeat_configuration_and_opt_out(cache_case, selection):
 
 
 @pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("hits", [1, 2])
-def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, hits):
+@pytest.mark.parametrize("hits,partial", [(1, False), (1, True), (2, False)])
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_p2p_repeat_copies_actual_sender_bytes(
+    cache_case, monkeypatch, split, hits, partial, layerwise
+):
+    if partial and not layerwise:
+        pytest.skip("partial layer applies only to layerwise retrieval")
     # Third Party
     import msgspec
 
@@ -4700,6 +4707,7 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
     original = cache_case.engine
     config = copy.copy(original.config)
     config.enable_async_loading = True
+    config.use_layerwise = layerwise
     config.split_metadata_lookup = split
     config.extra_config = {}
     monkeypatch.setattr(
@@ -4715,14 +4723,25 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
         MagicMock(),
         MagicMock(),
     )
+    if layerwise:
+        engine.num_layers = 2
+        monkeypatch.setattr(
+            cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+        )
     response = SimpleNamespace(send_response_to_scheduler=MagicMock())
     engine.post_init(async_lookup_server=response)
     manager = engine.storage_manager
     cpu = manager.storage_backends["LocalCPUBackend"]
-    keys = cache_case.keys[:2]
+    config.enable_p2p = True  # The real backends below use a controlled channel.
+    keys = (
+        [layer for key in cache_case.keys[:2] for layer in key.split_layers(2)]
+        if layerwise
+        else cache_case.keys[:2]
+    )
+    num_hits = hits * (2 if layerwise else 1) + int(partial)
     source = [
         create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
-        for _ in range(hits)
+        for _ in range(num_hits)
     ]
     payloads = []
     for index, obj in enumerate(source):
@@ -4731,7 +4750,7 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
         obj.pin()  # Independent owner at the sender.
         payloads.append(data)
     sender = make_peer()
-    sender.local_cpu_backend = sender_cpu(keys[:hits], source)
+    sender.local_cpu_backend = sender_cpu(keys[:num_hits], source)
     receiver = make_peer()
     receiver.config = SimpleNamespace(save_unfull_chunk=False)
     receiver.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
@@ -4763,7 +4782,9 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
     )
 
     async def controller(_message):
-        return BatchedP2PLookupRetMsg(layout_info=[("remote", "cpu", 2, "peer")])
+        return BatchedP2PLookupRetMsg(
+            layout_info=[("remote", "cpu", len(keys), "peer")]
+        )
 
     class Socket:
         def __init__(self):
@@ -4786,11 +4807,22 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
     }
     manager.storage_backends["P2PBackend"] = receiver
     monkeypatch.setattr(cpu, "allocate", recording_allocate)
-    cache_case.connector.batched_to_gpu.side_effect = (
-        lambda objs, *_args, **_kwargs: copied.append(
-            [bytes(obj.byte_array) for obj in objs]
+    if layerwise:
+
+        def consumer(*_args, **_kwargs):
+            for _ in range(2):
+                objects = yield
+                copied.append([bytes(obj.byte_array) for obj in objects])
+            yield
+            yield
+
+        cache_case.connector.batched_to_gpu.side_effect = consumer
+    else:
+        cache_case.connector.batched_to_gpu.side_effect = (
+            lambda objs, *_args, **_kwargs: copied.append(
+                [bytes(obj.byte_array) for obj in objs]
+            )
         )
-    )
     epoch = 9 if split else 0
     try:
         engine.async_lookup_and_prefetch(
@@ -4812,20 +4844,37 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
             == EventStatus.DONE
         )
         for _ in range(2):
-            mask = engine.retrieve(
-                cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
-            )
+            if layerwise:
+                mask = list(
+                    engine.retrieve_layer(
+                        cache_case.tokens[: 2 * CHUNK_SIZE],
+                        req_id="A",
+                        lookup_epoch=epoch,
+                    )
+                )[-1]
+            else:
+                mask = engine.retrieve(
+                    cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+                )
             assert mask.tolist() == [True] * (hits * CHUNK_SIZE) + [False] * (
                 (2 - hits) * CHUNK_SIZE
             )
-        assert copied == [payloads, payloads]
+        expected = (
+            [
+                [payloads[layer + 2 * chunk] for chunk in range(hits)]
+                for layer in range(2)
+            ]
+            if layerwise
+            else [payloads]
+        )
+        assert copied == expected * 2
         assert len(socket.requests) == 1
-        assert [obj.metadata.pin_count for obj in source] == [1] * hits
-        assert [obj.get_ref_count() for obj in source] == [1] * hits
+        assert [obj.metadata.pin_count for obj in source] == [1] * num_hits
+        assert [obj.get_ref_count() for obj in source] == [1] * num_hits
         assert not sender.local_cpu_backend._lookup_pin_leases
         engine.lookup_unpin("A", epoch=epoch)
-        assert [obj.metadata.pin_count for obj in allocated] == [0, 0]
-        assert [obj.get_ref_count() for obj in allocated] == [0, 0]
+        assert all(obj.metadata.pin_count == 0 for obj in allocated)
+        assert all(obj.get_ref_count() == 0 for obj in allocated)
     finally:
         manager.storage_backends.pop("P2PBackend", None)
         engine.close()

@@ -14,7 +14,7 @@ import zmq.asyncio
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
-from lmcache.inprocess.utils import CacheEngineKey
+from lmcache.inprocess.utils import CacheEngineKey, parse_cache_key
 from lmcache.inprocess.v1.cache_controller.message import (
     BatchedP2PLookupMsg,
     BatchedP2PLookupRetMsg,
@@ -419,7 +419,7 @@ class P2PBackend(StorageBackendInterface):
                 )
 
             remote_mem_indexes = msg.mem_indexes
-            keys = [CacheEngineKey.from_string(key) for key in msg.keys]
+            keys = [parse_cache_key(key) for key in msg.keys]
             if len(remote_mem_indexes) != len(keys):
                 raise ValueError("P2P keys and remote indexes have different lengths")
 
@@ -497,7 +497,7 @@ class P2PBackend(StorageBackendInterface):
             logger.info("Received P2P batched lookup and put msg")
             sender_id = msg.sender_id
             r_mem_indexes = msg.mem_indexes
-            keys = [CacheEngineKey.from_string(key) for key in msg.keys]
+            keys = [parse_cache_key(key) for key in msg.keys]
             offsets = msg.offsets
 
             # TODO(Jiayi): Need to support more backend
@@ -685,13 +685,21 @@ class P2PBackend(StorageBackendInterface):
         mem_objs: list[MemoryObj] = []
         str_keys = []
         keys_len = len(keys)
+        keys_per_chunk = int(transfer_spec.get("keys_per_chunk", 1))
         try:
+            if keys_per_chunk <= 0 or keys_len % keys_per_chunk:
+                raise ValueError("P2P keys must contain complete chunks")
+            num_chunks = keys_len // keys_per_chunk
+            if len(cum_chunk_lengths) != num_chunks + 1:
+                raise ValueError("P2P chunk lengths do not match keys")
             for idx, key in enumerate(keys):
-                if not self.config.save_unfull_chunk or idx < keys_len - 1:
+                chunk_index = idx // keys_per_chunk
+                if not self.config.save_unfull_chunk or chunk_index < num_chunks - 1:
                     shapes = self.full_size_shapes
                 else:
                     shapes = self._get_unfull_chunk_shapes(
-                        cum_chunk_lengths[idx + 1] - cum_chunk_lengths[idx]
+                        cum_chunk_lengths[chunk_index + 1]
+                        - cum_chunk_lengths[chunk_index]
                     )
                 mem_obj = self.local_cpu_backend.allocate(shapes, self.dtypes, self.fmt)
                 if mem_obj is None:

@@ -3,7 +3,7 @@
 
 # Standard
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 import asyncio
 import threading
 
@@ -20,6 +20,7 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBacke
 from lmcache.inprocess.v1.storage_backend.p2p_backend import (
     BatchedLookupAndGetMsg,
     BatchedLookupAndGetRetMsg,
+    BatchedLookupAndPutMsg,
     P2PBackend,
     P2PErrorCode,
     P2PErrorMsg,
@@ -1048,6 +1049,86 @@ def test_cpu_contains_close_rejects_pin_rollback_handoff(patch_review_method):
         enabled["value"] = False
         resume.set()
         thread.join(5)
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_p2p_put_decodes_regular_and_layer_keys_with_tags():
+    peer = make_peer()
+    normal = CacheEngineKey(
+        "test", 1, 0, 12, torch.bfloat16, request_configs={"lmcache.tag.tenant": "blue"}
+    )
+    layer = normal.split_layers(2)[1]
+    peer.local_cpu_backend = SimpleNamespace(
+        contains=MagicMock(return_value=True), batched_submit_put_task=MagicMock()
+    )
+    peer.transfer_channel = SimpleNamespace(async_batched_read=AsyncMock())
+    msg = BatchedLookupAndPutMsg(
+        sender_id="sender",
+        keys=[normal.to_string(), layer.to_string()],
+        offsets=[4, 4],
+        mem_indexes=[1, 2],
+    )
+    result = asyncio.run(peer._handle_batched_lookup_and_put(msg))
+    assert result.num_read_chunks == 0
+    assert [
+        call.args[0] for call in peer.local_cpu_backend.contains.call_args_list
+    ] == [normal, layer]
+    peer.transfer_channel.async_batched_read.assert_awaited_once()
+
+
+def test_p2p_layerwise_short_final_chunk_allocates_each_layer():
+    peer = make_peer()
+    peer.config = SimpleNamespace(save_unfull_chunk=True)
+    peer.full_size_shapes = [torch.Size([4])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.BINARY
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+    peer._get_unfull_chunk_shapes = MagicMock(return_value=[torch.Size([2])])
+    objects = [create_test_memory_obj() for _ in range(4)]
+    peer.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    peer.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objs: list(range(len(objs)))
+    )
+    keys = [
+        layer
+        for chunk in (1, 2)
+        for layer in CacheEngineKey("test", 1, 0, chunk, torch.bfloat16).split_layers(2)
+    ]
+
+    class Socket:
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            return msgspec.msgpack.encode(BatchedLookupAndGetRetMsg(num_hit_chunks=4))
+
+    async def run():
+        peer.lookup_id_to_peer_mapping["r"] = ("peer", "cpu")
+        peer.target_peer_info_mapping = {
+            "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+        }
+        return await peer.batched_get_non_blocking(
+            "r", keys, {"cum_chunk_lengths": [0, 4, 6], "keys_per_chunk": 2}
+        )
+
+    try:
+        assert asyncio.run(run()) == objects
+        assert peer._get_unfull_chunk_shapes.call_args_list == [call(2), call(2)]
+        shapes = [
+            entry.args[0] for entry in peer.local_cpu_backend.allocate.call_args_list
+        ]
+        assert shapes == [
+            [torch.Size([4])],
+            [torch.Size([4])],
+            [torch.Size([2])],
+            [torch.Size([2])],
+        ]
+    finally:
         for obj in objects:
             while obj.is_pinned:
                 obj.unpin()

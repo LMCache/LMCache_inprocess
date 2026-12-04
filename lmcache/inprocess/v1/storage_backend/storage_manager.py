@@ -1241,7 +1241,8 @@ class StorageManager:
 
                 # num_hit_chunks is only used for the multi serializer
                 transfer_spec = {
-                    "cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1]
+                    "cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1],
+                    "keys_per_chunk": keys_per_chunk,
                 }
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
@@ -1702,7 +1703,10 @@ class StorageManager:
             for tier in load.tiers:
                 loading_task_keys.append(tier.keys)
                 lookup_lease = load.lookup_pin_leases.get(tier.backend)
-                transfer_spec = {"cum_chunk_lengths": tier.cum_chunk_lengths}
+                transfer_spec = {
+                    "cum_chunk_lengths": tier.cum_chunk_lengths,
+                    "keys_per_chunk": load.keys_per_chunk,
+                }
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
                     if load.retain_cpu_pin_leases and isinstance(
