@@ -17,6 +17,12 @@ the accelerator pipelines install and test against.
 
 ## Local PR #35 integration status
 
+This separate candidate adds an experimental request-generation retrieval
+lease, tested with CPU objects. It is not connected to the retrieval or
+cleanup paths and does not yet make repeated retrieval work. Retirement
+failure handling, stale publication prevention, GPU synchronization and
+bounded cleanup remain open; see `docs/pr35-repeat-retrieve-plan.md`.
+
 Completed in the local integration branch: compatibility with the upstream
 module layout; opt-in preload pool configuration; store admission fallback and
 cache-policy fixes; prefetch ownership, cancellation and error-path changes;

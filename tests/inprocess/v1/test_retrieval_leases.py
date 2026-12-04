@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+import threading
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
+from tests.inprocess.utils import create_test_memory_obj
+
+
+def test_repeated_borrow_and_retirement_preserve_independent_pin():
+    obj = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    obj.ref_count_up()
+    obj.pin()
+    obj.pin()
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("k", obj, True)])
+    first = leases.borrow("r", 1)
+    second = leases.borrow("r", 1)
+    assert first == second == (("k", obj),)
+    assert obj.get_ref_count() == 4
+    assert leases.retire("r", 1)
+    assert not leases.retire("r", 1)
+    assert obj.metadata.pin_count == 1
+    assert obj.get_ref_count() == 3
+    for borrowed in (first, second):
+        borrowed[0][1].ref_count_down()
+    assert obj.get_ref_count() == 1
+    obj.unpin()
+    obj.ref_count_down()
+
+
+def test_retire_while_borrow_in_flight_keeps_borrow_alive():
+    obj = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    obj.ref_count_up()
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("k", obj, False)])
+    borrowed = threading.Event()
+    release = threading.Event()
+
+    def reader():
+        entry = leases.borrow("r", 1)
+        borrowed.set()
+        assert release.wait(5)
+        assert entry[0][1].get_ref_count() == 2
+        entry[0][1].ref_count_down()
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        assert borrowed.wait(5)
+        assert leases.retire("r", 1)
+        assert leases.borrow("r", 1) is None
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert obj.get_ref_count() == 1
+    obj.ref_count_down()
+
+
+def test_generations_are_independent_and_duplicate_publish_is_rejected():
+    first, second = MagicMock(), MagicMock()
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("a", first, False)])
+    assert leases.publish("r", 2, [("b", second, False)])
+    assert not leases.publish("r", 1, [("b", second, False)])
+    assert leases.retire("r", 1)
+    second.ref_count_down.assert_not_called()
+    assert leases.retire("r", 2)
+    first.ref_count_down.assert_called_once()
+    second.ref_count_down.assert_called_once()
+
+
+def test_partial_borrow_failure_releases_acquired_references():
+    first, second = MagicMock(), MagicMock()
+    second.ref_count_up.side_effect = RuntimeError("injected")
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("a", first, False), ("b", second, False)])
+    with pytest.raises(RuntimeError, match="injected"):
+        leases.borrow("r", 1)
+    first.ref_count_down.assert_called_once()
+    second.ref_count_down.assert_not_called()
+    assert leases.retire("r", 1)
+    assert first.ref_count_down.call_count == 2
+    second.ref_count_down.assert_called_once()
