@@ -3599,3 +3599,19 @@ def test_repeat_mode_cannot_change_before_post_init(cache_case, monkeypatch):
     with pytest.raises(ValueError, match="cannot change at runtime"):
         engine.post_init()
     factory.assert_not_called()
+
+
+def test_host_return_notifies_storage_after_deferred_removal():
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    storage = MagicMock(spec=StorageManager)
+    engine.storage_manager = storage
+    engine._repeat_retrieval_leases = object()
+
+    engine._drain_after_host_return()
+
+    assert storage.mock_calls == [
+        call.reap_deferred_cpu_removals(),
+        call.notify_host_memory_returned(),
+    ]
+    engine.storage_manager = None
+    engine._drain_after_host_return()

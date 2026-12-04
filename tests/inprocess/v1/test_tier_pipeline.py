@@ -898,10 +898,10 @@ def test_net_free_drains_only_when_the_prefix_still_fits():
     assert launched == []
     manager._schedule_tier_drain = schedule
     for _ in range(8):
-        manager._maybe_drain_on_net_free()
+        manager.notify_host_memory_returned()
     assert schedules["n"] == 0
     free["n"] = 800
-    manager._maybe_drain_on_net_free()
+    manager.notify_host_memory_returned()
     assert schedules["n"] == 1
     assert launched == ["r"]
     assert manager.tier_queue.is_reading("r") is True
@@ -971,5 +971,5 @@ def test_new_lookup_drains_while_a_release_hold_is_set():
     manager.tier_queue.note_lookup("n", 4, _load(1))
     manager._schedule_tier_drain()
     assert schedules == ["drain"]
-    manager._maybe_drain_on_net_free()
+    manager.notify_host_memory_returned()
     assert schedules == ["drain"]

@@ -403,7 +403,7 @@ class StorageManager:
             busy_loop=busy_loop,
             purpose=purpose,
         )
-        self._maybe_drain_on_net_free()
+        self.notify_host_memory_returned()
         return memory_obj
 
     @_lmcache_nvtx_annotate
@@ -437,7 +437,7 @@ class StorageManager:
             busy_loop=busy_loop,
             purpose=purpose,
         )
-        self._maybe_drain_on_net_free()
+        self.notify_host_memory_returned()
         return memory_objs
 
     def put(
@@ -1370,9 +1370,11 @@ class StorageManager:
             self._tier_release_lock = lock
         return lock
 
-    def _maybe_drain_on_net_free(self) -> None:
-        """Scan only when free bytes still cover the smallest waiting prefix.
+    def notify_host_memory_returned(self) -> None:
+        """Schedule waiting prefetches when returned host memory permits.
 
+        This notification checks net available space; scheduling is asynchronous
+        and does not guarantee that a queued prefetch will start immediately.
         Eviction returns a chunk and the same store allocates it again before
         this runs. Gross bytes passed through ``free`` are not free space. A
         new lookup and a finished GET call ``_schedule_tier_drain`` directly:

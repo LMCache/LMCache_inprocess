@@ -1707,9 +1707,8 @@ class LMCacheEngine:
             reap = getattr(storage, "reap_deferred_cpu_removals", None)
             if callable(reap):
                 reap()
-        drain = getattr(storage, "_maybe_drain_on_net_free", None)
-        if callable(drain):
-            drain()
+        if storage is not None:
+            storage.notify_host_memory_returned()
 
     def cleanup_memory_objs(self, lookup_id: str, epoch: int = 0) -> None:
         """

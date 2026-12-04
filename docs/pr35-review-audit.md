@@ -2,7 +2,7 @@
 
 来源：用户提供的 2026-12-01 邮件，针对 PR 原始提交 `3239d2c5f9`。编号按邮件出现顺序，并非 GitHub 讨论编号。邮件中的 AI 评审可能有误，逐条需核实。
 
-本表用于定位证据，不代表对应问题已解决。候选测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、完整部署和远端 PR 状态需另行核验。候选尚未完整拆分；各独立候选之间尚未证明可安全组合。
+本表用于定位证据，不代表对应问题已解决。候选测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、完整部署和远端 PR 状态需另行核验。候选尚未完整拆分；调度 hook、重复读取与磁盘候选已在本地组合并经受控测试，真实 vLLM/GPU 和完整运行时尚未验证。
 
 “候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的重复读取目前仅有实验注入路径，生产未启用。编号 6 的部分包装组合目前被拒绝，并非已支持。所有条目都需要按当前最终 diff 和适用场景重新核验。
 
@@ -40,7 +40,7 @@
 | 30 | minor | TierLoad.tiers uses positional tuples | 分层加载条目命名和类型计划 |
 | 31 | minor | Public APIs lack precise types and docstrings | 分配用途类型与运行时校验计划；异步响应 kind 类型与消息兼容计划，仍需逐项检查 |
 | 32 | minor | Violates team rule v0016c1-002 | 当前非零 epoch 提前返回后仍在队列分支前计算 current；需判断是否继续收窄 |
-| 33 | minor | Violates team rule v0019c1-010 | cache_engine 仍通过 getattr 访问私有 `_maybe_drain_on_net_free`，重构复杂度待审查 |
+| 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
 | 34 | minor | Violates team rule v0027c1-002 | README 审查整理计划；`abort_tier_load` 等说明仍需精简核对 |
 | 35 | nit | Comments justify code by outside modules and benchmarks | 需逐处核实 |
 | 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 需核实当前路径 |
@@ -55,7 +55,7 @@
 
 ## 当前交付缺口
 
-- 完整功能候选相对于 `15b228d` 当前涉及 65 个文件；不能把它当作已完成拆分的小 PR。
-- 独立磁盘写候选、重复读取实验候选和 vLLM hook 候选分别验证；尚无证据证明三者组合后满足全部功能。
+- 完整功能候选相对于 `15b228d` 当前涉及 82 个文件；不能把它当作已完成拆分的小 PR。
+- 磁盘、重复读取和 vLLM hook 已本地组合并通过受控回归；这些测试尚不能证明组合满足所有生产场景。
 - 每个评审项需要在拟提交的最终差异上对应代码和测试，再核实兼容性、资源所有权、故障恢复与实际设备。
 - 远端 PR 尚需根据最新 GitHub 状态重新核对；本表不代表已经更新远端或回复维护者。
