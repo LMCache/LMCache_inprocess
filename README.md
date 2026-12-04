@@ -134,7 +134,8 @@ patch. Host-memory return now uses a public storage-manager notification. CPU
 and disk async lease lookups do not accumulate synchronous lookup keys. Default
 async lookups retain cleanup requests that arrive before event registration.
 Controlled adapter tests cover admission fallback for PD and CPU configurations.
-P2P deferred lookups carry attempt-specific peer information for cleanup. Not yet verified: real vLLM/GPU and multi-process operation, all backend
+P2P deferred lookups carry attempt-specific peer information for cleanup;
+cancelled GETs retain buffers until the controlled transfer completes. Not yet verified: real vLLM/GPU and multi-process operation, all backend
 and shutdown races, and crash recovery. One IPC test worker exited abnormally
 once; the cause remains unknown despite a subsequent passing run. The original
 PR has not yet been split into reviewable PRs. This candidate is not ready for

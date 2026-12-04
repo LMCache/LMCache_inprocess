@@ -588,6 +588,55 @@ class P2PBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
+        """Keep transfer ownership until an accepted P2P read finishes."""
+        coro = self._batched_get_owned(lookup_id, keys, transfer_spec)
+        try:
+            task = asyncio.create_task(coro)
+        except BaseException:
+            coro.close()
+            if isinstance(transfer_spec, dict):
+                leases = transfer_spec.get("lookup_pin_lease")
+                if leases is not None:
+                    self.release_lookup_pin_lease(leases)
+            raise
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A caller cancelling does not establish that remote writes have
+            # stopped. Wait for the accepted operation before freeing buffers.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            try:
+                objects = task.result()
+            except (Exception, asyncio.CancelledError):
+                objects = []
+            for obj in objects:
+                try:
+                    obj.unpin()
+                except Exception:
+                    logger.warning(
+                        "Failed to unpin abandoned P2P buffer", exc_info=True
+                    )
+                    continue
+                try:
+                    obj.ref_count_down()
+                except Exception:
+                    logger.warning(
+                        "Failed to release abandoned P2P buffer", exc_info=True
+                    )
+            raise
+
+    async def _batched_get_owned(
+        self,
+        lookup_id: str,
+        keys: list[CacheEngineKey],
+        transfer_spec: Any = None,
+    ) -> list[MemoryObj]:
         assert isinstance(transfer_spec, dict)
         leases = transfer_spec.get("lookup_pin_lease")
         with self._lookup_mapping_lock:

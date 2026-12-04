@@ -6,15 +6,21 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 import torch
 
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
 from lmcache.inprocess.v1.event_manager import EventManager
-from lmcache.inprocess.v1.storage_backend.p2p_backend import P2PBackend
+from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+    BatchedLookupAndGetRetMsg,
+    P2PBackend,
+)
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
+from lmcache.v1.memory_management import MemoryFormat
+from tests.inprocess.utils import create_test_memory_obj
 
 
 def make_peer():
@@ -173,5 +179,97 @@ def test_out_of_order_same_id_lookups_keep_distinct_peer_leases():
         peer.release_lookup_pin_lease(old)
         assert new[0].active
         peer.release_lookup_pin_lease(new)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["full", "partial", "failure"])
+def test_cancelled_p2p_get_waits_for_transfer_and_reclaims(outcome):
+    peer = make_peer()
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.ref_count_up()  # An independent holder.
+    peer.config = SimpleNamespace(save_unfull_chunk=False)
+    peer.full_size_shapes = [torch.Size([1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.BINARY
+    peer.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    peer.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objs: list(range(len(objs)))
+    )
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class Socket:
+            async def send(self, _message):
+                pass
+
+            async def recv(self):
+                entered.set()
+                await release.wait()
+                if outcome == "failure":
+                    raise RuntimeError("injected peer failure")
+                count = 2 if outcome == "full" else 1
+                return msgspec.msgpack.encode(
+                    BatchedLookupAndGetRetMsg(num_hit_chunks=count)
+                )
+
+        peer.target_peer_info_mapping = {
+            "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+        }
+        _, leases = await peer.batched_async_contains_with_pin_lease("r", keys)
+        task = asyncio.create_task(
+            peer.batched_get_non_blocking(
+                "r", keys, {"lookup_pin_lease": leases, "cum_chunk_lengths": [0, 4, 8]}
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert [obj.get_ref_count() for obj in objects] == [2, 2]
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+            assert [obj.get_ref_count() for obj in objects] == [1, 1]
+            assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+            assert not leases[0].active
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        asyncio.run(run())
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_p2p_task_creation_failure_releases_lookup_lease(monkeypatch):
+    peer = make_peer()
+    key = CacheEngineKey("test", 1, 0, 1, torch.bfloat16)
+
+    async def run():
+        _, leases = await peer.batched_async_contains_with_pin_lease("r", [key])
+
+        def fail(_coro):
+            raise RuntimeError("task creation failed")
+
+        monkeypatch.setattr(asyncio, "create_task", fail)
+        with pytest.raises(RuntimeError, match="task creation failed"):
+            await peer.batched_get_non_blocking(
+                "r", [key], {"lookup_pin_lease": leases}
+            )
+        assert not leases[0].active
 
     asyncio.run(run())
