@@ -2,7 +2,7 @@
 
 来源：用户提供的 2026-12-01 邮件，针对 PR 原始提交 `3239d2c5f9`。编号按邮件出现顺序，并非 GitHub 讨论编号。邮件中的 AI 评审可能有误，逐条需核实。
 
-本表用于定位证据，不代表对应问题已全部解决。2026-12-05 核对时，PR #35 已更新至 `6f94b21`、仍开放、GitHub 显示无合并冲突但需要审查批准，尚无 CI 检查结果。用户决定暂不拆分大 PR。测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、RDMA 和完整部署尚未验证。GitHub 原 AI 评审后来显示已撤回；本表仍依据用户提供的邮件核对问题。
+本表用于定位证据，不代表对应问题已全部解决。2026-12-05 核对时，PR #35 已更新至 `217ea07`、仍开放、需要审查批准，尚无 GitHub CI 检查结果；推送后合并状态待 GitHub 计算。用户决定暂不拆分大 PR。测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、RDMA 和完整部署尚未验证。GitHub 原 AI 评审后来显示已撤回；本表仍依据用户提供的邮件核对问题。
 
 “候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的异步 CPU/磁盘、P2P 和标准 Redis 重复读取已默认启用；本机真实 Redis 与受控 P2P 测试通过，其他后端和逐层模式尚未实现或验证。编号 6 的 chunk statistics 与命中率限制包装已本地支持；bypass 和外部客户端组合仍被拒绝。所有条目都需要按当前最终 diff 和适用场景重新核验。
 
@@ -31,7 +31,7 @@
 | 21 | minor | Unused parameters, methods and fields are kept | 删除审查指出的无用预算与前缀助手计划；仍需逐项核对 |
 | 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |
 | 23 | minor | StorageManager re-derives the aligned chunk size | 统一保存与预取 chunk 对齐计划 |
-| 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | 分池淘汰遵循缓存策略计划；仍需检查 unpin 去重 |
+| 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的 `cache_policy.get_evict_candidates`；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
 | 25 | minor | _tier_hbm_free goes stale within a schedule pass | 调度期间 HBM 空闲状态刷新计划；另见 vllm-hook 计划 |
 | 26 | minor | The submit_put failure branch has no test | 已覆盖提交失败、引用释放失败重试、容量与在途登记回滚；磁盘关闭在写线程结束后再次检查释放队列 |
 | 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；其他测试仍有直接赋值，需要继续逐处检查 |
@@ -48,14 +48,14 @@
 | 38 | nit | tier_pipeline.py does not follow the module layout | 需核实当前文件布局 |
 | 39 | nit | _host_free_bytes does not return host free bytes | 审查命名与无用池统计计划 |
 | 40 | nit | Trivial single-use helpers | 已移除邮件点名的调度桥接助手与单次调用的 `forget_preempt`；请求结束测试覆盖幂等清理与保留其他请求 |
-| 41 | minor | Reaches into private members of other classes and packages | 空闲列表无锁时回退计划；其他私有接口仍需逐项核实 |
+| 41 | minor | Reaches into private members of other classes and packages | 引擎已改用 `notify_host_memory_returned`；CPU 后端仍读取上游地址管理器的私有 `_explicit_list` 和 `_lock`。缺少任一项时返回未知并回退普通分配，但没有消除对私有接口的依赖；需要上游公开空闲区间接口或其他可靠方案。其他私有访问仍需逐项核实 |
 | 42 | minor | Duplicated alignment helpers and imports inside functions | 统一保存与预取 chunk 对齐计划；其他导入仍需逐项核实 |
 | 43 | minor | Stringly-typed protocol and weak typing on new APIs | 异步响应 kind 类型与消息兼容计划；其他接口仍需逐项核实 |
 | 44 | nit | Benchmark changelog prepended to package README | README 已删除逐次工作流水，保留简短完成与未完成状态；历史可在 Git 记录中查看 |
 
 ## 当前交付缺口（核对时点：2026-12-05）
 
-- 相对已合入的上游 `5ce4eeb`，当前变更涉及 124 个文件；用户决定暂不拆分，维护者尚未批准。
+- 相对已合入的上游 `5ce4eeb`，当前变更涉及 210 个文件（截至代码提交 `217ea07`）；用户决定暂不拆分，维护者尚未批准。
 - CI 固定版本的 Ruff、isort、codespell、Buildkite 静态检查和 wheel 内容检查在本地通过；安装后冒烟测试 6 项、指定 CPU 测试 137 项通过，但 GitHub 当前未报告检查结果，不能称为远端 CI 通过。
 - 旧协议同 ID 重用时无法辨别极迟响应；取消记录超过 TTL/容量后无法保证拦截；持续释放失败可能积压。后台关闭的极端交错仍需检查。
 - P2P 的真实传输尚未验证；其他远程后端、逐层异步预取及 blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
