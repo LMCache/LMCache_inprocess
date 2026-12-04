@@ -804,7 +804,7 @@ def test_empty_drain_does_not_rescan_when_rearmed():
 
     manager.tier_queue.take_next_fitting = counting
     manager._aligned_chunk_bytes = lambda: 100
-    manager._host_free_bytes = lambda: 50
+    manager._preload_allocatable_bytes = lambda: 50
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 1
     assert manager._tier_release_hold == 800
@@ -824,7 +824,7 @@ def test_empty_drain_takes_the_prefix_when_net_free_appears():
         return 50 if seen["n"] == 1 else 800
 
     manager._aligned_chunk_bytes = lambda: 100
-    manager._host_free_bytes = free
+    manager._preload_allocatable_bytes = free
     launched: list[str] = []
     manager._send_tier_ack = lambda *args, **kwargs: None
     manager._launch_tier_get = lambda lookup_id, load: launched.append(lookup_id)
@@ -847,7 +847,7 @@ def test_empty_queue_does_not_retry_when_free_is_large():
 
     manager.tier_queue.take_next_fitting = counting
     manager._aligned_chunk_bytes = lambda: 100
-    manager._host_free_bytes = lambda: 10_000
+    manager._preload_allocatable_bytes = lambda: 10_000
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 1
     assert manager._tier_release_hold == 0
@@ -866,7 +866,7 @@ def test_net_free_retry_does_not_loop_when_nothing_can_start():
 
     manager.tier_queue.take_next_fitting = never
     manager._aligned_chunk_bytes = lambda: 100
-    manager._host_free_bytes = lambda: 800
+    manager._preload_allocatable_bytes = lambda: 800
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 2
     assert manager._tier_release_hold == 800
@@ -880,7 +880,7 @@ def test_net_free_drains_only_when_the_prefix_still_fits():
     manager.tier_queue.note_lookup("r", 32, _load(8))
     free = {"n": 50}
     manager._aligned_chunk_bytes = lambda: 100
-    manager._host_free_bytes = lambda: free["n"]
+    manager._preload_allocatable_bytes = lambda: free["n"]
     launched: list[str] = []
     manager._send_tier_ack = lambda *args, **kwargs: None
     manager._launch_tier_get = lambda lookup_id, load: launched.append(lookup_id)
@@ -904,7 +904,7 @@ def test_net_free_drains_only_when_the_prefix_still_fits():
     assert manager.tier_queue.is_reading("r") is True
 
 
-def test_host_free_bytes_follows_preload_when_the_store_pool_is_full():
+def test_preload_allocatable_bytes_follows_preload_when_the_store_pool_is_full():
     """The drain budget is the preload pool. A full store pool leaves it set."""
     pytest.importorskip("torch")
     # Standard
@@ -949,7 +949,7 @@ def test_host_free_bytes_follows_preload_when_the_store_pool_is_full():
         store_obj.ref_count_down()
         manager = storage_manager.__new__(storage_manager)
         manager.local_cpu_backend = backend
-        budget = manager._host_free_bytes()
+        budget = manager._preload_allocatable_bytes()
         assert budget == 2 * chunk
         assert budget > 0
     finally:
@@ -962,7 +962,7 @@ def test_new_lookup_drains_while_a_release_hold_is_set():
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 800
     manager._tier_drain_again = False
-    manager._host_free_bytes = lambda: 10
+    manager._preload_allocatable_bytes = lambda: 10
     schedules: list[str] = []
     manager._schedule_tier_drain = lambda: schedules.append("drain")
     manager.tier_queue.note_lookup("n", 4, _load(1))

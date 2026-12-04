@@ -113,6 +113,15 @@ Ruff, Python compilation, source/wheel builds and package checks passed.
 Failures after device copying begins are addressed above for controlled tests;
 real vLLM/GPU execution remains unverified.
 
+### Preload capacity accounting
+
+The preload capacity helper now names its result as allocatable bytes, and
+pool accounting computes only the aligned slot count used by admission.
+Unknown free-list handling and locking are unchanged. The related 125 WSL
+regressions passed with device/vLLM substitutes; Ruff, Python compilation and
+source/wheel package checks also passed. Allocator private free-list access and
+the class-level vLLM scheduler patch remain unresolved.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

@@ -17,7 +17,6 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
     aligned_free_slot_count,
     aligned_savable_tokens,
     chunks_for_save_batch,
-    largest_contiguous_slot_count,
 )
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
@@ -214,7 +213,6 @@ def test_allocatable_slots_add_holes_and_ignore_fragments():
         _FreeBlock(aligned - 1),
     ]
     assert aligned_free_slot_count(blocks, aligned) == 6
-    assert largest_contiguous_slot_count(blocks, aligned) == 3
     assert aligned_free_slot_count([_FreeBlock(aligned - 1)], aligned) == 0
     assert aligned_free_slot_count(blocks, 0) == 0
 
@@ -240,11 +238,10 @@ def test_disk_budget_counts_preload_slots_not_store_free_bytes():
     backend._full_chunk_size_bytes = chunk
     try:
         before = backend.host_allocatable_bytes(chunk)
-        stats = backend._pool_free_stats(preload, chunk)
+        stats = backend._pool_allocatable_slots(preload, chunk)
         assert stats is not None and before is not None
-        assert stats[2] == 2
+        assert stats == 2
         assert before == 2 * chunk
-        assert stats[0] > before
         store_obj = backend.allocate(_SHAPE, _DTYPE, eviction=False, purpose="store")
         assert store_obj is not None
         assert backend.host_allocatable_bytes(chunk) == before
@@ -266,7 +263,7 @@ def test_disk_budget_counts_preload_slots_not_store_free_bytes():
 
         manager = StorageManager.__new__(StorageManager)
         manager.local_cpu_backend = backend
-        assert manager._host_free_bytes() == before
+        assert manager._preload_allocatable_bytes() == before
     finally:
         store.close()
         preload.close()
@@ -287,15 +284,15 @@ def test_preload_allocate_does_not_shrink_the_store_pool():
     backend.store_allocator = store
     backend._split_pools = True
     try:
-        before = backend._pool_free_stats(store, 4096)
+        before = backend._pool_allocatable_slots(store, 4096)
         memory_obj = backend.allocate(_SHAPE, _DTYPE, eviction=False, purpose="preload")
         assert memory_obj is not None
         assert getattr(memory_obj, "parent_allocator", None) is preload
-        after = backend._pool_free_stats(store, 4096)
+        after = backend._pool_allocatable_slots(store, 4096)
         assert after == before
-        preload_after = backend._pool_free_stats(preload, 4096)
+        preload_after = backend._pool_allocatable_slots(preload, 4096)
         assert preload_after is not None and before is not None
-        assert preload_after[0] < before[0]
+        assert preload_after < before
         memory_obj.ref_count_down()
     finally:
         store.close()
@@ -341,12 +338,12 @@ def test_single_allocator_purpose_shares_the_pool():
     """purpose does nothing when the backend was given one allocator."""
     backend, allocator = _backend(1 << 20)
     try:
-        before = backend._pool_free_stats(allocator, 4096)
+        before = backend._pool_allocatable_slots(allocator, 4096)
         memory_obj = backend.allocate(_SHAPE, _DTYPE, eviction=False, purpose="preload")
         assert memory_obj is not None
-        after = backend._pool_free_stats(allocator, 4096)
+        after = backend._pool_allocatable_slots(allocator, 4096)
         assert before is not None and after is not None
-        assert after[0] < before[0]
+        assert after < before
         memory_obj.ref_count_down()
     finally:
         allocator.close()

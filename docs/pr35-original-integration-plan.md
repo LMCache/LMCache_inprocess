@@ -357,3 +357,9 @@ CPU pin=False 的批量 GET 遇到查询后键消失时返回之前的连续前�
 磁盘测试循环从未运行却排队创建 worker，直接关闭导致未等待协程警告。测试夹具退出时运行一次循环，让已排队 worker 建立，然后取消并等待该循环任务再关闭；以 RuntimeWarning 作为错误执行磁盘及关联回归，执行 Ruff、编译构建并本地提交。此举不证明生产 worker 关闭或在途 I/O 行为。本机 WSL 和 Windows 未找到 nvidia-smi，不能据此断定所有 GPU 类型均不可用。
 
 结果：候选磁盘 35 项、关联回归 146 项通过，RuntimeWarning 设为错误后原有 23 条警告未再出现；Ruff、Python 编译、源码包/wheel 构建及包检查通过。只改变测试夹具，生产 worker 关闭及在途 I/O 仍未验证。
+
+## 审查命名与无用池统计计划
+
+针对邮件中的 `_host_free_bytes` 命名与 `_pool_free_stats` 未使用结果：将前者更名为 `_preload_allocatable_bytes`，同步更新生产调用及测试；后者改为仅返回被实际消费的按 chunk 对齐可分配槽数，删除只为旧元组计算而存在的总空闲字节/最大连续跨度辅助函数，并调整现有测试断言。保持未知容量 None 和锁内读取语义不变，运行分层、预驱逐和保存回归、Ruff、编译构建，README 记录并本地提交。此步不处理外部 allocator 私有 free-list 依赖或类级调度补丁。
+
+结果：更名并删除未使用的两项统计，生产调用和现有测试改为直接使用槽位数；相关分层、保存及 CPU 存储回归 125 项通过，Ruff、Python 编译、源码包/wheel 构建与包检查通过。外部 allocator 私有 free-list 依赖、类级调度补丁及真实 GPU 仍未解决或验证。

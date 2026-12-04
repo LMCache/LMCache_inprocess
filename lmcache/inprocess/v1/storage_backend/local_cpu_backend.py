@@ -148,31 +148,6 @@ def aligned_free_slot_count(free_blocks, aligned_bytes: int) -> int:
     return slots
 
 
-def largest_contiguous_slot_count(free_blocks, aligned_bytes: int) -> int:
-    """Chunks that fit in the single longest free span.
-
-    A hole smaller than one aligned chunk counts as zero. Admission does not
-    use this. ``store`` allocates one chunk at a time, so two holes of three
-    chunks are six allocatable slots.
-    """
-    if aligned_bytes <= 0:
-        return 0
-    largest = 0
-    for block in free_blocks:
-        size = int(getattr(block, "size", 0) or 0)
-        if size >= aligned_bytes:
-            largest = max(largest, size // aligned_bytes)
-    return largest
-
-
-def free_address_bytes(free_blocks) -> int:
-    """Sum of free address-block sizes. Fragments are included."""
-    total = 0
-    for block in free_blocks:
-        total += int(getattr(block, "size", 0) or 0)
-    return total
-
-
 def _chunk_size_bytes(shapes, dtypes) -> int:
     """Bytes of one KV chunk. Imported lazily so store pre-evict can load
     without the vLLM KV-format registry, which asks for native symbols.
@@ -1100,31 +1075,15 @@ class LocalCPUBackend(AllocatorBackendInterface):
             return None, None
         return free_blocks, getattr(address_manager, "_lock", None)
 
-    def _pool_free_stats(
-        self, allocator, aligned_bytes: int
-    ) -> Optional[tuple[int, int, int]]:
-        """``(free_bytes, longest_span_slots, allocatable_slots)`` for one pool.
-
-        ``None`` means the free list is hidden. A hole smaller than one
-        aligned chunk adds bytes but zero allocatable slots. Allocatable
-        slots are the sum across holes, because ``store`` takes one chunk
-        at a time.
-        """
+    def _pool_allocatable_slots(self, allocator, aligned_bytes: int) -> Optional[int]:
+        """Return one-chunk slots across free spans, or None if unavailable."""
         free_blocks, lock = self._read_free_blocks(allocator)
         if free_blocks is None:
             return None
-
-        def _read() -> tuple[int, int, int]:
-            return (
-                free_address_bytes(free_blocks),
-                largest_contiguous_slot_count(free_blocks, aligned_bytes),
-                aligned_free_slot_count(free_blocks, aligned_bytes),
-            )
-
         if lock is None:
-            return _read()
+            return aligned_free_slot_count(free_blocks, aligned_bytes)
         with lock:
-            return _read()
+            return aligned_free_slot_count(free_blocks, aligned_bytes)
 
     def allocatable_bytes(self, allocator, aligned_bytes: int) -> Optional[int]:
         """Bytes covered by one-chunk holes in ``allocator``.
@@ -1135,10 +1094,10 @@ class LocalCPUBackend(AllocatorBackendInterface):
         """
         if aligned_bytes <= 0:
             return None
-        stats = self._pool_free_stats(allocator, aligned_bytes)
+        stats = self._pool_allocatable_slots(allocator, aligned_bytes)
         if stats is None:
             return None
-        return int(stats[2]) * int(aligned_bytes)
+        return int(stats) * int(aligned_bytes)
 
     def host_allocatable_bytes(self, aligned_bytes: int) -> Optional[int]:
         """Bytes a disk GET can pin. Split pools use the preload allocator."""
@@ -1203,10 +1162,10 @@ class LocalCPUBackend(AllocatorBackendInterface):
         evicted = 0
         slot_count = 0
         while True:
-            stats = self._pool_free_stats(store_pool, slot_bytes)
+            stats = self._pool_allocatable_slots(store_pool, slot_bytes)
             if stats is None:
                 return None
-            _free_bytes, _largest_slots, slot_count = stats
+            slot_count = stats
             if num_chunks <= 0 or slot_count >= num_chunks:
                 break
             with self.cpu_lock:
@@ -1236,10 +1195,10 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 evicted,
                 num_chunks,
             )
-        stats = self._pool_free_stats(store_pool, slot_bytes)
+        stats = self._pool_allocatable_slots(store_pool, slot_bytes)
         if stats is None:
             return None
-        return stats[2]
+        return stats
 
     @_lmcache_nvtx_annotate
     def batched_allocate(

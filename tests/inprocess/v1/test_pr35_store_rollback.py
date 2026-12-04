@@ -49,7 +49,7 @@ def test_store_rolls_back_after_partial_allocation(layerwise):
 
     engine.storage_manager.allocate.side_effect = allocate
     engine.storage_manager.batched_allocate.side_effect = batch_allocate
-    before = backend._pool_free_stats(allocator, 512)
+    before = backend._pool_allocatable_slots(allocator, 512)
     try:
         tokens = torch.arange(8)
         if layerwise:
@@ -59,7 +59,7 @@ def test_store_rolls_back_after_partial_allocation(layerwise):
             LMCacheEngine.store(engine, tokens, drop_on_alloc_miss=True)
         assert len(allocated) == (2 if layerwise else 1)
         assert all(obj.get_ref_count() == 0 for obj in allocated)
-        assert backend._pool_free_stats(allocator, 512) == before
+        assert backend._pool_allocatable_slots(allocator, 512) == before
         engine.gpu_connector.batched_from_gpu.assert_not_called()
         engine.storage_manager.batched_put.assert_not_called()
         assert engine.kv_events == ["previous event"]
@@ -99,7 +99,7 @@ def test_normal_store_publishes_events_for_allocated_prefix(second_fails):
     engine.storage_manager.batched_put.side_effect = lambda _keys, objects, **_: [
         obj.ref_count_down() for obj in objects
     ]
-    before = backend._pool_free_stats(allocator, 512)
+    before = backend._pool_allocatable_slots(allocator, 512)
     try:
         LMCacheEngine.store(engine, torch.arange(8), drop_on_alloc_miss=False)
         expected = 1 if second_fails else 2
@@ -107,6 +107,6 @@ def test_normal_store_publishes_events_for_allocated_prefix(second_fails):
         assert engine.kv_events[0] == "previous event"
         engine.gpu_connector.batched_from_gpu.assert_called_once()
         engine.storage_manager.batched_put.assert_called_once()
-        assert backend._pool_free_stats(allocator, 512) == before
+        assert backend._pool_allocatable_slots(allocator, 512) == before
     finally:
         allocator.close()

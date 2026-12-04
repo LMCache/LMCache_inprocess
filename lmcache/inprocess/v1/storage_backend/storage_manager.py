@@ -1223,7 +1223,7 @@ class StorageManager:
             lookup_id, num_hit_tokens, kind, int(epoch)
         )
 
-    def _host_free_bytes(self) -> Optional[int]:
+    def _preload_allocatable_bytes(self) -> Optional[int]:
         """Bytes a disk GET can still pin, counted in whole chunks.
 
         Split pools read the preload allocator. The store pool's free bytes
@@ -1271,7 +1271,7 @@ class StorageManager:
         aligned = self._aligned_chunk_bytes()
         if aligned is None or load.num_chunks <= 0:
             return True
-        free = self._host_free_bytes()
+        free = self._preload_allocatable_bytes()
         if free is None:
             return True
         return free - reserved >= aligned * load.num_chunks
@@ -1304,7 +1304,7 @@ class StorageManager:
             hold = int(getattr(self, "_tier_release_hold", 0))
         if hold <= 0:
             return
-        free = self._host_free_bytes()
+        free = self._preload_allocatable_bytes()
         if free is None or free < hold:
             return
         self._schedule_tier_drain()
@@ -1344,7 +1344,7 @@ class StorageManager:
         retried_for_net_free = False
         while True:
             aligned = self._aligned_chunk_bytes()
-            free = self._host_free_bytes() if aligned is not None else None
+            free = self._preload_allocatable_bytes() if aligned is not None else None
             reserved = 0
             started = False
             while True:
@@ -1386,7 +1386,7 @@ class StorageManager:
             hold = 0
             if aligned is not None and chunks is not None and chunks > 0:
                 hold = aligned * chunks
-            free_now = self._host_free_bytes() if hold > 0 else None
+            free_now = self._preload_allocatable_bytes() if hold > 0 else None
             if (
                 not retried_for_net_free
                 and hold > 0
