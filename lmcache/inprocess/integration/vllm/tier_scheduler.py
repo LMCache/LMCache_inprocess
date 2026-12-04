@@ -10,6 +10,9 @@ from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_QUEUED,
     PHASE_READY,
 )
+from lmcache.v1.common.logging import init_logger
+
+logger = init_logger(__name__)
 
 
 def scheduler_hbm_has_free_block(scheduler: Any) -> bool:
@@ -29,6 +32,7 @@ def scheduler_hbm_has_free_block(scheduler: Any) -> bool:
     try:
         return int(free_blocks()) > 0
     except Exception:
+        logger.warning("Failed to read free HBM block count", exc_info=True)
         return False
 
 

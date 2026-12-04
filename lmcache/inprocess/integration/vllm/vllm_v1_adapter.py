@@ -1162,7 +1162,7 @@ class LMCacheConnectorV1Impl:
         try:
             return int(slot_bytes() or 0)
         except Exception:
-            logger.debug("aligned store slot size is unavailable", exc_info=True)
+            logger.warning("Failed to determine aligned store slot size", exc_info=True)
             return 0
 
     @_lmcache_nvtx_annotate

@@ -369,3 +369,9 @@ CPU pin=False 的批量 GET 遇到查询后键消失时返回之前的连续前�
 邮件指出 StorageManager 单独推算 chunk 对齐，遗漏 pin_allocator 和 address_manager 的对齐回退。让 LocalCPUBackend 的同一对齐函数按用途选取实际 store/preload 分配器；保留现有 store 默认行为，增加预取槽位查询供 StorageManager 使用，未知大小返回 None。测试单池、分池不同对齐、pin_allocator/address_manager 回退、未知大小和容量预算，确保保存与预取使用各自分配器而非假定对齐相同；运行分层、CPU、保存回归及 Ruff、编译构建，README 记录并本地提交。allocator 私有 free-list 和真实设备行为仍未解决或验证。
 
 结果：统一对齐计算并使用各自的分配器，对齐读取涵盖顶层、pin_allocator 及 address_manager；预取完整 chunk 大小未知时不使用可能不完整的缓存对象大小。修正初次回归发现的缓存 chunk 大小可在无 metadata 时存在的兼容问题；关联回归 132 项通过，Ruff、Python 编译、源码包/wheel 构建及包检查通过。allocator 私有 free-list、类级调度补丁和真实设备仍待处理或验证。
+
+## 审查中的异常回退日志计划
+
+按邮件要求，将保存 chunk 大小获取、预取对齐与容量读取、HBM 空闲检查、调度 drain 提交及 tier abort 回退的异常记录为包含操作和异常信息的 warning；保留各自原有回退行为。没有 metadata 且未缓存 chunk 大小时属于预期未知状态，直接回退而不制造异常日志。以受控异常测试 warning 与返回值/清理行为，运行分层、保存和 CPU 回归、Ruff、编译构建并本地提交。高频异常日志的限流和真实设备验证仍另行评估；公开 allocator 源码未发现等价的碎片化槽位查询接口，私有 free-list 依赖仍未消除。
+
+结果：相关异常回退输出带异常信息的 warning，无 metadata 的预期未知状态不报错；两项受控异常测试与关联回归 134 项通过。Ruff、Python 编译、源码包/wheel 构建及包检查通过。真实设备、高频故障日志量与 allocator 私有 free-list 依赖仍未验证或解决。

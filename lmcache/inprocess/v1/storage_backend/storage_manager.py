@@ -1243,7 +1243,7 @@ class StorageManager:
         try:
             value = reader(aligned)
         except Exception:
-            logger.debug("preload allocatable bytes are unavailable", exc_info=True)
+            logger.warning("Failed to read preload allocatable bytes", exc_info=True)
             return None
         if value is None:
             return None
@@ -1257,6 +1257,7 @@ class StorageManager:
         try:
             aligned = backend.aligned_preload_slot_bytes()
         except Exception:
+            logger.warning("Failed to determine preload chunk alignment", exc_info=True)
             return None
         if aligned is None or aligned <= 0:
             return None
@@ -1325,6 +1326,7 @@ class StorageManager:
         try:
             loop.call_soon_threadsafe(_kick)
         except RuntimeError:
+            logger.warning("Failed to schedule tier queue drain", exc_info=True)
             return
 
     async def _tier_drain_once(self) -> None:

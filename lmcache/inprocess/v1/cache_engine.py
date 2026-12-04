@@ -1639,7 +1639,7 @@ class LMCacheEngine:
                     if abort(lookup_id, epoch):
                         return
                 except Exception:
-                    logger.debug(
+                    logger.warning(
                         "Tier abort failed for lookup_id=%s; releasing the prefetch.",
                         lookup_id,
                         exc_info=True,

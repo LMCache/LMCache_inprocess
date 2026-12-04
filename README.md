@@ -127,6 +127,11 @@ own allocators, including nested allocator alignment fallbacks. When full
 preload chunk size is unknown, the budget remains unknown. Related regression:
 132 WSL tests passed with substitutes; real devices remain unverified.
 
+Unexpected failures in capacity, scheduling and abort fallbacks now emit warning
+logs while preserving the existing fallback behavior. The normal absence of
+chunk metadata is treated as unknown capacity without an exception warning.
+Related regression: 134 tests passed; repeated-error log volume is unverified.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

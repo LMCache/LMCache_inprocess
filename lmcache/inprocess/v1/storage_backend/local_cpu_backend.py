@@ -997,6 +997,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
             try:
                 size = int(size_of())
             except Exception:
+                logger.warning("Failed to read cached store chunk size", exc_info=True)
                 continue
             if size > 0:
                 return size
@@ -1004,10 +1005,15 @@ class LocalCPUBackend(AllocatorBackendInterface):
 
     def _aligned_slot_bytes(self, purpose: str = "store") -> Optional[int]:
         """One chunk rounded up to the selected allocator's alignment."""
-        try:
-            chunk_bytes: Optional[int] = int(self.get_full_chunk_size_bytes())
-        except Exception:
-            chunk_bytes = None
+        chunk_bytes: Optional[int] = None
+        if (
+            self.metadata is not None
+            or getattr(self, "_full_chunk_size_bytes", None) is not None
+        ):
+            try:
+                chunk_bytes = int(self.get_full_chunk_size_bytes())
+            except Exception:
+                logger.warning("Failed to determine full chunk size", exc_info=True)
         if (chunk_bytes is None or chunk_bytes <= 0) and purpose == "store":
             chunk_bytes = self._store_chunk_bytes()
         if chunk_bytes is None or chunk_bytes <= 0:
