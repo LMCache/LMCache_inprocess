@@ -41,6 +41,7 @@ class AsyncPQExecutor(BaseJobExecutor):
             for _ in range(max_workers)
         ]
         self._closed = False
+        self._shutdown_task: asyncio.Task[None] | None = None
 
     async def submit_job(
         self,
@@ -48,6 +49,8 @@ class AsyncPQExecutor(BaseJobExecutor):
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        if self._closed:
+            raise RuntimeError("Executor is shut down")
         # Assign highest priority by default
         priority = kwargs.pop("priority", 0)
         done: asyncio.Future[Any] = self.loop.create_future()
@@ -80,49 +83,51 @@ class AsyncPQExecutor(BaseJobExecutor):
             _, _, fn, args, kwargs, done = item
             try:
                 result = await fn(*args, **kwargs)
-                done.set_result(result)
+                if not done.done():
+                    done.set_result(result)
+            except CancelledError:
+                if not done.done():
+                    done.cancel()
+                raise
             except Exception as e:
-                done.set_exception(e)
+                if not done.done():
+                    done.set_exception(e)
             finally:
                 # decrement task count
                 # join needs to wait until task count is zero
                 self._queue.task_done()
 
     async def shutdown_async(self, wait: bool = True) -> None:
-        """Async shutdown — safe to call from a coroutine on the event loop.
+        """Close once; waiting callers share the same protected shutdown task."""
+        if self._shutdown_task is None:
+            self._closed = True
+            self._shutdown_task = self.loop.create_task(self._shutdown_impl(wait))
+        await asyncio.shield(self._shutdown_task)
 
-        Args:
-            wait: If True, drain the queue before shutting down.
-        """
-        if self._closed:
-            return
-        self._closed = True
-
-        # Enqueue comparable sentinel tuples with the highest priority value so
-        # that outstanding work drains before shutdown signals are consumed.
-        # Use a very large integer to satisfy the typed queue's expected int priority
-        sentinel_priority = 2**31 - 1
-
-        # Push sentinel for each worker
-        for _ in range(self.max_workers):
-            await self._queue.put(
-                (sentinel_priority, next(self._counter), _SENTINEL, None, {}, None)
-            )
-
-        # Cancel all worker futures to ensure they stop
-        # Even when wait=False, we should cancel workers to prevent hanging coroutines
-        for fut in self._workers:
-            if not fut.done():
-                fut.cancel()
-
+    async def _shutdown_impl(self, wait: bool) -> None:
         if wait:
-            # Let workers drain tasks and exit gracefully
+            # Once submissions are blocked, all queued jobs must finish before
+            # inserting sentinels, regardless of their integer priorities.
             await self._queue.join()
-            # Wait for all workers to complete (with cancellation handling)
-            await asyncio.gather(
-                *[asyncio.wrap_future(fut, loop=self.loop) for fut in self._workers],
-                return_exceptions=True,
-            )
+            for _ in range(self.max_workers):
+                await self._queue.put(
+                    (0, next(self._counter), _SENTINEL, None, {}, None)
+                )
+            await self._queue.join()
+        else:
+            for fut in self._workers:
+                if not fut.done():
+                    fut.cancel()
+            while not self._queue.empty():
+                _, _, _, _, _, done = self._queue.get_nowait()
+                if done is not None and not done.done():
+                    done.cancel()
+                self._queue.task_done()
+
+        await asyncio.gather(
+            *[asyncio.wrap_future(fut, loop=self.loop) for fut in self._workers],
+            return_exceptions=True,
+        )
 
     def shutdown(self, wait: bool = True) -> None:
         """Sync shutdown — blocks the calling thread until shutdown is complete."""
@@ -157,6 +162,7 @@ class AsyncPQThreadPoolExecutor(AsyncPQExecutor):
                 asyncio.run_coroutine_threadsafe(self._worker(), self.loop)
             )
         self._closed = False
+        self._shutdown_task: asyncio.Task[None] | None = None
 
     async def _worker(self):
         while True:
@@ -184,54 +190,16 @@ class AsyncPQThreadPoolExecutor(AsyncPQExecutor):
             _, _, fn, args, kwargs, done = item
             try:
                 result = await asyncio.to_thread(fn, *args, **kwargs)
-                done.set_result(result)
+                if not done.done():
+                    done.set_result(result)
+            except CancelledError:
+                if not done.done():
+                    done.cancel()
+                raise
             except Exception as e:
-                done.set_exception(e)
+                if not done.done():
+                    done.set_exception(e)
             finally:
                 # decrement task count
                 # join needs to wait until task count is zero
                 self._queue.task_done()
-
-    async def shutdown_async(self, wait: bool = True) -> None:
-        """Async shutdown — safe to call from a coroutine on the event loop.
-
-        Args:
-            wait: If True, drain the queue before shutting down.
-        """
-        if self._closed:
-            return
-        self._closed = True
-        # Enqueue comparable sentinel tuples with the highest priority value so
-        # that outstanding work drains before shutdown signals are consumed.
-        # Use a very large integer to satisfy the typed queue's expected int priority
-        sentinel_priority = 2**31 - 1
-        for _ in range(self.max_workers):
-            await self._queue.put(
-                (sentinel_priority, next(self._counter), _SENTINEL, None, {}, None)
-            )
-
-        if wait:
-            # Let workers drain tasks and exit gracefully
-            await self._queue.join()
-            # Cancel all worker futures after queue is drained
-            for fut in self._workers:
-                if not fut.done():
-                    fut.cancel()
-            # Wait for all workers to complete (with cancellation handling)
-            await asyncio.gather(
-                *[asyncio.wrap_future(fut, loop=self.loop) for fut in self._workers],
-                return_exceptions=True,
-            )
-        else:
-            # When wait=False, just cancel workers immediately
-            # This may cause RuntimeError if loop is closed, but that's expected
-            for fut in self._workers:
-                if not fut.done():
-                    fut.cancel()
-
-    def shutdown(self, wait: bool = True) -> None:
-        """Sync shutdown — blocks the calling thread until shutdown is complete."""
-        future = asyncio.run_coroutine_threadsafe(self.shutdown_async(wait), self.loop)
-        if wait:
-            # Propagate exceptions if any
-            future.result()

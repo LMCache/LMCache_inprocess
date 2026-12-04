@@ -725,4 +725,4 @@ class S3Connector(RemoteConnector):
             self.connection_failures = 0
 
     async def close(self):
-        await self.pq_executor.shutdown(wait=True)
+        await self.pq_executor.shutdown_async(wait=True)

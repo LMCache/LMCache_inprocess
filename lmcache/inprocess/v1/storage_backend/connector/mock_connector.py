@@ -343,7 +343,7 @@ class MockConnector(RemoteConnector):
 
     async def close(self):
         await self.lru_store.close()
-        await self.pq_executor.shutdown(wait=True)
+        await self.pq_executor.shutdown_async(wait=True)
 
     def __repr__(self) -> str:
         return (

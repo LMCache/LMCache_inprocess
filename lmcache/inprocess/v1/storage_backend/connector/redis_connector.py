@@ -234,7 +234,7 @@ class RESPConnector(RemoteConnector):
         pass
 
     async def close(self):
-        await self.pq_executor.shutdown(wait=True)
+        await self.pq_executor.shutdown_async(wait=True)
         self.client.close()
         logger.info("Closed the RESP connection")
 
@@ -393,7 +393,7 @@ class RedisConnector(RemoteConnector):
         pass
 
     async def close(self):
-        await self.pq_executor.shutdown(wait=True)
+        await self.pq_executor.shutdown_async(wait=True)
         await self.connection.close()
         logger.info("Closed the redis connection")
 
@@ -773,7 +773,7 @@ class RedisClusterConnector(RemoteConnector):
         pass
 
     async def close(self):
-        await self.pq_executor.shutdown(wait=True)
+        await self.pq_executor.shutdown_async(wait=True)
         await self.cluster.close()
         logger.info("Closed the redis cluster connection")
 
