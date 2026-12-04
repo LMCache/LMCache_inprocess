@@ -154,7 +154,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._legacy_retiring: set[str] = set()
         self._legacy_partial_ranks: dict[str, tuple[int, ...]] = {}
         self.tier_admission: Optional[TierAdmission] = None
-        self._tier_parts: dict[tuple[str, str], list[int]] = {}
+        self._tier_parts: dict[tuple[str, str], dict[int, int]] = {}
+        self._tier_completed: set[tuple[str, str]] = set()
         self._tier_epoch: dict[str, int] = {}
         self._tier_cleanup_pending: dict[tuple[str, int], set[int]] = {}
         self._tier_cleanup_send_lock = threading.Lock()
@@ -361,11 +362,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     if self._tier_epoch.get(lookup_id) == epoch:
                         self.tier_admission.retire(lookup_id)
                         self._tier_epoch.pop(lookup_id, None)
-                        self._tier_parts = {
-                            key: value
-                            for key, value in self._tier_parts.items()
-                            if key[0] != lookup_id
-                        }
+                        self._forget_tier_response_state_locked(lookup_id)
                         self._publish_tier_metrics_locked()
                     if attempted_send:
                         # Again means this socket did not accept the request.
@@ -542,32 +539,52 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
 
+    def _forget_tier_response_state_locked(self, lookup_id: str) -> None:
+        self._tier_parts = {
+            key: value for key, value in self._tier_parts.items() if key[0] != lookup_id
+        }
+        self._tier_completed = {
+            key
+            for key in getattr(self, "_tier_completed", set())
+            if key[0] != lookup_id
+        }
+
     def _collect_tier_response(self, msg: LookupResponseMsg) -> None:
-        """Fold one worker ACK into the scheduler phase. Min across TP ranks."""
+        """Fold one response per configured worker into the scheduler phase."""
         if self.tier_admission is None:
+            return
+        ranks = getattr(self, "_tier_worker_ranks", tuple(range(self.world_size)))
+        worker_id = msg.worker_id
+        if worker_id is None or worker_id not in ranks:
+            logger.warning("Ignoring split response from unknown worker %s", worker_id)
             return
         key = (msg.lookup_id, msg.kind)
         with self.lock:
             expected = self._tier_epoch.get(msg.lookup_id)
             if expected is None or int(getattr(msg, "epoch", 0)) != expected:
                 return
-            if msg.kind == "failed":
-                self.tier_admission.note(msg.lookup_id, msg.kind, 0)
-                self._tier_parts = {
-                    part_key: values
-                    for part_key, values in self._tier_parts.items()
-                    if part_key[0] != msg.lookup_id
-                }
-                self._publish_tier_metrics_locked()
-                return
             if self.tier_admission.phase(msg.lookup_id) == PHASE_FAILED:
                 return
-            bucket = self._tier_parts.setdefault(key, [])
-            bucket.append(int(msg.num_hit_tokens))
-            if len(bucket) < self.world_size:
+            if msg.kind == "failed":
+                self.tier_admission.note(msg.lookup_id, msg.kind, 0)
+                if self.tier_admission.phase(msg.lookup_id) == PHASE_FAILED:
+                    self._forget_tier_response_state_locked(msg.lookup_id)
+                    self._publish_tier_metrics_locked()
+                return
+            completed = getattr(self, "_tier_completed", None)
+            if completed is None:
+                completed = self._tier_completed = set()
+            if key in completed:
+                return
+            bucket = self._tier_parts.setdefault(key, {})
+            if worker_id in bucket:
+                return
+            bucket[worker_id] = int(msg.num_hit_tokens)
+            if len(bucket) < len(ranks):
                 self._publish_tier_metrics_locked()
                 return
-            tokens = min(self._tier_parts.pop(key))
+            tokens = min(self._tier_parts.pop(key).values())
+            completed.add(key)
             self.tier_admission.note(msg.lookup_id, msg.kind, tokens)
             self._publish_tier_metrics_locked()
 
@@ -580,11 +597,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
             getattr(self, "res_for_each_worker", {}).pop(lookup_id, None)
-            self._tier_parts = {
-                key: value
-                for key, value in self._tier_parts.items()
-                if key[0] != lookup_id
-            }
+            self._forget_tier_response_state_locked(lookup_id)
             if self.tier_admission is not None:
                 self.tier_admission.clear(lookup_id)
             self._tier_epoch.pop(lookup_id, None)
@@ -659,11 +672,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             epoch = int(self.tier_admission.generation(lookup_id))
             self.tier_admission.retire(lookup_id)
             self._tier_epoch.pop(lookup_id, None)
-            self._tier_parts = {
-                key: value
-                for key, value in self._tier_parts.items()
-                if key[0] != lookup_id
-            }
+            self._forget_tier_response_state_locked(lookup_id)
             if epoch:
                 self._record_tier_cleanup_locked(lookup_id, epoch)
             else:
@@ -686,11 +695,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     return
                 self.tier_admission.mark_miss(lookup_id)
                 self._tier_epoch.pop(lookup_id, None)
-                self._tier_parts = {
-                    key: value
-                    for key, value in self._tier_parts.items()
-                    if key[0] != lookup_id
-                }
+                self._forget_tier_response_state_locked(lookup_id)
                 self._record_tier_cleanup_locked(lookup_id, epoch)
             self._retry_tier_cleanups(force=True)
             return
@@ -758,6 +763,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 raise RuntimeError("Cannot close with pending tier cleanups")
             self._tier_epoch.clear()
             self._tier_parts.clear()
+            getattr(self, "_tier_completed", set()).clear()
             self._publish_tier_metrics_locked()
         dispatcher = getattr(self, "_push_dispatcher", None)
         if dispatcher is not None:
@@ -887,6 +893,7 @@ class LMCacheAsyncLookupServer:
             num_hit_tokens=num_hit_tokens,
             kind=kind,
             epoch=int(epoch),
+            worker_id=getattr(self, "worker_id", None),
         )
 
         # Serialize message using msgspec

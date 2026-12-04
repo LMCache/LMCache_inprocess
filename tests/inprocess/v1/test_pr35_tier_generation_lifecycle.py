@@ -46,13 +46,13 @@ def test_reused_id_ignores_old_ack_after_clear():
     assert new > old
     client._collect_tier_response(
         LookupResponseMsg(
-            lookup_id="req", num_hit_tokens=4, kind="preloaded", epoch=old
+            lookup_id="req", num_hit_tokens=4, kind="preloaded", epoch=old, worker_id=0
         )
     )
     assert admission.phase("req") == PHASE_PENDING
     client._collect_tier_response(
         LookupResponseMsg(
-            lookup_id="req", num_hit_tokens=4, kind="preloaded", epoch=new
+            lookup_id="req", num_hit_tokens=4, kind="preloaded", epoch=new, worker_id=0
         )
     )
     assert admission.phase("req") == PHASE_READY

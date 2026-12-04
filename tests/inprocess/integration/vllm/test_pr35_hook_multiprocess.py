@@ -591,3 +591,100 @@ server.push_socket = DropFirstAck()
         pull.close(linger=0)
         context.term()
     assert proc.returncode == 0, error
+
+
+def test_split_duplicate_response_does_not_replace_other_worker_over_ipc(tmp_path):
+    engine_id = "pr35_" + uuid.uuid4().hex[:12]
+    context = zmq.Context()
+    pull = context.socket(zmq.PULL)
+    pull.bind("ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_scheduler", 0, 0))
+    pushes, workers = [], []
+    worker_code = WORKER.replace("import os, sys", "import os, sys, time")
+    worker_code = worker_code.replace(
+        "engine_id, directory = sys.argv[1:]",
+        "engine_id, directory, rank = sys.argv[1:]",
+    ).replace("worker_id=0", "worker_id=int(rank)")
+    worker_code = worker_code.replace(
+        "        self.server.send_response_to_scheduler(lookup_id, 8, 'lookup', epoch)",
+        "        if int(rank) == 1:\n"
+        "            while not (directory.parent / 'allow-rank1').exists():\n"
+        "                time.sleep(0.01)\n"
+        "        self.server.send_response_to_scheduler(lookup_id, 8, 'lookup', epoch)",
+    )
+    try:
+        for rank in range(2):
+            directory = tmp_path / str(rank)
+            directory.mkdir()
+            push = context.socket(zmq.PUSH)
+            push.connect(
+                "ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", 0, rank)
+            )
+            pushes.append(push)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    worker_code,
+                    engine_id,
+                    str(directory),
+                    str(rank),
+                ],
+                cwd=Path.cwd(),
+                env=os.environ.copy(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            workers.append(proc)
+        for rank, proc in enumerate(workers):
+            wait_for_file(tmp_path / str(rank) / "ready", proc)
+        client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+        client.tier_admission = TierAdmission()
+        client._tier_epoch = {}
+        client._tier_parts = {}
+        client.reqs_status = {}
+        client.first_lookup_time = {}
+        client.lock = threading.Lock()
+        client.world_size = 2
+        client.push_sockets = pushes
+        client.token_database = SimpleNamespace(
+            process_tokens=lambda _tokens, make_key: [(0, 4, 123)]
+        )
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        assert pull.poll(5000, zmq.POLLIN)
+        first = msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
+        assert first.worker_id == 0 and first.kind == "lookup"
+        client._collect_tier_response(first)
+        client._collect_tier_response(first)
+        assert client.lookup_phase("request") == "pending"
+        (tmp_path / "allow-rank1").write_text("go")
+        for _ in range(3):
+            assert pull.poll(5000, zmq.POLLIN)
+            client._collect_tier_response(
+                msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
+            )
+        assert client.lookup_phase("request") == "ready"
+        assert client.preloaded_tokens("request") == 8
+        client.clear_lookup_status("request")
+        assert not client._tier_parts and not client._tier_completed
+    finally:
+        for proc in workers:
+            if proc.stdin and proc.poll() is None:
+                try:
+                    proc.stdin.write(b"\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+        for proc in workers:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stderr:
+                proc.stderr.close()
+        for push in pushes:
+            push.close(linger=0)
+        pull.close(linger=0)
+        context.term()

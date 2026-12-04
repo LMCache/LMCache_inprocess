@@ -153,7 +153,9 @@ client._tier_metrics = {
     for name in ("epochs", "partial_responses", "pending_cleanups")
 }
 client.submit_lookup([1, 2, 3, 4], "request")
-client._collect_tier_response(LookupResponseMsg("request", 8, kind="lookup", epoch=1))
+client._collect_tier_response(
+    LookupResponseMsg("request", 8, kind="lookup", epoch=1, worker_id=0)
+)
 client.push_sockets[0].send.side_effect = RuntimeError("injected cleanup failure")
 with client.lock:
     client._record_tier_cleanup_locked("old-request", 7)

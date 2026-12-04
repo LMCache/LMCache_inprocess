@@ -37,7 +37,7 @@ def test_response_fragment_and_epoch_retirement_are_atomic(action):
     client.reqs_status = {}
     client.first_lookup_time = {}
     client._send_cleanup_message = MagicMock()
-    msg = LookupResponseMsg("r", 8, kind="preloaded", epoch=old_epoch)
+    msg = LookupResponseMsg("r", 8, kind="preloaded", epoch=old_epoch, worker_id=0)
     collector = threading.Thread(target=client._collect_tier_response, args=(msg,))
 
     def cleanup():
@@ -65,10 +65,15 @@ def test_response_fragment_and_epoch_retirement_are_atomic(action):
         new_epoch = client.tier_admission.generation("r")
         client._tier_epoch["r"] = new_epoch
         client._collect_tier_response(msg)
-        fresh = LookupResponseMsg("r", 4, kind="preloaded", epoch=new_epoch)
+        fresh = LookupResponseMsg(
+            "r", 4, kind="preloaded", epoch=new_epoch, worker_id=0
+        )
         client._collect_tier_response(fresh)
         assert client.tier_admission.phase("r") == PHASE_PENDING
-        client._collect_tier_response(fresh)
+        other = LookupResponseMsg(
+            "r", 4, kind="preloaded", epoch=new_epoch, worker_id=1
+        )
+        client._collect_tier_response(other)
         assert client.tier_admission.phase("r") == PHASE_READY
         assert client.tier_admission.preloaded_tokens("r") == 4
     finally:
@@ -85,5 +90,7 @@ def test_unregistered_zero_epoch_response_is_ignored():
     client.tier_admission = TierAdmission()
     client._tier_epoch = {}
     client._tier_parts = {}
-    client._collect_tier_response(LookupResponseMsg("r", 4, kind="lookup", epoch=0))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 4, kind="lookup", epoch=0, worker_id=0)
+    )
     assert client._tier_parts == {}

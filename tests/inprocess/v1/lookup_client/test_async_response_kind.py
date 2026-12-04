@@ -32,8 +32,9 @@ def test_legacy_response_without_kind_and_epoch_still_decodes():
     raw = msgspec.msgpack.decode(msgspec.msgpack.encode(LookupResponseMsg("r", 4)))
     raw.pop("kind")
     raw.pop("epoch")
+    raw.pop("worker_id")
     result = msgspec.msgpack.decode(msgspec.msgpack.encode(raw), type=LookupResponseMsg)
-    assert result.kind == "" and result.epoch == 0
+    assert result.kind == "" and result.epoch == 0 and result.worker_id is None
 
 
 @pytest.mark.parametrize("kind", ["prelaoded", 1])
@@ -119,3 +120,25 @@ def test_server_acknowledges_only_accepted_cleanup(epoch, accepted):
         assert ack == LookupCleanupAckMsg("request", epoch, 3)
     else:
         server.push_socket.send.assert_not_called()
+
+
+def test_server_includes_worker_identity_in_split_response():
+    server = SimpleNamespace(worker_id=7, push_socket=MagicMock())
+    LMCacheAsyncLookupServer.send_response_to_scheduler(server, "r", 4, "lookup", 3)
+    payload = server.push_socket.send.call_args.args[0]
+    response = msgspec.msgpack.decode(payload, type=LookupResponseMsg)
+    assert response.worker_id == 7 and response.epoch == 3
+
+
+def test_older_response_reader_ignores_new_worker_field():
+    class OldResponse(msgspec.Struct, tag="LookupResponseMsg"):
+        lookup_id: str
+        num_hit_tokens: int
+        kind: str = ""
+        epoch: int = 0
+
+    payload = msgspec.msgpack.encode(
+        LookupResponseMsg("r", 4, kind="lookup", epoch=3, worker_id=7)
+    )
+    old = msgspec.msgpack.decode(payload, type=OldResponse)
+    assert old.lookup_id == "r" and old.num_hit_tokens == 4 and old.epoch == 3

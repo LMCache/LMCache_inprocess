@@ -100,7 +100,9 @@ def test_partial_send_attempts_all_worker_cleanup_and_keeps_original_error(
     assert client._tier_cleanup_pending == {("r", 1): {0, 1}}
     assert client.tier_admission.phase("r") == PHASE_ABSENT
     assert client._tier_epoch == {} and client._tier_parts == {}
-    client._collect_tier_response(LookupResponseMsg("r", 8, kind="lookup", epoch=1))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 8, kind="lookup", epoch=1, worker_id=0)
+    )
     assert client._tier_parts == {}
 
 
@@ -257,7 +259,9 @@ def test_scheduler_tier_metrics_follow_partial_response_lifecycle(end):
     client._tier_metrics = {"epochs": MagicMock(), "partial_responses": MagicMock()}
     assert client.submit_lookup([1, 2, 3, 4], "r")
     client._tier_metrics["epochs"].set.assert_called_with(1)
-    client._collect_tier_response(LookupResponseMsg("r", 8, kind="lookup", epoch=1))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 8, kind="lookup", epoch=1, worker_id=0)
+    )
     client._tier_metrics["partial_responses"].set.assert_called_with(1)
     if end == "clear":
         client.clear_lookup_status("r")
@@ -390,18 +394,20 @@ def test_one_worker_failure_marks_failed_and_cleanup_cancels_every_rank(prior):
     epoch = client._tier_epoch["r"]
     if prior in ("partial", "queued"):
         client._collect_tier_response(
-            LookupResponseMsg("r", 4, kind="lookup", epoch=epoch)
+            LookupResponseMsg("r", 4, kind="lookup", epoch=epoch, worker_id=0)
         )
     if prior == "queued":
         client._collect_tier_response(
-            LookupResponseMsg("r", 4, kind="lookup", epoch=epoch)
+            LookupResponseMsg("r", 4, kind="lookup", epoch=epoch, worker_id=1)
         )
         assert client.lookup_phase("r") == "queued"
-    client._collect_tier_response(LookupResponseMsg("r", 0, kind="failed", epoch=epoch))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 0, kind="failed", epoch=epoch, worker_id=0)
+    )
     assert client.lookup_phase("r") == PHASE_FAILED
     assert not client._tier_parts
     client._collect_tier_response(
-        LookupResponseMsg("r", 4, kind="preloaded", epoch=epoch)
+        LookupResponseMsg("r", 4, kind="preloaded", epoch=epoch, worker_id=0)
     )
     assert client.lookup_phase("r") == PHASE_FAILED
     assert not client._tier_parts
@@ -413,7 +419,9 @@ def test_one_worker_failure_marks_failed_and_cleanup_cancels_every_rank(prior):
         ]
         assert sent[-1]["type"] == "LookupCleanupMsg"
         assert sent[-1]["epoch"] == epoch
-    client._collect_tier_response(LookupResponseMsg("r", 0, kind="failed", epoch=epoch))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 0, kind="failed", epoch=epoch, worker_id=0)
+    )
     assert client.lookup_phase("r") == PHASE_MISS
     assert not client._tier_parts
 
@@ -426,7 +434,9 @@ def test_stale_worker_failure_cannot_cancel_new_epoch():
     assert client.submit_lookup([1, 2, 3, 4], "r")
     current = client._tier_epoch["r"]
     assert current != old
-    client._collect_tier_response(LookupResponseMsg("r", 0, kind="failed", epoch=old))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 0, kind="failed", epoch=old, worker_id=0)
+    )
     assert client.lookup_phase("r") == PHASE_PENDING
     assert client._tier_epoch["r"] == current
 
@@ -496,7 +506,7 @@ def test_pending_old_cleanup_keeps_original_epoch_after_id_reuse():
     client._collect_cleanup_ack(LookupCleanupAckMsg("r", old_epoch, 0))
     assert not client._tier_cleanup_pending
     client._collect_tier_response(
-        LookupResponseMsg("r", 0, kind="failed", epoch=old_epoch)
+        LookupResponseMsg("r", 0, kind="failed", epoch=old_epoch, worker_id=0)
     )
     assert client._tier_epoch["r"] == new_epoch
     assert client.lookup_phase("r") == PHASE_PENDING
@@ -752,3 +762,34 @@ def test_legacy_aborted_preparation_failure_returns_to_bounded_set():
     client._legacy_untracked_aborts["r"] -= 301
     client._cleanup_finished_aborted_lookups()
     assert "r" not in client.aborted_lookups
+
+
+def test_split_responses_require_distinct_configured_workers():
+    client = make_client()
+    client._tier_worker_ranks = (2, 7)
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    epoch = client._tier_epoch["r"]
+    first = LookupResponseMsg("r", 8, kind="preloaded", epoch=epoch, worker_id=2)
+    client._collect_tier_response(first)
+    client._collect_tier_response(first)
+    client._collect_tier_response(
+        LookupResponseMsg("r", 0, kind="failed", epoch=epoch, worker_id=99)
+    )
+    client._collect_tier_response(
+        LookupResponseMsg("r", 4, kind="preloaded", epoch=epoch)
+    )
+    assert client.lookup_phase("r") == PHASE_PENDING
+    assert client._tier_parts[("r", "preloaded")] == {2: 8}
+    client._collect_tier_response(
+        LookupResponseMsg("r", 4, kind="preloaded", epoch=epoch, worker_id=7)
+    )
+    assert client.lookup_phase("r") == "ready"
+    assert client.preloaded_tokens("r") == 4
+    client._collect_tier_response(
+        LookupResponseMsg("r", 0, kind="failed", epoch=epoch, worker_id=2)
+    )
+    client._collect_tier_response(first)
+    assert client.lookup_phase("r") == "ready"
+    assert not client._tier_parts
+    client.clear_lookup_status("r")
+    assert not client._tier_completed

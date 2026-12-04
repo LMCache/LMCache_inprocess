@@ -53,6 +53,8 @@ class LookupResponseMsg(AsyncLookupMsg):
     num_hit_tokens: int
     kind: LookupResponseKind = ""
     epoch: int = 0
+    # Absent on older wire messages; required for safe split aggregation.
+    worker_id: Optional[int] = None
 
     def describe(self) -> str:
         return (

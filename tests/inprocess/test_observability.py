@@ -514,7 +514,9 @@ def test_scheduler_tier_gauges_publish_partial_and_cleanup(
         "partial_responses": prom.tier_scheduler_partial_responses_count,
     }
     client.submit_lookup([1, 2, 3, 4], "r")
-    client._collect_tier_response(LookupResponseMsg("r", 8, kind="lookup", epoch=1))
+    client._collect_tier_response(
+        LookupResponseMsg("r", 8, kind="lookup", epoch=1, worker_id=0)
+    )
 
     def values(gauge):
         return [sample.value for metric in gauge.collect() for sample in metric.samples]

@@ -174,6 +174,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - Completed: split lookup and prefetch ownership handling, bounded cancellation
   tracking, cleanup acknowledgements and retry of failed resource releases.
   A batch skipped for missing attention metadata releases all its prefetches.
+  Split lookup responses are counted once per configured worker; the scheduler
+  and workers must use compatible versions that include worker identity.
   Legacy aborts with no registered lookup expire after 300 seconds when
   polled and are capped at 8192 entries; active lookups remain tracked until
   cleanup.
