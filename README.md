@@ -12,13 +12,11 @@ only the completed prefix while releasing failed and later staging objects.
 Background prefetch now retains its buffers after caller cancellation and
 rolls back a failure before the read starts. Legacy asynchronous disk lookup
 uses metadata-bound pin leases. A later lookup or startup failure now keeps
-an already-started read owned until completion. Twenty-eight targeted cases
-and 114 isolated
-WSL storage tests passed; the disk suite emitted 23 asyncio worker
-teardown warnings. Ruff, Python compilation, source/wheel builds and package
-checks passed. Aggregate cancellation, GET runtime failure, non-CPU backend
-pin ownership, whole-loop shutdown and synchronous lookup-pin ownership remain
-outside this candidate.
+an already-started read owned until completion. Controlled tests also cover
+aggregate cancellation, GET runtime failure, and CPU pin ownership during failure. These tests use CPU memory objects and
+backend substitutes. Non-CPU backend pin ownership, production worker and
+whole-loop shutdown, synchronous lookup-pin ownership, real vLLM and GPU
+behavior remain unverified.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
 the main [LMCache](https://github.com/LMCache/LMCache) distribution. It keeps the
