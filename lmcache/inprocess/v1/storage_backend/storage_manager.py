@@ -299,6 +299,8 @@ class StorageManager:
 
         self.storage_backends: OrderedDict[str, StorageBackendInterface] = OrderedDict()
         self.manager_lock = threading.Lock()
+        self._close_lock = threading.RLock()
+        self._closed_backends = {}
         self.lmcache_worker = lmcache_worker
 
         # Use the unified create path so that init and
@@ -2580,41 +2582,38 @@ class StorageManager:
             backend.cancel_request(req_id)
 
     def close(self):
+        # Production instances create the lock in __init__; the fallback is
+        # for lightweight test instances created with __new__.
+        lock = getattr(self, "_close_lock", None)
+        if lock is None:
+            lock = self._close_lock = threading.RLock()
+        with lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         logger.info("Closing StorageManager...")
         if not self.retry_prefetch_releases():
             raise RuntimeError("Cannot close with failed prefetch releases")
-
-        # Close all backends
+        closed = getattr(self, "_closed_backends", None)
+        if closed is None:
+            closed = self._closed_backends = {}
         for name, backend in self.storage_backends.items():
+            if closed.get(name) is backend:
+                continue
             try:
                 logger.info("Closing storage backend: %s", name)
                 backend.close()
-                logger.info("Storage backend %s closed successfully", name)
-            except Exception as e:
-                logger.error("Error closing backend %s: %s", name, e)
+            except Exception:
+                logger.error("Error closing backend %s", name, exc_info=True)
+                raise
+            closed[name] = backend
+            logger.info("Storage backend %s closed successfully", name)
 
-        # Stop event loop
-        try:
-            if self.loop.is_running():
-                logger.info("Stopping event loop...")
-                self.loop.call_soon_threadsafe(self.loop.stop)
-                logger.info("Event loop stop signaled")
-        except Exception as e:
-            logger.error("Error stopping event loop: %s", e)
-
-        # Wait for thread with timeout
+        if self.loop.is_running():
+            logger.info("Stopping event loop...")
+            self.loop.call_soon_threadsafe(self.loop.stop)
         if self.thread.is_alive():
-            logger.info("Waiting for storage manager thread to finish...")
             self.thread.join(timeout=10.0)
-
             if self.thread.is_alive():
-                logger.warning(
-                    "Storage manager thread did not terminate within 10s timeout. "
-                    "Proceeding with shutdown anyway."
-                )
-            else:
-                logger.info("Storage manager thread terminated successfully")
-        else:
-            logger.info("Storage manager thread already stopped")
-
+                raise TimeoutError("Storage manager thread did not terminate")
         logger.info("Storage manager closed.")

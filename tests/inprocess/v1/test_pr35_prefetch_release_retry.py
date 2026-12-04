@@ -136,3 +136,70 @@ def test_engine_propagates_storage_close_failure_after_precheck():
         engine.close()
     engine.close()
     assert storage.close.call_count == 2
+
+
+def test_backend_close_failure_preserves_loop_and_retries_once():
+    manager = _manager(True, _Backend(0))
+    first, second, third = MagicMock(), MagicMock(), MagicMock()
+    second.close.side_effect = [RuntimeError("injected close"), None]
+    manager.storage_backends = {"first": first, "second": second, "third": third}
+    manager.loop = MagicMock()
+    manager.loop.is_running.return_value = True
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    with pytest.raises(RuntimeError, match="injected close"):
+        manager.close()
+    first.close.assert_called_once_with()
+    third.close.assert_not_called()
+    manager.loop.call_soon_threadsafe.assert_not_called()
+    manager.close()
+    first.close.assert_called_once_with()
+    assert second.close.call_count == 2
+    third.close.assert_called_once_with()
+    manager.loop.call_soon_threadsafe.assert_called_once_with(manager.loop.stop)
+
+
+def test_loop_stop_failure_is_propagated_without_reclosing_backend():
+    manager = _manager(True, _Backend(0))
+    backend = MagicMock()
+    manager.storage_backends = {"backend": backend}
+    manager.loop = MagicMock()
+    manager.loop.is_running.return_value = True
+    manager.loop.call_soon_threadsafe.side_effect = [RuntimeError("loop"), None]
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    with pytest.raises(RuntimeError, match="loop"):
+        manager.close()
+    manager.close()
+    backend.close.assert_called_once_with()
+
+
+def test_close_timeout_is_not_reported_as_success():
+    manager = _manager(True, _Backend(0))
+    manager.storage_backends = {}
+    manager.loop = MagicMock()
+    manager.loop.is_running.return_value = False
+    manager.thread = MagicMock()
+    manager.thread.is_alive.side_effect = [True, True, False]
+    with pytest.raises(TimeoutError, match="did not terminate"):
+        manager.close()
+    manager.close()
+    manager.thread.join.assert_called_once_with(timeout=10.0)
+
+
+def test_concurrent_close_does_not_repeat_backend_close():
+    manager = _manager(True, _Backend(0))
+    manager._close_lock = threading.RLock()
+    backend = MagicMock()
+    manager.storage_backends = {"backend": backend}
+    manager.loop = MagicMock()
+    manager.loop.is_running.return_value = False
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    threads = [threading.Thread(target=manager.close) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(3)
+        assert not thread.is_alive()
+    backend.close.assert_called_once_with()
