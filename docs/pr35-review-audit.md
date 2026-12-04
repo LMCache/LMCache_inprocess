@@ -43,7 +43,7 @@
 | 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
 | 34 | minor | Violates team rule v0027c1-002 | README 已改为当前状态摘要，逐次历史可在 Git 记录中查看；`abort_tier_load` 文档已精简；其他接口仍需核对 |
 | 35 | nit | Comments justify code by outside modules and benchmarks | 需逐处核实 |
-| 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 需核实当前路径 |
+| 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 已移动至 `tests/inprocess/v1/storage_backend/` 并更新测试辅助函数的导入 |
 | 37 | nit | String parameters with fixed values do not list them | 分配用途类型与运行时校验计划；异步响应 kind 类型与消息兼容计划，仍需逐项检查 |
 | 38 | nit | tier_pipeline.py does not follow the module layout | 需核实当前文件布局 |
 | 39 | nit | _host_free_bytes does not return host free bytes | 审查命名与无用池统计计划 |

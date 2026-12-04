@@ -173,7 +173,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   CPU-backed regression tests and local ZeroMQ IPC tests cover these paths;
   the latest release-retry regression passed 341 tests. Full pre-commit,
   compilation and package checks passed locally. Cancellation reads its current
-  epoch only when needed and documents its return value.
+  epoch only when needed and documents its return value. CPU pre-eviction tests
+  follow the corresponding source directory.
 - Remaining: real GPU/vLLM, S3, RDMA and multi-host validation; repeat
   retrieval for configurations listed above; and further verification of
   shutdown races, process failures and ambiguous release side effects. Legacy

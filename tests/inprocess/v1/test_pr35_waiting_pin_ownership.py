@@ -7,7 +7,12 @@ import pytest
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
-from tests.inprocess.v1.test_local_cpu_pre_evict import _DTYPE, _SHAPE, _backend, _key
+from tests.inprocess.v1.storage_backend.test_local_cpu_pre_evict import (
+    _DTYPE,
+    _SHAPE,
+    _backend,
+    _key,
+)
 from tests.inprocess.v1.test_tier_pipeline import _manager
 
 

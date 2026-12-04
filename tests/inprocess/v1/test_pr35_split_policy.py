@@ -7,7 +7,11 @@ from lmcache.inprocess.observability import LMCStatsMonitor
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-from tests.inprocess.v1.test_local_cpu_pre_evict import _DTYPE, _SHAPE, _key
+from tests.inprocess.v1.storage_backend.test_local_cpu_pre_evict import (
+    _DTYPE,
+    _SHAPE,
+    _key,
+)
 
 
 @pytest.mark.parametrize(
