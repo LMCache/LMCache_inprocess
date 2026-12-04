@@ -5,8 +5,10 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, PropertyMock, patch
 import asyncio
+import os
 import threading
 import time
+import tempfile
 
 # Third Party
 import torch
@@ -306,7 +308,8 @@ def _save_backend(worker: LocalDiskWorker) -> LocalDiskBackend:
     backend.disk_worker = worker
     backend.disk_lock = threading.Lock()
     backend.dict = {}
-    backend.path = "/tmp/disk-put-test"
+    backend._test_tempdir = tempfile.TemporaryDirectory()
+    backend.path = backend._test_tempdir.name
     backend.usage = 0
     backend.current_cache_size = 0
     backend.stats_monitor = MagicMock()
@@ -432,6 +435,104 @@ def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:
         backend.submit_put_task(key, obj)
         _wait_until(lambda: not worker.put_tasks)
         assert path.read_bytes() == b"preexisting"
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+@pytest.mark.parametrize("appears_during_write", [False, True])
+def test_disk_put_does_not_overwrite_existing_destination(
+    tmp_path, appears_during_write
+):
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(509)
+    final_path = Path(backend._key_to_path(key))
+    if not appears_during_write:
+        final_path.write_bytes(b"existing")
+    obj = _save_memory_obj(4096)
+
+    def write_file(buffer, path):
+        Path(path).write_bytes(buffer)
+        if appears_during_write:
+            final_path.write_bytes(b"existing")
+
+    backend.write_file = write_file
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert final_path.read_bytes() == b"existing"
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        assert list(tmp_path.iterdir()) == [final_path]
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_unsupported_hardlink_rolls_back_without_publishing(tmp_path, monkeypatch):
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(511)
+    obj = _save_memory_obj(4096)
+    backend.write_file = lambda buffer, path: Path(path).write_bytes(buffer)
+
+    def fail_link(*_args):
+        raise OSError("hard links unavailable")
+
+    monkeypatch.setattr(os, "link", fail_link)
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert list(tmp_path.iterdir()) == []
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_failed_metadata_insertion_removes_only_new_link(tmp_path):
+    class FailingDict(dict):
+        def __setitem__(self, key, value):
+            raise RuntimeError("injected metadata insertion failure")
+
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    backend.dict = FailingDict()
+    key = _create_key(510)
+    obj = _save_memory_obj(4096)
+    backend.write_file = lambda buffer, path: Path(path).write_bytes(buffer)
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert list(tmp_path.iterdir()) == []
         assert key not in backend.dict
         assert backend.current_cache_size == 0 and backend.usage == 0
         obj.ref_count_down.assert_called_once()
@@ -898,7 +999,7 @@ def test_concurrent_writes_keep_usage_and_failed_rollback_consistent() -> None:
 
     def write(_buffer, path):
         barrier.wait(timeout=5)
-        if path in failed:
+        if any(path.startswith(target + ".") for target in failed):
             raise OSError("injected disk failure")
 
     backend.write_file = write  # type: ignore[method-assign]

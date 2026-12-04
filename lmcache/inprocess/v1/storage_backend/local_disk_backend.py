@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 import asyncio
 import os
+import tempfile
 import threading
 import time
 
@@ -387,19 +388,39 @@ class LocalDiskBackend(StorageBackendInterface):
         dtype: torch.dtype,
         fmt: MemoryFormat,
         cached_positions: Optional[torch.Tensor] = None,
+        staged_path: Optional[str] = None,
     ) -> None:
         path = self._key_to_path(key)
 
         has_stored = False
         with self.disk_lock:
             if key in self.dict:
-                # Update cache recency
+                if staged_path is not None:
+                    raise FileExistsError("Disk key was published while writing")
                 self.cache_policy.update_on_hit(key, self.dict)
                 has_stored = True
             else:
-                self.dict[key] = DiskCacheMetadata(
+                metadata = DiskCacheMetadata(
                     path, size, shape, dtype, cached_positions, fmt, 0
                 )
+                linked = False
+                try:
+                    if staged_path is not None:
+                        os.link(staged_path, path)
+                        linked = True
+                    self.dict[key] = metadata
+                except BaseException:
+                    if linked:
+                        try:
+                            if os.path.samestat(os.stat(staged_path), os.stat(path)):
+                                os.remove(path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            logger.exception(
+                                "Failed to undo unpublished disk link %s", path
+                            )
+                    raise
 
         # Push kv admit msg with batching
         if self.batched_msg_sender is not None and not has_stored:
@@ -801,9 +822,20 @@ class LocalDiskBackend(StorageBackendInterface):
         """
         size = 0
         usage_counted = False
-        write_started = False
-        path_existed = False
+        staged_path = None
         path = None
+
+        def cleanup_staging():
+            if staged_path is not None:
+                try:
+                    os.remove(staged_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.exception(
+                        "Failed to remove disk staging file %s", staged_path
+                    )
+
         try:
             kv_chunk = memory_obj.tensor
             assert kv_chunk is not None
@@ -815,78 +847,54 @@ class LocalDiskBackend(StorageBackendInterface):
                 usage_counted = True
                 self.stats_monitor.update_local_storage_usage(self.usage)
 
-            # Preserve a file that existed before this attempt if opening fails.
-            path_existed = os.path.exists(path)
-            # TODO(Jiayi): need to add ref count in disk memory object
-            write_started = True
-            self.write_file(buffer, path)
-        except Exception:
-            logger.exception("Disk put failed for key %s", key)
-            with self.disk_lock:
-                if (
-                    write_started
-                    and path is not None
-                    and not path_existed
-                    and key not in self.dict
-                ):
-                    try:
-                        os.remove(path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        logger.exception("Failed to remove partial disk file %s", path)
-                if usage_counted:
-                    self.usage -= size
-                    try:
-                        self.stats_monitor.update_local_storage_usage(self.usage)
-                    except Exception:
-                        logger.exception("Failed to update disk usage after put error")
-                self.current_cache_size -= memory_obj.get_physical_size()
-                self.cache_policy.update_on_force_evict(key)
-            try:
-                memory_obj.ref_count_down()
-            finally:
-                self.disk_worker.remove_put_task(key)
-            return
-
-        try:
-            size = memory_obj.get_physical_size()
+            descriptor, staged_path = tempfile.mkstemp(
+                prefix=os.path.basename(path) + ".", suffix=".tmp", dir=self.path
+            )
+            os.close(descriptor)
+            self.write_file(buffer, staged_path)
+            physical_size = memory_obj.get_physical_size()
             shape = memory_obj.metadata.shape
             dtype = memory_obj.metadata.dtype
             fmt = memory_obj.metadata.fmt
             cached_positions = memory_obj.metadata.cached_positions
             self.insert_key(
-                key, size, shape, dtype, fmt, cached_positions=cached_positions
+                key,
+                physical_size,
+                shape,
+                dtype,
+                fmt,
+                cached_positions=cached_positions,
+                staged_path=staged_path,
             )
         except Exception:
-            logger.exception("Failed to publish disk put for key %s", key)
+            logger.exception("Disk put failed for key %s", key)
             with self.disk_lock:
-                if key not in self.dict:
-                    if not path_existed:
-                        try:
-                            os.remove(path)
-                        except FileNotFoundError:
-                            pass
-                        except OSError:
-                            logger.exception(
-                                "Failed to remove unpublished disk file %s", path
-                            )
+                published = False
+                if key in self.dict and staged_path is not None and path is not None:
+                    try:
+                        published = os.path.samefile(staged_path, path)
+                    except OSError:
+                        pass
+                if not published:
                     if usage_counted:
-                        self.usage -= len(buffer)
+                        self.usage -= size
                         try:
                             self.stats_monitor.update_local_storage_usage(self.usage)
                         except Exception:
                             logger.exception(
-                                "Failed to update disk usage after publish error"
+                                "Failed to update disk usage after put error"
                             )
                     self.current_cache_size -= memory_obj.get_physical_size()
-                    self.cache_policy.update_on_force_evict(key)
+                    if key not in self.dict:
+                        self.cache_policy.update_on_force_evict(key)
+            cleanup_staging()
             try:
                 memory_obj.ref_count_down()
             finally:
                 self.disk_worker.remove_put_task(key)
             return
 
+        cleanup_staging()
         memory_obj.ref_count_down()
         self.disk_worker.remove_put_task(key)
 
