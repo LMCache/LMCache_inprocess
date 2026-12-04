@@ -2,10 +2,20 @@
 
 ## Local PR #35 integration status
 
+### Failed transfer device identity
+
+Failed retrievals now record explicit device identities on the transfer
+thread and synchronize those devices before reclamation, even if a later
+cleanup runs with a different current device. Unknown identities and failed
+synchronization keep buffers quarantined. Three controlled multi-device cases
+and 412 combined WSL tests passed; 23 disk-worker teardown warnings remain.
+Ruff, Python compilation, source/wheel builds and package checks passed.
+CUDA, XPU, MUSA and HPU behavior on real hardware remains unverified.
+
 ### Failed retrieve transfer ownership
 
 When broadcast or GPU-copy setup raises after claiming prefetch buffers, the
-engine synchronizes the current device before releasing its references and
+engine synchronizes the captured devices before releasing its references and
 owned pins. If synchronization fails, it retains the buffers for a later
 retry and refuses to close the allocator while they remain unsafe to release.
 Seven controlled cases and 409 combined WSL tests passed; the disk suite

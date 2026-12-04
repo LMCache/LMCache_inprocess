@@ -137,7 +137,9 @@ class LMCacheEngine:
         # passed directly to batched_to_gpu without an invariance cast.
         self._leader_gpu_substitute_objs: List[MemoryObj] = []
         self._failed_transfer_lock = threading.Lock()
-        self._failed_transfers: list[tuple[list, dict, bool, list]] = []
+        self._failed_transfers: list[
+            tuple[list, dict, bool, list, Optional[tuple]]
+        ] = []
 
         self.enable_controller = config.enable_controller
 
@@ -1037,7 +1039,13 @@ class LMCacheEngine:
             }
             with self._failed_transfer_lock:
                 self._failed_transfers.append(
-                    (list(reordered_chunks), ownership, self._is_passive(), keepalive)
+                    (
+                        list(reordered_chunks),
+                        ownership,
+                        self._is_passive(),
+                        keepalive,
+                        self._capture_failed_transfer_devices(),
+                    )
                 )
             self._leader_gpu_substitute_objs = []
             self._reclaim_failed_transfers()
@@ -1511,14 +1519,54 @@ class LMCacheEngine:
             self.storage_manager.loop,
         )
 
-    def _synchronize_failed_transfer(self) -> None:
-        """Wait for device work before releasing sources from a failed copy."""
+    def _capture_failed_transfer_devices(self) -> Optional[tuple]:
+        """Capture device identities while still on the failing transfer thread."""
         if torch_device_type == "cpu":
+            return ()
+        try:
+            current = int(torch_dev.current_device())
+            devices = {torch.device(torch_device_type, current)}
+            connector = self.gpu_connector
+            for source in (
+                connector,
+                getattr(connector, "load_stream", None),
+                getattr(self, "broadcast_stream", None),
+            ):
+                value = getattr(source, "device", None)
+                if isinstance(value, int):
+                    device = torch.device(torch_device_type, value)
+                elif isinstance(value, (str, torch.device)):
+                    device = torch.device(value)
+                else:
+                    continue
+                if device.type == "cpu":
+                    continue
+                if device.type != torch_device_type:
+                    raise RuntimeError(
+                        f"Unsupported transfer device type: {device.type}"
+                    )
+                devices.add(
+                    torch.device(
+                        device.type,
+                        current if device.index is None else device.index,
+                    )
+                )
+            return tuple(sorted(devices, key=str))
+        except BaseException:
+            logger.warning("Cannot identify failed transfer devices", exc_info=True)
+            return None
+
+    def _synchronize_failed_transfer(self, devices: Optional[tuple]) -> None:
+        """Wait for the captured devices before releasing a failed copy."""
+        if devices is None:
+            raise RuntimeError("Failed transfer device identities are unknown")
+        if not devices:
             return
         synchronize = getattr(torch_dev, "synchronize", None)
         if not callable(synchronize):
             raise RuntimeError("Device does not expose a synchronization operation")
-        synchronize()
+        for device in devices:
+            synchronize(device)
 
     def _reclaim_failed_transfers(self) -> bool:
         """Release quarantined transfers only after device synchronization."""
@@ -1528,12 +1576,19 @@ class LMCacheEngine:
             if not self._failed_transfers:
                 return True
             try:
-                self._synchronize_failed_transfer()
+                for (
+                    _chunks,
+                    _ownership,
+                    _passive,
+                    _keepalive,
+                    devices,
+                ) in self._failed_transfers:
+                    self._synchronize_failed_transfer(devices)
             except BaseException:
                 logger.warning("Cannot yet synchronize failed retrieval", exc_info=True)
                 return False
             pending = self._failed_transfers
-            for chunks, ownership, passive, _keepalive in pending:
+            for chunks, ownership, passive, _keepalive, _devices in pending:
                 for key, obj, _, _ in chunks:
                     try:
                         if (passive or ownership.get(key, False)) and obj.is_pinned:

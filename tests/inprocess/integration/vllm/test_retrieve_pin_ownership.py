@@ -1018,6 +1018,63 @@ def test_engine_does_not_close_allocator_when_failed_transfer_cannot_sync(
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_failed_transfer_retries_original_devices_not_cleanup_thread_device(
+    cache_case, monkeypatch
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    objs = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objs, strict=True)))
+    current = [2]
+    sync = MagicMock(side_effect=[None, RuntimeError("device busy")])
+    device_api = SimpleNamespace(current_device=lambda: current[0], synchronize=sync)
+    monkeypatch.setattr(cache_engine_module, "torch_device_type", "cuda")
+    monkeypatch.setattr(cache_engine_module, "torch_dev", device_api)
+    engine.gpu_connector.device = torch.device("cuda:1")
+    engine.gpu_connector.load_stream = SimpleNamespace(device=torch.device("cuda:1"))
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+
+    with pytest.raises(RuntimeError, match="copy failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    _assert_counts(cache_case.memory_objs, [1, 1, 1], refs=2)
+    assert [str(item.args[0]) for item in sync.call_args_list] == ["cuda:1", "cuda:2"]
+    current[0] = 3
+    sync.side_effect = None
+    sync.reset_mock()
+    engine.lookup_unpin("A")
+    assert [str(item.args[0]) for item in sync.call_args_list] == ["cuda:1", "cuda:2"]
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+@pytest.mark.parametrize("reason", ["unknown", "different_device_type"])
+def test_unknown_failed_transfer_device_keeps_objects(cache_case, monkeypatch, reason):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    objs = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objs, strict=True)))
+    current_device = MagicMock(
+        side_effect=RuntimeError("unknown device") if reason == "unknown" else None,
+        return_value=0,
+    )
+    device_api = SimpleNamespace(current_device=current_device, synchronize=MagicMock())
+    monkeypatch.setattr(cache_engine_module, "torch_device_type", "cuda")
+    monkeypatch.setattr(cache_engine_module, "torch_dev", device_api)
+    if reason == "different_device_type":
+        engine.gpu_connector.device = "xpu:0"
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+    with pytest.raises(RuntimeError, match="copy failed"):
+        engine.retrieve(cache_case.tokens, req_id="A")
+    engine.lookup_unpin("A")
+    _assert_counts(cache_case.memory_objs, [1, 1, 1], refs=2)
+    assert len(engine._failed_transfers) == 1
+    device_api.synchronize.assert_not_called()
+    # The fixture explicitly disposes its CPU test objects after this assertion.
+
+
 @pytest.mark.parametrize("received_pins", [0, 1])
 def test_passive_retrieve_keeps_received_object_cleanup(
     cache_case: _CacheCase,
