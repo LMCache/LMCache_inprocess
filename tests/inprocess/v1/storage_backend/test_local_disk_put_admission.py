@@ -321,6 +321,28 @@ def test_put_preparation_failure_releases_reservation(failure: str) -> None:
     write_file.assert_not_called()
 
 
+def test_admit_notification_failure_keeps_completed_put(caplog) -> None:
+    worker = _create_worker()
+    backend = _save_backend(worker)
+    backend.current_cache_size = 10
+    backend.batched_msg_sender = MagicMock()
+    backend.batched_msg_sender.add_kv_op.side_effect = RuntimeError("disconnected")
+    key = _create_key(99)
+    worker.put_tasks.add(key)
+    memory_obj = _save_memory_obj(10)
+    callback = MagicMock()
+    with patch.object(backend, "write_file"):
+        backend.async_save_bytes_to_disk(key, memory_obj, callback)
+
+    assert backend.contains(key)
+    assert backend.usage == 10
+    assert backend.current_cache_size == 10
+    assert key not in worker.put_tasks
+    memory_obj.ref_count_down.assert_called_once_with()
+    callback.assert_called_once_with(key)
+    assert "disconnected" in caplog.text
+
+
 def test_four_puts_overlap_inside_write_file() -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)

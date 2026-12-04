@@ -360,10 +360,13 @@ class LocalDiskBackend(StorageBackendInterface):
 
         # Push kv admit msg with batching
         if self.batched_msg_sender is not None and not has_stored:
-            self.batched_msg_sender.add_kv_op(
-                op_type=OpType.ADMIT,
-                key=key.chunk_hash,
-            )
+            try:
+                self.batched_msg_sender.add_kv_op(
+                    op_type=OpType.ADMIT,
+                    key=key.chunk_hash,
+                )
+            except Exception as exc:
+                logger.warning("Failed to send disk admit for key %s: %s", key, exc)
 
     def submit_put_task(
         self,
