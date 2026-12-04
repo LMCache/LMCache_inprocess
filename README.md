@@ -2,6 +2,16 @@
 
 ## Local PR #35 integration status
 
+### HBM availability during scheduling
+
+Split lookup admission now checks the scheduler's current free HBM blocks for
+each request instead of reusing a value from the beginning of the pass. A
+missing scheduler or failed check is treated as unavailable. Three controlled
+scheduler cases and 371 combined WSL regressions passed; the disk suite emitted
+23 asyncio worker teardown warnings. Ruff, Python compilation, source/wheel
+builds and package checks passed. This does not make checking and allocation an
+atomic operation; real vLLM/GPU behavior remains unverified.
+
 ### vLLM scheduling module boundary
 
 The vLLM scheduler bridge, HBM block check and waiting-request submission now

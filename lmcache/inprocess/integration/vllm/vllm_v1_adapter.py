@@ -7,6 +7,7 @@ import math
 import os
 import sys
 import time
+import weakref
 
 # Third Party
 from vllm.config import (
@@ -528,9 +529,8 @@ class LMCacheConnectorV1Impl:
         )
         if role == KVConnectorRole.SCHEDULER and self._split_metadata_lookup_enabled():
             self._tier_preempt_seen: dict[str, int] = {}
-            # False until a schedule pass reads free KV blocks. Unknown means
-            # not free, so a cold request is not reported as a miss.
-            self._tier_hbm_free = False
+            # Unknown scheduler state is treated as no free HBM.
+            self._tier_scheduler_ref = None
             self._install_tier_schedule_bridge()
 
     def _apply_extra_config(
@@ -1626,9 +1626,12 @@ class LMCacheConnectorV1Impl:
         """Start metadata lookup for waiting requests. Do not touch vLLM queues."""
         if not self._split_metadata_lookup_enabled():
             return
-        # One read per schedule pass. vLLM 0.33 exposes this on
-        # KVCacheManager.block_pool. Missing means not free.
-        self._tier_hbm_free = scheduler_hbm_has_free_block(scheduler)
+        # Re-read the block pool for each admission: an earlier request in
+        # this same pass can consume the free blocks.
+        try:
+            self._tier_scheduler_ref = weakref.ref(scheduler)
+        except TypeError:
+            self._tier_scheduler_ref = None
         offer_waiting_lookups(
             scheduler,
             self.lookup_client,
@@ -1732,11 +1735,18 @@ class LMCacheConnectorV1Impl:
             admission = getattr(self.lookup_client, "tier_admission", None)
             has_ready = getattr(admission, "has_ready", None)
             any_ready = bool(has_ready()) if callable(has_ready) else False
+            scheduler_ref = getattr(self, "_tier_scheduler_ref", None)
+            scheduler = scheduler_ref() if scheduler_ref is not None else None
+            hbm_free = (
+                scheduler_hbm_has_free_block(scheduler)
+                if scheduler is not None
+                else False
+            )
             admitted = admission_tokens(
                 phase,
                 self.lookup_client.preloaded_tokens(req_id),
                 any_ready=any_ready,
-                hbm_free=bool(getattr(self, "_tier_hbm_free", False)),
+                hbm_free=hbm_free,
             )
             if admission_cancels_lookup(phase, admitted):
                 self.lookup_client.cancel_lookup(req_id)

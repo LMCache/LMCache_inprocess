@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -41,7 +42,17 @@ def test_repeated_lookup_does_not_repeat_cleanup(state):
         min_retrieve_tokens=0,
     )
     impl.kv_role = "kv_both"
-    impl._tier_hbm_free = state in ("pending", "queued")
+
+    class Scheduler:
+        pass
+
+    scheduler = Scheduler()
+    scheduler.kv_cache_manager = SimpleNamespace(
+        block_pool=SimpleNamespace(
+            get_num_free_blocks=lambda: int(state in ("pending", "queued"))
+        )
+    )
+    impl._tier_scheduler_ref = weakref.ref(scheduler)
     impl._max_tokens_per_load = 0
     impl.load_specs = {}
     request = SimpleNamespace(request_id="request", num_tokens=12)
@@ -54,3 +65,62 @@ def test_repeated_lookup_does_not_repeat_cleanup(state):
         1 if state in ("pending", "queued", "timeout") else 0
     )
     assert admission.phase("other") == "pending"
+
+
+@pytest.mark.parametrize("missing", ["zero", "error", "gone"])
+def test_same_schedule_pass_uses_current_hbm_availability(missing):
+    admission = TierAdmission()
+    assert admission.offer("first") and admission.offer("second")
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.tier_admission = admission
+    client._tier_epoch = {key: admission.generation(key) for key in ("first", "second")}
+    client._tier_parts = {}
+    client.lock = threading.Lock()
+    client._send_cleanup_message = MagicMock()
+    impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    impl._manager = SimpleNamespace(lookup_client=client)
+    impl.config = SimpleNamespace(
+        split_metadata_lookup=True,
+        enable_async_loading=True,
+        lookup_timeout_ms=0,
+        min_retrieve_tokens=0,
+    )
+    impl.kv_role = "kv_both"
+    impl._max_tokens_per_load = 0
+    impl.load_specs = {}
+    impl._tier_preempt_seen = {}
+
+    class Scheduler:
+        waiting = []
+        skipped_waiting = []
+
+    free = [1]
+
+    def free_blocks():
+        if free[0] is None:
+            raise RuntimeError("block pool unavailable")
+        return free[0]
+
+    scheduler = Scheduler()
+    scheduler.kv_cache_manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=free_blocks)
+    )
+    impl.on_vllm_schedule(scheduler)
+    assert (
+        impl.get_num_new_matched_tokens(
+            SimpleNamespace(request_id="first", num_tokens=12), 0
+        )
+        == 0
+    )
+    if missing == "gone":
+        del scheduler
+    else:
+        free[0] = None if missing == "error" else 0
+    assert (
+        impl.get_num_new_matched_tokens(
+            SimpleNamespace(request_id="second", num_tokens=12), 0
+        )
+        is None
+    )
+    assert admission.phase("second") == "pending"
+    client._send_cleanup_message.assert_called_once()
