@@ -675,7 +675,8 @@ class LocalDiskBackend(StorageBackendInterface):
                         if memory_obj is None:
                             logger.error(
                                 "Memory allocation failed during async disk load for "
-                                "key %s. Returning partial results.", key
+                                "key %s. Returning partial results.",
+                                key,
                             )
                         else:
                             mem_objs.append(memory_obj)
@@ -719,6 +720,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 paths=paths,
                 keys=prefix_keys,
                 memory_objs=mem_objs,
+                pinned_metas=pinned_metas,
             )
 
     async def batched_async_contains(
@@ -805,6 +807,7 @@ class LocalDiskBackend(StorageBackendInterface):
         path: str,
         key: CacheEngineKey,
         memory_obj: MemoryObj,
+        pinned_meta: DiskCacheMetadata,
     ) -> Optional[MemoryObj]:
         """Read one prefetched chunk. Safe to run on the disk-read pool.
 
@@ -817,18 +820,18 @@ class LocalDiskBackend(StorageBackendInterface):
         except Exception:
             logger.exception("Disk read failed for key %s", key)
             with self.disk_lock:
-                meta = self.dict.get(key)
-                if meta is not None:
-                    meta.unpin()
+                pinned_meta.unpin()
+            memory_obj.unpin()
             memory_obj.ref_count_down()
             return None
         with self.disk_lock:
             meta = self.dict.get(key)
-            if meta is None:
+            pinned_meta.unpin()
+            if meta is not pinned_meta:
+                memory_obj.unpin()
                 memory_obj.ref_count_down()
                 return None
             memory_obj.metadata.cached_positions = meta.cached_positions
-            meta.unpin()
         return memory_obj
 
     def batched_async_load_bytes_from_disk(
@@ -837,6 +840,7 @@ class LocalDiskBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         memory_objs: list[MemoryObj],
         write_back: bool = False,
+        pinned_metas: Optional[list[DiskCacheMetadata]] = None,
     ) -> list[MemoryObj]:
         """Load prefetched chunks on the disk-read pool.
 
@@ -847,6 +851,9 @@ class LocalDiskBackend(StorageBackendInterface):
         del write_back
         if not memory_objs:
             return []
+        if pinned_metas is None:
+            with self.disk_lock:
+                pinned_metas = [self.dict[key] for key in keys]
         logger.debug("Executing `async_load_bytes` from disk.")
         loaded = list(
             self._read_thread_pool.map(
@@ -854,6 +861,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 paths,
                 keys,
                 memory_objs,
+                pinned_metas,
             )
         )
         prefix: list[MemoryObj] = []
@@ -863,6 +871,7 @@ class LocalDiskBackend(StorageBackendInterface):
             prefix.append(memory_obj)
         for memory_obj in loaded[len(prefix) :]:
             if memory_obj is not None:
+                memory_obj.unpin()
                 memory_obj.ref_count_down()
         return prefix
 

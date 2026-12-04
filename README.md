@@ -2,6 +2,16 @@
 
 ## Local PR #35 integration status
 
+### Disk prefetch buffer ownership
+
+Failed disk reads and successful reads after a prefix gap now release both
+the staging buffer pin and its reference. Disk I/O pins are bound to the
+metadata object used to start the read, so replacement does not unpin a new
+entry. Three targeted cases and 302 combined regressions passed in local WSL;
+Ruff, Python compilation, source/wheel builds and package checks passed.
+Submission failure, cancellation, short disk reads and lookup pin ownership
+still need investigation; real vLLM/GPU execution remains unverified.
+
 ### In-flight GET failures and aggregation cancellation
 
 Both asynchronous lookup protocols now retain the usable prefix when a tier

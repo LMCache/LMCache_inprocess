@@ -44,6 +44,9 @@ class _Mem:
     def pin(self) -> None:
         self.pins += 1
 
+    def unpin(self) -> None:
+        self.pins -= 1
+
 
 class _Policy:
     def __init__(self) -> None:
@@ -251,3 +254,49 @@ def test_preparation_failure_releases_owned_buffers_and_io_pins(failure):
             memory.unpin()
         while memory.get_ref_count():
             memory.ref_count_down()
+
+
+@pytest.mark.parametrize("failure", ["read", "replace", "remove"])
+def test_discarded_disk_buffers_release_only_their_own_pins(failure):
+    keys = [_key(i) for i in range(3)]
+    metas = {key: _meta(str(i)) for i, key in enumerate(keys)}
+    memories = [create_test_memory_obj() for _ in keys]
+    for memory in memories:
+        memory.pin()
+        memory.ref_count_up()
+    old_meta = metas[keys[1]]
+    old_meta.pin()  # Another holder's pin.
+    replacement = _meta("replacement")
+    backend, _ = _backend(metas, memories)
+
+    def read(key, _buffer, _path):
+        if key == keys[1]:
+            if failure == "read":
+                raise OSError("injected read failure")
+            with backend.disk_lock:
+                if failure == "remove":
+                    del backend.dict[key]
+                else:
+                    backend.dict[key] = replacement
+
+    backend.read_file = read
+    try:
+        result = asyncio.run(backend.batched_get_non_blocking("lookup", keys))
+        assert result == [memories[0]]
+        assert memories[0].get_ref_count() == 2
+        assert memories[0].metadata.pin_count == 2
+        for memory in memories[1:]:
+            assert memory.get_ref_count() == 1
+            assert memory.metadata.pin_count == 1
+        assert old_meta.pin_count == 1
+        assert replacement.pin_count == 0
+        assert metas[keys[0]].pin_count == 0
+        assert metas[keys[2]].pin_count == 0
+    finally:
+        backend._read_thread_pool.shutdown(wait=True)
+        old_meta.unpin()
+        for memory in memories:
+            while memory.is_pinned:
+                memory.unpin()
+            while memory.get_ref_count():
+                memory.ref_count_down()
