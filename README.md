@@ -10,8 +10,10 @@ entry. The plan and validation scope are in
 pushed or submitted as a PR; current upstream compatibility and real disk
 performance need separate verification. Concurrent success/failure accounting
 is protected by the disk lock and covered by a controlled worker test.
-Preparation failures also roll back reservations and references; failures
-while publishing metadata after a successful write remain unverified.
+Preparation failures roll back reservations and references. If metadata
+publication fails before a key becomes visible, the candidate removes the
+written file and rolls back accounting; a visible key and its file are kept.
+File-removal failure and concurrent replacement need further work.
 If acquiring the put reference fails before changing its count, the admission
 reservation is rolled back and a later put can retry.
 An ADMIT notification failure is logged after the local entry is published;
@@ -26,7 +28,7 @@ completed stages when the asynchronous executor fails before shutdown; read
 shutdown races remain unverified. A write callback attempting to close its own
 backend or worker receives an error instead of waiting for its own thread; the
 same guard applies to an active put submission.
-The latest WSL disk and storage-manager regression passed 67 tests with RuntimeWarning treated as
+The latest WSL disk and storage-manager regression passed 69 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from

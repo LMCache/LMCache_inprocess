@@ -411,6 +411,60 @@ def test_thread_pool_puts_write_real_files(tmp_path) -> None:
     assert backend.usage == 4 * 4096
 
 
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_disk_publish_failure_preserves_correct_file_and_accounting(
+    tmp_path, monkeypatch, after_publish: bool
+) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(506)
+    obj = _save_memory_obj(4096)
+    callback = MagicMock()
+    original_insert = backend.insert_key
+
+    def write_file(buffer, path):
+        Path(path).write_bytes(buffer)
+
+    def fail_publish(*args, **kwargs):
+        if after_publish:
+            original_insert(*args, **kwargs)
+        raise RuntimeError("injected publication failure")
+
+    backend.write_file = write_file
+    monkeypatch.setattr(backend, "insert_key", fail_publish)
+    try:
+        backend.submit_put_task(key, obj, on_complete_callback=callback)
+        _wait_until(lambda: not worker.put_tasks)
+        path = Path(backend._key_to_path(key))
+        obj.ref_count_up.assert_called_once()
+        obj.ref_count_down.assert_called_once()
+        callback.assert_not_called()
+        if after_publish:
+            assert key in backend.dict
+            assert path.read_bytes() == bytes(4096)
+            assert backend.current_cache_size == 4096 and backend.usage == 4096
+        else:
+            assert key not in backend.dict and not path.exists()
+            assert backend.current_cache_size == 0 and backend.usage == 0
+            monkeypatch.setattr(backend, "insert_key", original_insert)
+            retry = _save_memory_obj(4096)
+            backend.submit_put_task(key, retry)
+            _wait_until(lambda: not worker.put_tasks)
+            assert key in backend.dict and path.read_bytes() == bytes(4096)
+            assert backend.current_cache_size == 4096 and backend.usage == 4096
+            retry.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
 def test_close_waits_for_put_before_closing_sender() -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)

@@ -829,21 +829,44 @@ class LocalDiskBackend(StorageBackendInterface):
             memory_obj.ref_count_down()
             return
 
-        # ref count down here because there's a ref_count_up in
-        # `submit_put_task` above.
-        # Ref count down better be before `insert_key` for testing
-        # purposes (e.g., testing mem_leak).
-        # TODO(Jiayi): This could be problematic if the
-        # freed memory object is immediately reused.
-        size = memory_obj.get_physical_size()
-        shape = memory_obj.metadata.shape
-        dtype = memory_obj.metadata.dtype
-        fmt = memory_obj.metadata.fmt
-        cached_positions = memory_obj.metadata.cached_positions
+        try:
+            size = memory_obj.get_physical_size()
+            shape = memory_obj.metadata.shape
+            dtype = memory_obj.metadata.dtype
+            fmt = memory_obj.metadata.fmt
+            cached_positions = memory_obj.metadata.cached_positions
+            self.insert_key(
+                key, size, shape, dtype, fmt, cached_positions=cached_positions
+            )
+        except Exception:
+            logger.exception("Failed to publish disk put for key %s", key)
+            with self.disk_lock:
+                if key not in self.dict:
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.exception(
+                            "Failed to remove unpublished disk file %s", path
+                        )
+                    if usage_counted:
+                        self.usage -= len(buffer)
+                        try:
+                            self.stats_monitor.update_local_storage_usage(self.usage)
+                        except Exception:
+                            logger.exception(
+                                "Failed to update disk usage after publish error"
+                            )
+                    self.current_cache_size -= memory_obj.get_physical_size()
+                    self.cache_policy.update_on_force_evict(key)
+            try:
+                memory_obj.ref_count_down()
+            finally:
+                self.disk_worker.remove_put_task(key)
+            return
+
         memory_obj.ref_count_down()
-
-        self.insert_key(key, size, shape, dtype, fmt, cached_positions=cached_positions)
-
         self.disk_worker.remove_put_task(key)
 
         # Call the completion callback if provided
