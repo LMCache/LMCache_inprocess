@@ -40,6 +40,7 @@ from lmcache.inprocess.v1.event_manager import (
     EventManager,
     EventStatus,
     EventType,
+    prefetch_entry_owner,
     prefetch_owns_pin,
     prefetch_pin_owner,
     release_prefetch_pin,
@@ -2037,9 +2038,9 @@ class LMCacheEngine:
                     )
                     continue
                 entries = [
-                    (key, obj, prefetch_pin_owner(future, key))
+                    (entry[0], entry[1], prefetch_entry_owner(future, entry))
                     for tier in tiers
-                    for key, obj in tier
+                    for entry in tier
                 ]
                 epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
                 leases.retire_detached(lookup_id, epoch, entries)

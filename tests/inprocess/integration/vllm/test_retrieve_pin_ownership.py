@@ -34,6 +34,7 @@ from lmcache.inprocess.v1.event_manager import (
     PREFETCH_PIN_OWNERSHIP_ATTR,
     EventStatus,
     EventType,
+    PrefetchEntry,
 )
 from lmcache.inprocess.v1.gpu_connector import GPUConnectorInterface
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
@@ -1467,6 +1468,137 @@ def test_split_prefetch_preserves_cpu_pin_identity_until_retirement(cache_case, 
     assert obj.get_ref_count() == 1
     obj.unpin()
     obj.ref_count_down()
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("ending", ["cancel", "close", "retrieve"])
+def test_duplicate_cpu_prefetch_pins_keep_per_result_identity(
+    cache_case, split, ending
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    tracker = RetrievalLeases()
+    engine._repeat_retrieval_leases = tracker
+    engine.async_loading = True
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=split, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager._schedule_tier_drain = lambda: None
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+
+    async def run():
+        token = None if split else tracker.begin_lookup("A", 1)
+        kwargs = (
+            {"retain_cpu_pin_leases": True}
+            if split
+            else {"repeat_lookup": (tracker, token)}
+        )
+        await manager.async_lookup_and_prefetch(
+            "A",
+            [key, key],
+            [0, CHUNK_SIZE, 2 * CHUNK_SIZE],
+            pin=True,
+            epoch=1,
+            **kwargs,
+        )
+        if split:
+            item = manager.tier_queue.take_next_fitting(lambda _: True)
+            assert item is not None
+            manager._launch_tier_get(*item)
+        for _ in range(50):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            await asyncio.sleep(0.001)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        if token is not None:
+            tracker.finish_lookup("A", 1, token)
+
+    asyncio.run(run())
+    assert obj.metadata.pin_count == 2 and obj.get_ref_count() == 3
+    obj.ref_count_up()
+    assert backend.remove(key, force=True)
+    obj.pin()
+    if ending == "cancel":
+        engine.cleanup_memory_objs("A", epoch=1)
+    elif ending == "close":
+        engine.storage_manager = MagicMock()
+        engine.close()
+    else:
+        assert engine.retrieve(
+            cache_case.tokens[:CHUNK_SIZE], req_id="A", lookup_epoch=1
+        ).all()
+        assert engine.retrieve(
+            cache_case.tokens[:CHUNK_SIZE], req_id="A", lookup_epoch=1
+        ).all()
+        engine.lookup_unpin("A", epoch=1)
+    assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 1
+    obj.unpin()
+    obj.ref_count_down()
+
+
+def test_duplicate_prefetch_tail_releases_only_its_own_pin(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    count, pins = asyncio.run(
+        backend.batched_async_contains_with_pin_lease("A", [key] * 3)
+    )
+    assert count == 3
+    objects = asyncio.run(
+        backend.batched_get_non_blocking(
+            "A", [key] * 3, {"lookup_pin_lease": pins, "retain_lookup_pin_lease": True}
+        )
+    )
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result(
+            [
+                [
+                    PrefetchEntry(key, value, pin)
+                    for value, pin in zip(objects, pins, strict=True)
+                ]
+            ]
+        )
+        assert engine.event_manager.add_event(EventType.LOADING, "A", future)[0]
+        manager.prefetch_all_done_callback(
+            future, "A", [0, 4, 8], [2], keys_per_chunk=2
+        )
+        assert obj.metadata.pin_count == 2 and obj.get_ref_count() == 3
+        assert [pin.active for pin in pins] == [True, True, False]
+        engine.cleanup_memory_objs("A")
+        assert obj.metadata.pin_count == 0 and obj.get_ref_count() == 1
+    finally:
+        loop.close()
 
 
 def test_engine_close_retries_unclaimed_event_release(cache_case, monkeypatch):

@@ -138,9 +138,9 @@ and then install or reinstall this distribution so the shim remains installed.
 
 The CPU backend provides an opt-in handoff that keeps a lookup pin lease
 registered after prefetch obtains references. In the test-injected legacy
-lookup and split lookup paths with unique keys, the original lease reaches the
-completed event and is used for retrieval, cancellation and close; forced removal
-invalidates it. Unclaimed-event cancellation preserves failed releases for retry. A close attempt
+lookup and split lookup paths, each CPU prefetch result carries its own lease
+through retrieval, cancellation and close, including repeated keys; forced
+removal invalidates the original leases. Unclaimed-event cancellation preserves failed releases for retry. A close attempt
 refuses to close storage when a registered prefetch event is still ongoing;
 it also waits for a split metadata lookup that has not yet queued its GET.
 Queued tier jobs with verifiable pin leases are released before close, with
@@ -155,7 +155,8 @@ GETs wait for their shielded reads and reclaim staging buffers before returning;
 a temporary-file test checks the bytes actually read from disk.
 Tier event registration failures retain a completion callback to
 reclaim the prefetched objects.
-**Not yet completed:** duplicate-key ownership, split lookup in-flight shutdown,
+**Not yet completed:** duplicate-key failure recovery across all backends, split
+lookup in-flight shutdown,
 cleanup failure retry in every path, production enablement, real GPU and PD
 network verification. The wheel also
 contains a previously tracked TensorRT shim outside the package boundary stated

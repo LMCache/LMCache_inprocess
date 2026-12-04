@@ -33,7 +33,8 @@ from lmcache.inprocess.v1.event_manager import (
     EventManager,
     EventStatus,
     EventType,
-    prefetch_pin_owner,
+    PrefetchEntry,
+    prefetch_entry_owner,
     release_prefetch_pin,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
@@ -797,12 +798,25 @@ class StorageManager:
                 asyncio.gather(*loading_tasks, return_exceptions=True)
             )
             tiers = []
-            for keys, result in zip(loading_task_keys, results, strict=True):
+            for task, keys, result in zip(
+                loading_tasks, loading_task_keys, results, strict=True
+            ):
                 if isinstance(result, BaseException):
                     logger.warning("Prefetch tier failed: %r", result)
                     tiers.append([])
                 else:
-                    tiers.append(list(zip(keys, result, strict=False)))
+                    owners = getattr(task, "lmcache_pin_owners", None)
+                    if owners is None:
+                        tiers.append(list(zip(keys, result, strict=False)))
+                    else:
+                        tiers.append(
+                            [
+                                PrefetchEntry(key, obj, owner)
+                                for key, obj, owner in zip(
+                                    keys, result, owners, strict=False
+                                )
+                            ]
+                        )
             return tiers
 
         coroutine = gather_with_keys()
@@ -822,9 +836,18 @@ class StorageManager:
                 except (Exception, asyncio.CancelledError):
                     return
                 if result is not None:
-                    self._release_prefetch_result(
-                        [list(zip(keys, result, strict=False))], future
+                    owners = getattr(done, "lmcache_pin_owners", None)
+                    pairs = (
+                        list(zip(keys, result, strict=False))
+                        if owners is None
+                        else [
+                            PrefetchEntry(key, obj, owner)
+                            for key, obj, owner in zip(
+                                keys, result, owners, strict=False
+                            )
+                        ]
                     )
+                    self._release_prefetch_result([pairs], future)
 
             for task, keys in zip(loading_tasks, loading_task_keys, strict=True):
                 task.add_done_callback(functools.partial(reclaim, keys=keys))
@@ -1039,13 +1062,10 @@ class StorageManager:
                     repeat_lookup is not None
                     and isinstance(backend, LocalCPUBackend)
                     and lookup_lease is not None
-                    and len(set(backend_keys)) == len(backend_keys)
                 )
                 if isinstance(backend, LocalCPUBackend):
                     if retain_current_cpu_pins:
-                        cpu_pin_ownership.update(
-                            zip(backend_keys, lookup_lease, strict=True)
-                        )
+                        cpu_pin_ownership.update((key, True) for key in backend_keys)
                     else:
                         cpu_pin_ownership.update((key, pin) for key in backend_keys)
 
@@ -1084,6 +1104,8 @@ class StorageManager:
                     num_hit_chunks,
                     lookup_lease,
                 )
+                if retain_current_cpu_pins:
+                    loading_task.lmcache_pin_owners = lookup_lease
                 loading_task.add_done_callback(
                     functools.partial(
                         self.prefetch_single_done_callback,
@@ -1477,22 +1499,21 @@ class StorageManager:
                 transfer_spec = {"cum_chunk_lengths": tier.cum_chunk_lengths}
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
-                    if (
-                        load.retain_cpu_pin_leases
-                        and isinstance(tier.backend, LocalCPUBackend)
-                        and len(set(tier.keys)) == len(tier.keys)
+                    if load.retain_cpu_pin_leases and isinstance(
+                        tier.backend, LocalCPUBackend
                     ):
                         transfer_spec["retain_lookup_pin_lease"] = True
-                loading_tasks.append(
-                    self._schedule_prefetch_get(
-                        tier.backend,
-                        lookup_id,
-                        tier.keys,
-                        transfer_spec,
-                        tier.num_chunks,
-                        lookup_lease,
-                    )
+                loading_task = self._schedule_prefetch_get(
+                    tier.backend,
+                    lookup_id,
+                    tier.keys,
+                    transfer_spec,
+                    tier.num_chunks,
+                    lookup_lease,
                 )
+                if transfer_spec.get("retain_lookup_pin_lease"):
+                    loading_task.lmcache_pin_owners = lookup_lease
+                loading_tasks.append(loading_task)
             all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
         except BaseException:
 
@@ -1506,7 +1527,6 @@ class StorageManager:
                 if (
                     isinstance(tier.backend, LocalCPUBackend)
                     and load.retain_cpu_pin_leases
-                    and len(set(tier.keys)) == len(tier.keys)
                 ):
                     for obj in result:
                         try:
@@ -1550,7 +1570,6 @@ class StorageManager:
                     if (
                         load.retain_cpu_pin_leases
                         and tier.backend in load.lookup_pin_leases
-                        and len(set(tier.keys)) == len(tier.keys)
                     )
                     else load.owns_lookup_pins
                 )
@@ -1774,9 +1793,10 @@ class StorageManager:
         self, res: Any, future: Optional[asyncio.Future] = None
     ) -> None:
         for tier in res:
-            for key, mem_obj in tier:
+            for entry in tier:
+                key, mem_obj = entry
                 try:
-                    release_prefetch_pin(prefetch_pin_owner(future, key), mem_obj)
+                    release_prefetch_pin(prefetch_entry_owner(future, entry), mem_obj)
                     mem_obj.ref_count_down()
                 except Exception:
                     logger.debug("Failed to release prefetched memory", exc_info=True)

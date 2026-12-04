@@ -16,6 +16,21 @@ def prefetch_pin_owner(future: Optional[asyncio.Future], key: object):
     return ownership.get(key, True)
 
 
+class PrefetchEntry(tuple):
+    """A key/object pair carrying ownership for this particular result."""
+
+    def __new__(cls, key, obj, pin_owner):
+        entry = super().__new__(cls, (key, obj))
+        entry.pin_owner = pin_owner
+        return entry
+
+
+def prefetch_entry_owner(future: Optional[asyncio.Future], entry):
+    if isinstance(entry, PrefetchEntry):
+        return entry.pin_owner
+    return prefetch_pin_owner(future, entry[0])
+
+
 def prefetch_owns_pin(future: Optional[asyncio.Future], key: object) -> bool:
     return bool(prefetch_pin_owner(future, key))
 
