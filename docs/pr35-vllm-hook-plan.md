@@ -7,3 +7,9 @@
 结果：候选不再修改 Scheduler 类或访问其等待队列，通过连接器绑定 block pool 并在逐请求 hook 发起查询。使用真实 TierAdmission、受控 vLLM 和设备替身验证重复查询、窗口、抢占、两个连接器隔离、绑定/未绑定及本地 miss 的重复稳定性；相关回归 176 项通过，Ruff、Python 编译、源码包/wheel 构建及包检查通过。
 
 限制：逐请求提交不同于原先调度前批量预取，尚未以真实 vLLM、MultiConnector、GPU 或多进程验证绑定与调度；没有空闲信息时采用保守等待，窗口被占满且工作端无法释放时仍可能等待。请求延迟、吞吐和公平性未经实际负载比较，不应视为已证明功能或性能等价。
+
+## 分进程查询与响应验证计划
+
+在本地测试中启动独立 Python worker 进程，使用真实 LMCacheAsyncLookupServer、真实 ZMQ IPC 和 msgspec 消息；调度侧使用真实 LMCacheAsyncLookupClient 的提交、响应聚合和取消方法，以及候选逐请求 hook。worker 内仅以受控引擎替身返回 lookup/preloaded ACK，并记录 cleanup；验证 pending→ready、epoch、重复 hook 不重复发消息及跨进程取消清理，进程和 socket 必须退出。运行专项和关联回归、Ruff、编译构建，本地提交。此测试不代表真实 vLLM 调度器、真实存储后端、多 GPU 或性能验证。
+
+结果：独立 worker 使用实际 server 接收查询与 cleanup，调度侧实际 client 方法和真实 ZMQ/msgpack 验证 pending→ready、相同 epoch、重复 hook 只发一次及按代取消；进程正常退出。worker 引擎和 token database 使用替身，客户端通过 `__new__` 配置测试资源并手动驱动响应聚合，不等同于完整服务启动。关联回归 177 项通过，Ruff、Python 编译、源码包/wheel 和包检查通过。真实 vLLM、真实存储、设备、负载性能和公平性仍未验证。

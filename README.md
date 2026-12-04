@@ -20,6 +20,8 @@ the accelerator pipelines install and test against.
 This local experiment replaces the scheduler class patch with per-request
 lookup and vLLM's block-pool binding hook. It passes controlled connector and
 ownership regressions; real vLLM/GPU performance and fairness are unverified.
+One cross-process test uses the actual async lookup server, client methods,
+ZMQ IPC and msgpack, with a controlled worker engine and token database.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 
