@@ -891,6 +891,7 @@ class StorageManager:
         keys_per_chunk: int = 1,
         epoch: int = 0,
         repeat_lookup=None,
+        retain_cpu_pin_leases: bool = False,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -1028,14 +1029,14 @@ class StorageManager:
                 tier_expected_chunks.append(num_hit_chunks)
 
                 backend_keys = keys[:num_hit_keys]
-                retain_cpu_pin_leases = (
+                retain_current_cpu_pins = (
                     repeat_lookup is not None
                     and isinstance(backend, LocalCPUBackend)
                     and lookup_lease is not None
                     and len(set(backend_keys)) == len(backend_keys)
                 )
                 if isinstance(backend, LocalCPUBackend):
-                    if retain_cpu_pin_leases:
+                    if retain_current_cpu_pins:
                         cpu_pin_ownership.update(
                             zip(backend_keys, lookup_lease, strict=True)
                         )
@@ -1067,7 +1068,7 @@ class StorageManager:
                 }
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
-                    if retain_cpu_pin_leases:
+                    if retain_current_cpu_pins:
                         transfer_spec["retain_lookup_pin_lease"] = True
                 loading_task = self._schedule_prefetch_get(
                     backend,
@@ -1132,6 +1133,7 @@ class StorageManager:
                         epoch=epoch,
                         owns_lookup_pins=pin,
                         lookup_pin_leases=lookup_pin_leases,
+                        retain_cpu_pin_leases=retain_cpu_pin_leases,
                     )
                     accepted, replaced = self.tier_queue.note_lookup(
                         lookup_id, hit_tokens, load
@@ -1456,6 +1458,12 @@ class StorageManager:
                 transfer_spec = {"cum_chunk_lengths": tier.cum_chunk_lengths}
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
+                    if (
+                        load.retain_cpu_pin_leases
+                        and isinstance(tier.backend, LocalCPUBackend)
+                        and len(set(tier.keys)) == len(tier.keys)
+                    ):
+                        transfer_spec["retain_lookup_pin_lease"] = True
                 loading_tasks.append(
                     self._schedule_prefetch_get(
                         tier.backend,
@@ -1481,10 +1489,18 @@ class StorageManager:
             all_done,
             PREFETCH_PIN_OWNERSHIP_ATTR,
             {
-                key: load.owns_lookup_pins
+                key: (
+                    load.lookup_pin_leases[tier.backend][index]
+                    if (
+                        load.retain_cpu_pin_leases
+                        and tier.backend in load.lookup_pin_leases
+                        and len(set(tier.keys)) == len(tier.keys)
+                    )
+                    else load.owns_lookup_pins
+                )
                 for tier in load.tiers
                 if isinstance(tier.backend, LocalCPUBackend)
-                for key in tier.keys
+                for index, key in enumerate(tier.keys)
             },
         )
         self._register_prefetch_event(lookup_id, all_done)

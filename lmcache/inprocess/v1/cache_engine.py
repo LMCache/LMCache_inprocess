@@ -1557,6 +1557,8 @@ class LMCacheEngine:
         leases = getattr(self, "_repeat_retrieval_leases", None)
         token = None
         extra = {}
+        if leases is not None and self.storage_manager._split_metadata_lookup_enabled():
+            extra["retain_cpu_pin_leases"] = True
         if (
             leases is not None
             and not self.storage_manager._split_metadata_lookup_enabled()

@@ -121,6 +121,7 @@ class TierLoad:
     epoch: int = 0
     owns_lookup_pins: bool = True
     lookup_pin_leases: dict[Any, list[Any]] = field(default_factory=dict)
+    retain_cpu_pin_leases: bool = False
 
 
 class TierWorkerQueue:

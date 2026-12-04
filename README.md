@@ -138,12 +138,12 @@ and then install or reinstall this distribution so the shim remains installed.
 
 The CPU backend provides an opt-in handoff that keeps a lookup pin lease
 registered after prefetch obtains references. In the test-injected legacy
-lookup path with unique keys, the original lease reaches the event and is used
-for retrieval, cancellation and close; forced removal invalidates it.
-Unclaimed-event cancellation in this path preserves failed releases for retry.
-**Not yet completed:** split lookup and duplicate-key ownership, cleanup
-failure retry in every path, production enablement, real GPU and PD network
-verification. The wheel also
+lookup and split lookup paths with unique keys, the original lease reaches the
+completed event and is used for retrieval, cancellation and close; forced removal
+invalidates it. Unclaimed-event cancellation preserves failed releases for retry.
+**Not yet completed:** duplicate-key ownership, split lookup in-flight shutdown,
+cleanup failure retry in every path, production enablement, real GPU and PD
+network verification. The wheel also
 contains a previously tracked TensorRT shim outside the package boundary stated
 in AGENTS.md; its packaging status needs review.
 
