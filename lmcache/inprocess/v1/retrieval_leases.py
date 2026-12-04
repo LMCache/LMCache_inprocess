@@ -26,6 +26,7 @@ class RetrievalLeases:
         self._condition = Condition(self._lock)
         self._closing = False
         self._readers = 0
+        self._background = 0
         self._reader_threads: dict[int, int] = {}
         self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, Any], ...]] = {}
         self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
@@ -127,6 +128,21 @@ class RetrievalLeases:
                     del self._reader_threads[ident]
                 self._condition.notify_all()
 
+    def begin_background(self) -> bool:
+        """Keep storage open until an asynchronous result callback completes."""
+        with self._condition:
+            if self._closing:
+                return False
+            self._background += 1
+            return True
+
+    def finish_background(self) -> None:
+        with self._condition:
+            if self._background <= 0:
+                raise RuntimeError("Unbalanced background activity")
+            self._background -= 1
+            self._condition.notify_all()
+
     def stop_and_wait(self, timeout: float | None = None) -> None:
         """Reject new reads and wait for admitted work, raising on timeout."""
         with self._condition:
@@ -137,7 +153,10 @@ class RetrievalLeases:
                 token[0] = True
             self._condition.notify_all()
             if not self._condition.wait_for(
-                lambda: not self._readers and not self._pending, timeout=timeout
+                lambda: not self._readers
+                and not self._pending
+                and not self._background,
+                timeout=timeout,
             ):
                 raise TimeoutError("Timed out waiting for retrieval work to finish")
 

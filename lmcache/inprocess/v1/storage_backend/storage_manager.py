@@ -1142,6 +1142,7 @@ class StorageManager:
                         owns_lookup_pins=pin,
                         lookup_pin_leases=lookup_pin_leases,
                         retain_cpu_pin_leases=retain_cpu_pin_leases,
+                        shutdown_leases=split_lookup[0] if split_lookup else None,
                     )
                     accepted, replaced = self.tier_queue.note_lookup(
                         lookup_id, hit_tokens, load
@@ -1457,6 +1458,11 @@ class StorageManager:
             self.tier_queue.finish(lookup_id)
             self._unpin_tier_load(load)
             return
+        tracker = load.shutdown_leases
+        if tracker is not None and not tracker.begin_background():
+            self.tier_queue.finish(lookup_id)
+            self._unpin_tier_load(load)
+            return
         loading_tasks = []
         loading_task_keys: list[list[CacheEngineKey]] = []
         try:
@@ -1489,6 +1495,12 @@ class StorageManager:
             self._unpin_tier_load(load)
             if self._split_metadata_lookup_enabled():
                 self._send_tier_ack(lookup_id, 0, "preloaded", load.epoch)
+            if tracker is not None:
+                if loading_tasks:
+                    group = asyncio.gather(*loading_tasks, return_exceptions=True)
+                    group.add_done_callback(lambda _: tracker.finish_background())
+                else:
+                    tracker.finish_background()
             raise
 
         all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
@@ -1512,16 +1524,22 @@ class StorageManager:
             },
         )
         self._register_prefetch_event(lookup_id, all_done)
-        all_done.add_done_callback(
-            lambda future: self.prefetch_all_done_callback(
-                future,
-                lookup_id,
-                load.cum_chunk_lengths_total,
-                load.tier_expected_chunks,
-                keys_per_chunk=load.keys_per_chunk,
-                epoch=load.epoch,
-            )
-        )
+
+        def finish_tier(future):
+            try:
+                self.prefetch_all_done_callback(
+                    future,
+                    lookup_id,
+                    load.cum_chunk_lengths_total,
+                    load.tier_expected_chunks,
+                    keys_per_chunk=load.keys_per_chunk,
+                    epoch=load.epoch,
+                )
+            finally:
+                if tracker is not None:
+                    tracker.finish_background()
+
+        all_done.add_done_callback(finish_tier)
 
     @_locked_tier_state
     def release_waiting_tier_loads_for_close(self) -> None:

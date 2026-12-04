@@ -1561,6 +1561,94 @@ def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_close_waits_for_split_prefetch_completion_callback(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    tracker = RetrievalLeases()
+    engine._repeat_retrieval_leases = tracker
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=True, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager._schedule_tier_drain = lambda: None
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.close = MagicMock()
+    manager.loop = asyncio.new_event_loop()
+    monkeypatch.setattr(engine, "_drain_after_host_return", lambda: None)
+    entered, proceed = threading.Event(), threading.Event()
+    original_callback = manager.prefetch_all_done_callback
+
+    def blocked_callback(*args, **kwargs):
+        entered.set()
+        assert proceed.wait(5)
+        return original_callback(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "prefetch_all_done_callback", blocked_callback)
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    count, pins = asyncio.run(backend.batched_async_contains_with_pin_lease("A", [key]))
+    assert count == 1
+    tier = TierRead(
+        backend=backend, keys=[key], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    load = TierLoad(
+        num_chunks=1,
+        tiers=[tier],
+        cum_chunk_lengths_total=[0, CHUNK_SIZE],
+        tier_expected_chunks=[1],
+        keys_per_chunk=1,
+        epoch=1,
+        lookup_pin_leases={backend: pins},
+        retain_cpu_pin_leases=True,
+        shutdown_leases=tracker,
+    )
+    assert manager.tier_queue.note_lookup("A", CHUNK_SIZE, load)[0]
+    item = manager.tier_queue.take_next_fitting(lambda _: True)
+    assert item is not None
+    loop_thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    loop_thread.start()
+    failures = []
+
+    def close_engine():
+        try:
+            engine.close()
+        except BaseException as exc:
+            failures.append(exc)
+
+    try:
+        manager.loop.call_soon_threadsafe(manager._launch_tier_get, *item)
+        assert entered.wait(5)
+        close_thread = threading.Thread(target=close_engine)
+        close_thread.start()
+        for _ in range(100):
+            with tracker._lock:
+                if tracker._closing:
+                    break
+            threading.Event().wait(0.01)
+        assert tracker._closing
+        manager.close.assert_not_called()
+        proceed.set()
+        close_thread.join(5)
+        assert not close_thread.is_alive()
+        assert not failures
+        manager.close.assert_called_once()
+        assert obj.metadata.pin_count == 0 and obj.get_ref_count() == 1
+    finally:
+        proceed.set()
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        loop_thread.join(5)
+        manager.loop.close()
+
+
 @pytest.mark.parametrize("fail_first", [False, True])
 def test_close_releases_waiting_cpu_tier_with_retry(
     cache_case, monkeypatch, fail_first
