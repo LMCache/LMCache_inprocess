@@ -27,6 +27,9 @@ cancelled for recomputation; actual timing and throughput remain unverified.
 Epoch registration, response aggregation and cancellation share a lock; a
 partial lookup-send failure retires its generation and attempts nonblocking
 cleanup, whose delivery is not guaranteed when the transport fails.
+Selected unmodified vLLM 0.33 method bodies pass a source-contract test with
+controlled stand-ins. An earlier pending MultiConnector child delays LMCache
+lookup; full vLLM scheduling and its performance impact remain unverified.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 
