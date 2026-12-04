@@ -33,7 +33,7 @@ from lmcache.inprocess.v1.rpc_utils import (
     get_zmq_rpc_path_lmcache,
     get_zmq_socket,
 )
-from lmcache.inprocess.v1.tier_pipeline import PHASE_FAILED, TierAdmission
+from lmcache.inprocess.v1.tier_pipeline import PHASE_FAILED, LookupPhase, TierAdmission
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -486,17 +486,24 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         time.sleep(self.lookup_backoff_time)
         return None
 
-    def lookup_phase(self, lookup_id: str) -> str:
+    def lookup_phase(self, lookup_id: str) -> LookupPhase:
+        """Return the lookup phase, or absent if split lookup is disabled.
+
+        Phases are absent, pending, queued, miss, ready, and failed.
+        An unknown `lookup_id` is absent.
+        """
         if self.tier_admission is None:
             return "absent"
         return self.tier_admission.phase(lookup_id)
 
     def preloaded_tokens(self, lookup_id: str) -> int:
+        """Return ready host tokens for `lookup_id`, or zero when unavailable."""
         if self.tier_admission is None:
             return 0
         return self.tier_admission.preloaded_tokens(lookup_id)
 
     def lookup_offered_at(self, lookup_id: str) -> Optional[float]:
+        """Return the pending offer monotonic time, or None when unavailable."""
         if self.tier_admission is None:
             return None
         return self.tier_admission.offered_at(lookup_id)

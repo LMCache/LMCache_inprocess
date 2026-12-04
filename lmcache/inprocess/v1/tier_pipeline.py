@@ -30,22 +30,29 @@ STATUS_INIT = "INIT"
 STATUS_READING = "READING"
 STATUS_MISS = "MISS"
 
-PHASE_ABSENT = "absent"
-PHASE_PENDING = "pending"
-PHASE_QUEUED = "queued"
-PHASE_MISS = "miss"
-PHASE_READY = "ready"
-PHASE_FAILED = "failed"
+LookupPhase = Literal["absent", "pending", "queued", "miss", "ready", "failed"]
+
+PHASE_ABSENT: LookupPhase = "absent"
+PHASE_PENDING: LookupPhase = "pending"
+PHASE_QUEUED: LookupPhase = "queued"
+PHASE_MISS: LookupPhase = "miss"
+PHASE_READY: LookupPhase = "ready"
+PHASE_FAILED: LookupPhase = "failed"
 
 
 def admission_tokens(
-    phase: str,
+    phase: LookupPhase,
     preloaded: int,
     *,
     any_ready: bool = False,
     hbm_free: bool = False,
 ) -> Optional[int]:
     """What ``get_num_new_matched_tokens`` may report. It does not start I/O.
+
+    ``phase`` is absent, pending, queued, miss, ready, or failed.
+    ``preloaded`` is the host-resident token count; ``any_ready`` indicates
+    another ready request and ``hbm_free`` indicates a free GPU KV block.
+    Return a token count, or ``None`` to wait; failed and unknown phases wait.
 
     A positive length is returned only after the body is in host memory.
     A confirmed miss is ``0``. Absent, pending, and queued are also ``0``
@@ -66,9 +73,11 @@ def admission_tokens(
     return None
 
 
-def admission_cancels_lookup(phase: str, admitted: Optional[int]) -> bool:
+def admission_cancels_lookup(phase: LookupPhase, admitted: Optional[int]) -> bool:
     """True when a forced miss must drop a lookup that was already offered.
 
+    ``phase`` is absent, pending, queued, miss, ready, or failed; ``admitted``
+    is the token count returned by admission, or ``None`` while waiting.
     Absent has no worker GET and no ACK. Pending and queued do: cancel so a
     late ACK cannot move the phase off the miss just reported.
     """
@@ -251,7 +260,7 @@ class TierAdmission:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._phase: dict[str, str] = {}
+        self._phase: dict[str, LookupPhase] = {}
         self._preloaded: dict[str, int] = {}
         self._order: list[str] = []
         self._generation: dict[str, int] = {}
@@ -278,6 +287,7 @@ class TierAdmission:
             return int(self._generation.get(str(req_id), 0))
 
     def offered_at(self, req_id: str) -> Optional[float]:
+        """Return the monotonic offer time for `req_id`, or None if not pending."""
         with self._lock:
             return self._offered_at.get(str(req_id))
 
@@ -343,11 +353,13 @@ class TierAdmission:
             if self._phase.get(key, PHASE_ABSENT) == PHASE_ABSENT:
                 self._phase[key] = PHASE_MISS
 
-    def phase(self, req_id: str) -> str:
+    def phase(self, req_id: str) -> LookupPhase:
+        """Return the lookup phase for `req_id`, or absent if not tracked."""
         with self._lock:
             return self._phase.get(str(req_id), PHASE_ABSENT)
 
     def preloaded_tokens(self, req_id: str) -> int:
+        """Return host-ready tokens for `req_id`, or zero if none are recorded."""
         with self._lock:
             return int(self._preloaded.get(str(req_id), 0))
 
