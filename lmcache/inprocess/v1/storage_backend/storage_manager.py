@@ -637,18 +637,16 @@ class StorageManager:
             logger.exception("Prefetch failed for lookup id %s", lookup_id)
             with self._tier_state_lock:
                 self.tier_queue.finish(lookup_id)
-                abandoned = self.event_manager.publish_or_take_abandoned(
-                    EventType.LOADING, lookup_id, task
+                self.event_manager.publish_or_take_abandoned(
+                    EventType.LOADING, lookup_id, task, force_take=True
                 )
             if self._split_metadata_lookup_enabled():
                 self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
                 return
-            if abandoned:
-                self.async_lookup_server.send_response_to_scheduler(
-                    lookup_id, 0, epoch=epoch
-                )
-                return
-            raise
+            self.async_lookup_server.send_response_to_scheduler(
+                lookup_id, 0, epoch=epoch
+            )
+            return
 
         # Calculate total retrieved chunks across all tiers based on actual results
         # from batched_get_non_blocking, not the batched_async_contains results.
@@ -750,6 +748,44 @@ class StorageManager:
             self.async_lookup_server.send_response_to_scheduler(
                 lookup_id, retrieved_length, epoch=epoch
             )
+
+    def _aggregate_prefetch(self, loading_tasks, loading_task_keys):
+        """Keep ownership of every started read until its result is consumed."""
+
+        async def gather_with_keys():
+            results = await asyncio.shield(
+                asyncio.gather(*loading_tasks, return_exceptions=True)
+            )
+            tiers = []
+            for keys, result in zip(loading_task_keys, results, strict=True):
+                if isinstance(result, BaseException):
+                    logger.warning("Prefetch tier failed: %r", result)
+                    tiers.append([])
+                else:
+                    tiers.append(list(zip(keys, result, strict=False)))
+            return tiers
+
+        aggregate = asyncio.create_task(gather_with_keys())
+
+        def reclaim_if_failed(future):
+            if not future.cancelled() and future.exception() is None:
+                return
+
+            def reclaim(done, keys):
+                try:
+                    result = done.result()
+                except (Exception, asyncio.CancelledError):
+                    return
+                if result is not None:
+                    self._release_prefetch_result(
+                        [list(zip(keys, result, strict=False))], future
+                    )
+
+            for task, keys in zip(loading_tasks, loading_task_keys, strict=True):
+                task.add_done_callback(functools.partial(reclaim, keys=keys))
+
+        aggregate.add_done_callback(reclaim_if_failed)
+        return aggregate
 
     def _schedule_prefetch_get(
         self,
@@ -1065,18 +1101,7 @@ class StorageManager:
             # Tier 1:
             #  Tuple(loading_task_keys[1][0] : MemoryObj2)
             #  Tuple(loading_task_keys[1][1] : MemoryObj3)
-            async def gather_with_keys() -> list[
-                list[tuple[CacheEngineKey, MemoryObj]]
-            ]:
-                loading_results = await asyncio.gather(*loading_tasks)
-                return [
-                    list(zip(keys, results, strict=False))
-                    for keys, results in zip(
-                        loading_task_keys, loading_results, strict=False
-                    )
-                ]
-
-            all_done = asyncio.create_task(gather_with_keys())
+            all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
             setattr(all_done, LOADING_EPOCH_ATTR, int(epoch))
             setattr(all_done, PREFETCH_PIN_OWNERSHIP_ATTR, cpu_pin_ownership)
             # Register the event before adding the callback to avoid race conditions
@@ -1384,16 +1409,7 @@ class StorageManager:
                 self._send_tier_ack(lookup_id, 0, "preloaded", load.epoch)
             raise
 
-        async def gather_with_keys() -> list[list[tuple[CacheEngineKey, MemoryObj]]]:
-            loading_results = await asyncio.gather(*loading_tasks)
-            return [
-                list(zip(keys, results, strict=False))
-                for keys, results in zip(
-                    loading_task_keys, loading_results, strict=False
-                )
-            ]
-
-        all_done = asyncio.create_task(gather_with_keys())
+        all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
         setattr(all_done, LOADING_EPOCH_ATTR, int(load.epoch))
         setattr(
             all_done,

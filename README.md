@@ -2,6 +2,19 @@
 
 ## Local PR #35 integration status
 
+### In-flight GET failures and aggregation cancellation
+
+Both asynchronous lookup protocols now retain the usable prefix when a tier
+GET fails and release successful results beyond the gap. Cancelling the
+aggregation leaves started GETs running and reclaims their returned objects
+after completion. An unexpected aggregate failure returns a zero-token
+response instead of leaving the scheduler waiting. Eight targeted cases and
+299 combined regression tests passed in local WSL using real CPU memory
+objects and stubbed vLLM/device interfaces. Ruff, Python compilation, source
+and wheel builds, and package checks passed. Backend-internal resources that
+are never returned and real vLLM/GPU execution still require verification.
+These changes are local and have not been pushed.
+
 ### Legacy multi-tier prefetch failures
 
 When a later lookup fails, the legacy asynchronous path now delivers any
@@ -9,9 +22,9 @@ already-started contiguous prefix. If lookup is cancelled or a later GET
 cannot be started, it releases previously started results after their reads
 finish, preserving CPU pin ownership. Five targeted cases and 291 combined
 regression tests passed in local WSL with vLLM/device stubs; Ruff, Python
-compilation, source and wheel builds, and package checks passed. Cancellation
-of the aggregation future, failures during GET execution, resources retained
-by a backend, and real vLLM/GPU behavior still need investigation or testing.
+compilation, source and wheel builds, and package checks passed. Aggregation
+cancellation and GET execution failures are addressed above. Resources retained
+inside a backend and real vLLM/GPU behavior still need investigation or testing.
 The changes are local and have not been pushed.
 
 The original PR head `3239d2c` has been merged locally with upstream main

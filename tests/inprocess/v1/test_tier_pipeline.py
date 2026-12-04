@@ -630,7 +630,7 @@ def test_aborted_read_acks_zero_preloaded_and_releases():
     assert manager.async_lookup_server.epochs == [3]
 
 
-def test_failed_prefetch_acks_zero_only_when_split_is_on():
+def test_failed_prefetch_acks_zero_for_both_protocols():
     reading = TierLoad(
         num_chunks=1,
         tiers=[],
@@ -654,12 +654,12 @@ def test_failed_prefetch_acks_zero_only_when_split_is_on():
     off.event_manager = _Events()
     off.tier_queue.note_lookup("r", 4, reading)
     assert off.tier_queue.take_next_fitting(lambda _job: True) is not None
-    with pytest.raises(RuntimeError, match="off"):
-        off.prefetch_all_done_callback(
-            _failed_future("off"), "r", [0, 4], [1], keys_per_chunk=1, epoch=2
-        )
+    off.prefetch_all_done_callback(
+        _failed_future("off"), "r", [0, 4], [1], keys_per_chunk=1, epoch=2
+    )
     assert off.tier_queue.is_reading("r") is False
-    assert off.async_lookup_server.responses == []
+    assert off.async_lookup_server.responses == [("r", 0, "")]
+    assert off.async_lookup_server.epochs == [2]
 
 
 def test_detach_restores_schedule_after_the_last_impl():
