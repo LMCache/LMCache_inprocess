@@ -982,10 +982,37 @@ def test_cpu_deferred_removal_does_not_remove_replacement(cache_case):
         backend.hot_cache[key] = new
     backend.reap_deferred_removals()
     assert backend.hot_cache[key] is new and new.get_ref_count() == 1
+    assert not backend.has_deferred_removals()
     old.unpin()
     old.ref_count_down()
     assert backend.remove(key)
     assert new.get_ref_count() == 0
+
+
+def test_close_waits_for_independent_cpu_pin_before_deferred_removal(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine.config.enable_pd = True
+    engine.remove_after_retrieve = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert backend.pin(key)
+        assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    assert engine.retrieve(cache_case.tokens, req_id="A").all()
+    engine.storage_manager.close = MagicMock()
+    with pytest.raises(RuntimeError, match="CPU removals are pinned"):
+        engine.close()
+    engine.storage_manager.close.assert_not_called()
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    assert backend.has_deferred_removals()
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+    assert not backend.has_deferred_removals()
+    engine.close()
+    engine.storage_manager.close.assert_called_once()
+    _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=0)
 
 
 @pytest.mark.parametrize("backend_type", [PDBackend, PDBackendAsync])

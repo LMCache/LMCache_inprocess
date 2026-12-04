@@ -523,6 +523,11 @@ class LocalCPUBackend(AllocatorBackendInterface):
             for key, obj in list(getattr(self, "_deferred_removals", {}).items()):
                 self._finish_deferred_removal_locked(key, obj)
 
+    def has_deferred_removals(self) -> bool:
+        """Return whether any identity-scoped removals still await unpinning."""
+        with self.cpu_lock:
+            return bool(getattr(self, "_deferred_removals", {}))
+
     def remove(self, key: CacheEngineKey, force: bool = True) -> bool:
         """
         Remove a memory object from the hot cache.

@@ -38,6 +38,8 @@ Waiting for tracked work uses `blocking_timeout_secs`; a timeout keeps storage
 open and allows close to be retried after the work finishes.
 In the test path, CPU-tier removal waits for independent pins; direct object
 unpins outside the engine/backend may delay removal until the next recheck.
+Close refuses to destroy storage while a registered CPU removal remains pinned;
+other untracked pins and concurrent operations are not covered by this guard.
 Controlled tests of the actual PD remove methods show different sync/async
 reference ownership and a possible stale async dictionary entry after the
 last external reference is released; transport was not exercised.

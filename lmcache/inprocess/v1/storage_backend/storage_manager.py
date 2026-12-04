@@ -1914,6 +1914,12 @@ class StorageManager:
         if callable(reap):
             reap()
 
+    def has_deferred_cpu_removals(self) -> bool:
+        """Return whether the CPU backend still has delayed removals."""
+        backend = self.storage_backends.get("LocalCPUBackend")
+        has_pending = getattr(backend, "has_deferred_removals", None)
+        return bool(has_pending()) if callable(has_pending) else False
+
     def remove(
         self,
         key: CacheEngineKey,

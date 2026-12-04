@@ -2001,6 +2001,11 @@ class LMCacheEngine:
         if leases is not None:
             leases.retire_all(remove=self._repeat_remove_callback())
             self._drain_after_host_return()
+            has_pending = getattr(
+                self.storage_manager, "has_deferred_cpu_removals", None
+            )
+            if callable(has_pending) and has_pending() is True:
+                raise RuntimeError("Cannot close while CPU removals are pinned")
             while event := self.event_manager.pop_next_done(EventType.LOADING):
                 lookup_id, future = event
                 try:
