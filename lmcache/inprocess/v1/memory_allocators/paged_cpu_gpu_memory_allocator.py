@@ -16,8 +16,15 @@ from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
-from lmcache.v1.system_detection import NUMAMapping
 import lmcache.v1.memory_management as memory_management
+
+# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.common.system_detection import NUMAMapping
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.system_detection import NUMAMapping
 
 
 class PagedCpuGpuMemoryAllocator(MemoryAllocatorInterface):
