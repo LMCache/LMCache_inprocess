@@ -673,6 +673,7 @@ def test_detach_restores_schedule_after_the_last_impl():
     class Impl:
         def __init__(self, name: str):
             self.name = name
+            self._parent = object()
 
         def on_vllm_schedule(self, scheduler):
             del scheduler
@@ -682,13 +683,27 @@ def test_detach_restores_schedule_after_the_last_impl():
     install_tier_schedule_bridge(Scheduler, first)
     install_tier_schedule_bridge(Scheduler, second)
     assert Scheduler.schedule._lmcache_tier_bridge is True
-    assert Scheduler.schedule(SimpleNamespace()) == "ok"
+    assert Scheduler.schedule(SimpleNamespace(connector=first._parent)) == "ok"
+    assert seen == ["a", "original"]
+
+    seen.clear()
+    Scheduler.schedule(SimpleNamespace(connector=second._parent))
+    assert seen == ["b", "original"]
+
+    seen.clear()
+    nested = SimpleNamespace(_connectors=[first._parent, second._parent])
+    nested._connectors.append(nested)
+    Scheduler.schedule(SimpleNamespace(connector=nested))
     assert seen == ["a", "b", "original"]
+
+    seen.clear()
+    Scheduler.schedule(SimpleNamespace(connector=object()))
+    assert seen == ["original"]
 
     seen.clear()
     detach_tier_schedule_bridge(Scheduler, first)
     assert Scheduler.schedule._lmcache_tier_bridge is True
-    Scheduler.schedule(SimpleNamespace())
+    Scheduler.schedule(SimpleNamespace(connector=second._parent))
     assert seen == ["b", "original"]
 
     original = Scheduler.schedule._lmcache_tier_original

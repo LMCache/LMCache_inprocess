@@ -108,6 +108,17 @@ regressions passed 172 tests. Ruff, Python compilation, source/wheel builds and
 package checks passed. Cancellation while waiting, real disk throughput and
 device faults remain unverified. This change is local and not pushed.
 
+### Scheduler bridge isolation
+
+The existing scheduler bridge now dispatches only to implementations whose
+parent connector belongs to that scheduler, including nested MultiConnectors.
+Tests cover two schedulers, nested and cyclic connector lists, and detach;
+related regressions passed 180 tests with vLLM/device stubs. Ruff, Python
+compilation, source/wheel builds and package checks passed. The class-level
+`Scheduler.schedule` patch remains in place and still requires replacement
+with a supported integration; actual vLLM, multiprocess and performance
+behavior are unverified. This change is local and not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or

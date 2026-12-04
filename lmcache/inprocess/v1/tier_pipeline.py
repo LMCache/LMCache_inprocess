@@ -369,6 +369,25 @@ def forget_preempt(preempt_seen: dict[str, int], req_id: str) -> None:
     preempt_seen.pop(str(req_id), None)
 
 
+def _scheduler_has_connector(scheduler: Any, target: Any) -> bool:
+    """Match a connector by identity, including nested MultiConnectors."""
+    if target is None:
+        return False
+    pending = [getattr(scheduler, "connector", None)]
+    seen: set[int] = set()
+    while pending:
+        connector = pending.pop()
+        if connector is target:
+            return True
+        if connector is None or id(connector) in seen:
+            continue
+        seen.add(id(connector))
+        children = getattr(connector, "_connectors", ())
+        if isinstance(children, (list, tuple)):
+            pending.extend(children)
+    return False
+
+
 def install_tier_schedule_bridge(scheduler_cls: Any, impl: Any) -> None:
     """Wrap ``scheduler_cls.schedule`` so each registered impl sees the pass.
 
@@ -388,7 +407,9 @@ def install_tier_schedule_bridge(scheduler_cls: Any, impl: Any) -> None:
     def wrapped(scheduler, *args, **kwargs):
         for item in list(getattr(scheduler_cls, "_lmcache_tier_impls", ())):
             bridge = getattr(item, "on_vllm_schedule", None)
-            if callable(bridge):
+            if callable(bridge) and _scheduler_has_connector(
+                scheduler, getattr(item, "_parent", None)
+            ):
                 bridge(scheduler)
         return schedule(scheduler, *args, **kwargs)
 

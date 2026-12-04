@@ -72,3 +72,9 @@ start_load_kv 在 attn_metadata 为 None 时直接返回，即使 can_load 为�
 ChunkedTokenDatabase 在 save_unfull_chunk=True 时会产生部分尾块，但当前预算向下取整，可能跳过短请求或少算一个分配。普通和逐层路径按实际配置计入部分尾块：最后一次 prefill 或逐层保存允许尾块时向上计一个完整槽位，非最终非 blending 的普通 prefill 沿现有代码先截断；关闭 save_unfull_chunk 保持向下取整。每个请求分别计算槽位后汇总，逐层再乘层数；保存池为部分块保守预留一个完整槽位。blending 使用 SegmentTokenDatabase，其分段与固定 chunk 不同，先回退原正常分配路径以避免错误预算。通过真实 ChunkedTokenDatabase 验证切块规则，并经普通/逐层适配器测试不足一块、跨块、关闭开关、非最终 prefill 和 blending，保留之前的大批次与单池回归。运行关联测试、Ruff、编译与构建，更新 README 并提交。真实 GPU、逐段 blending 准入和其他审查项仍未验证。
 
 结果：修复前允许部分尾块的三种普通/逐层场景预算不足，blending 也没有回退；现在按每请求尾块保守计一槽，非最终普通 prefill 保持截断，blending 回退正常分配。真实 ChunkedTokenDatabase 切块、适配器专项与联合回归 180 项通过；Ruff、Python 编译、源码包/wheel 和包检查通过。逐段 blending 准入、真实 GPU 和其他审查项仍未完成或验证。
+
+## 调度桥的连接器实例隔离计划
+
+当前 Scheduler.schedule 类级桥对每个调度器调用所有已登记的实现，两个调度器并存时连接器可能查询不属于自己的等待请求。先保留现有桥及并发窗口，仅当调度器 connector 是该实现的父连接器、或 MultiConnector 的嵌套连接器包含该父对象时调用该实现；身份比较、遍历去重和无连接器路径均不得访问其他实例，原 schedule 调用和关闭最后一个连接器后恢复行为不变。用两个独立调度器、多个连接器、嵌套和循环连接器复现并测试隔离和注销。运行调度、客户端、事件及存储回归、Ruff、编译与包检查，更新 README 并本地提交。本步不移除类级补丁，不代表邮件第 9 项完成；真实 vLLM API、多进程、抢占和性能仍需验证，最终仍需公开调度接口方案。
+
+结果：旧桥对一个调度器调用两个不相关实现；现仅派发给所属父连接器，嵌套 MultiConnector、循环引用、无关连接器和注销测试通过。联合回归 180 项通过；Ruff、编译、源码包/wheel 与包检查通过。类级补丁仍在，真实 vLLM、多进程、抢占及性能尚未验证，审查第 9 项仍开放。
