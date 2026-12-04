@@ -1097,10 +1097,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
     def _pool_allocatable_slots(self, allocator, aligned_bytes: int) -> Optional[int]:
         """Return one-chunk slots across free spans, or None if unavailable."""
         free_blocks, lock = self._read_free_blocks(allocator)
-        if free_blocks is None:
+        if free_blocks is None or lock is None:
             return None
-        if lock is None:
-            return aligned_free_slot_count(free_blocks, aligned_bytes)
         with lock:
             return aligned_free_slot_count(free_blocks, aligned_bytes)
 
@@ -1136,19 +1134,13 @@ class LocalCPUBackend(AllocatorBackendInterface):
     def _aligned_free_slots(self, aligned_bytes: int) -> Optional[int]:
         """Sum of aligned chunks across free spans of the store pool.
 
-        ``None`` means the allocator does not expose its free list. Callers
-        treat that as no room and skip the D2H. Admission uses this sum.
+        ``None`` means the free list or its lock is unavailable. Admission
+        then falls back to the ordinary allocation path.
         A hole smaller than one aligned chunk contributes nothing.
         """
         if aligned_bytes <= 0:
             return None
-        free_blocks, lock = self._read_free_blocks(self._store_pool())
-        if free_blocks is None:
-            return None
-        if lock is None:
-            return aligned_free_slot_count(free_blocks, aligned_bytes)
-        with lock:
-            return aligned_free_slot_count(free_blocks, aligned_bytes)
+        return self._pool_allocatable_slots(self._store_pool(), aligned_bytes)
 
     def supports_store_admission(self) -> bool:
         return self.use_hot and self._split_pools

@@ -85,6 +85,23 @@ def test_unavailable_public_alignment_is_unknown(compute):
     assert backend.aligned_preload_slot_bytes() is None
 
 
+def test_free_slots_without_allocator_lock_are_unknown():
+    class UnreadableFreeList:
+        def __iter__(self):
+            raise AssertionError("must not inspect an unlocked free list")
+
+    backend = LocalCPUBackend.__new__(LocalCPUBackend)
+    backend._split_pools = False
+    backend.memory_allocator = SimpleNamespace(
+        pin_allocator=SimpleNamespace(
+            address_manager=SimpleNamespace(_explicit_list=UnreadableFreeList())
+        )
+    )
+    assert backend._pool_allocatable_slots(backend.memory_allocator, 64) is None
+    assert backend._aligned_free_slots(64) is None
+    assert backend.host_allocatable_bytes(64) is None
+
+
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("batched", [False, True])
 def test_unknown_allocation_purpose_never_allocates(split, batched):
