@@ -34,6 +34,46 @@ class EventManager:
             et: {es: {} for es in EventStatus} for et in EventType
         }
         self.lock = threading.Lock()
+        self._abandoned: set[asyncio.Future] = set()
+
+    def abandon_or_take_done(
+        self, event_type: EventType, event_id: str, epoch: Optional[int] = None
+    ) -> Optional[asyncio.Future]:
+        """Take a matching done event or mark its running future for cleanup."""
+        with self.lock:
+            statuses = self.events[event_type]
+            for status in (EventStatus.DONE, EventStatus.ONGOING):
+                future = statuses[status].get(event_id)
+                if future is None:
+                    continue
+                stamped = getattr(future, LOADING_EPOCH_ATTR, None)
+                if epoch is not None and stamped is not None and int(stamped) != epoch:
+                    return None
+                if status == EventStatus.DONE:
+                    return statuses[status].pop(event_id)
+                self._abandoned.add(future)
+                return None
+            return None
+
+    def publish_or_take_abandoned(
+        self,
+        event_type: EventType,
+        event_id: str,
+        future: asyncio.Future,
+        force_take: bool = False,
+    ) -> bool:
+        """Publish this future or keep its result with the completion callback."""
+        with self.lock:
+            statuses = self.events[event_type]
+            abandoned = future in self._abandoned
+            self._abandoned.discard(future)
+            if statuses[EventStatus.ONGOING].get(event_id) is not future:
+                return True
+            del statuses[EventStatus.ONGOING][event_id]
+            if abandoned or force_take:
+                return True
+            statuses[EventStatus.DONE][event_id] = future
+            return False
 
     def add_event(
         self,

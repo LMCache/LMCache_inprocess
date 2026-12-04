@@ -54,6 +54,17 @@ source/wheel builds and package checks passed. In-progress cleanup, concurrent
 completion, cross-generation ownership and unused-prefetch triggers remain
 open. This change is local and has not been pushed.
 
+### Prefetch completion and cleanup handoff
+
+The event manager now hands a running prefetch to its completion callback for
+cleanup, or lets cleanup claim a published result. The callback trims and
+releases noncontiguous tails before publication. Tests with real CPU objects
+cover cleanup before completion, during trimming and after publication, plus
+a stale epoch; related regressions passed 138 tests. Ruff, Python compilation,
+source/wheel builds and package checks passed. Cleanup before event registration,
+tier-state races, overlapping generations, backend failures and real devices
+remain open. This change is local and has not been pushed.
+
 ## 2026-11-21 LMCache dev 烟雾测试
 
 上游 `main` 已把 `kv_format` 迁到 `lmcache.v1.common`。`Smoke (3.12, dev)` 在收集 `tests/smoke` 时因旧路径导入失败。`gpu_connectors.py` 与 `musa_connectors.py` 按上游写法在 `ModuleNotFoundError` 时改从 `common.kv_format` / `common.utils` 导入。提交 `b42a998`，已推到 PR #35 分支。

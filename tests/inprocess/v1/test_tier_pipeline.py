@@ -565,6 +565,9 @@ class _Events:
     def update_event_status(self, *args, **kwargs):
         return None
 
+    def publish_or_take_abandoned(self, *args, force_take=False, **kwargs):
+        return force_take
+
 
 class _Mem:
     def __init__(self):

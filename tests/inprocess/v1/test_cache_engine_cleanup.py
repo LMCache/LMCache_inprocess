@@ -51,7 +51,7 @@ def test_cleanup_memory_objs_handles_mixed_pin_state(
     ]
 
     engine = SimpleNamespace(event_manager=MagicMock())
-    engine.event_manager.pop_event_if_done.return_value = future
+    engine.event_manager.abandon_or_take_done.return_value = future
 
     caplog.set_level(logging.WARNING, logger="lmcache")
 

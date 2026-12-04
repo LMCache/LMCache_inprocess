@@ -618,24 +618,23 @@ class StorageManager:
             convert each tier's per-key result count back to chunk units.
         """
         assert self.async_lookup_server is not None
-        self.event_manager.update_event_status(
-            EventType.LOADING, lookup_id, status=EventStatus.DONE
-        )
         try:
             res = task.result()
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             logger.exception("Prefetch failed for lookup id %s", lookup_id)
             self.tier_queue.finish(lookup_id)
+            abandoned = self.event_manager.publish_or_take_abandoned(
+                EventType.LOADING, lookup_id, task
+            )
             if self._split_metadata_lookup_enabled():
                 self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
                 return
+            if abandoned:
+                self.async_lookup_server.send_response_to_scheduler(
+                    lookup_id, 0, epoch=epoch
+                )
+                return
             raise
-        self.tier_queue.finish(lookup_id)
-        if self._consume_tier_abort(lookup_id, epoch):
-            self._release_prefetch_result(res)
-            if self._split_metadata_lookup_enabled():
-                self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
-            return
 
         # Calculate total retrieved chunks across all tiers based on actual results
         # from batched_get_non_blocking, not the batched_async_contains results.
@@ -693,17 +692,32 @@ class StorageManager:
 
             # Release the tail rounded off by actual_chunks; else staging buffer leaks.
             tail_start = actual_chunks * keys_per_chunk
-            for _, mem_obj in tier_result[tail_start:]:
-                mem_obj.ref_count_down()
+            self._release_prefetch_result([tier_result[tail_start:]])
+            del tier_result[tail_start:]
 
             # If a tier retrieved fewer chunks than expected, we stop counting
             # because subsequent chunks are not contiguous
             if actual_chunks < expected_chunks:
                 # Release all chunks in subsequent tiers since they won't be used
                 for subsequent_tier in res[tier_idx + 1 :]:
-                    for _, mem_obj in subsequent_tier:
-                        mem_obj.ref_count_down()
+                    self._release_prefetch_result([subsequent_tier])
+                    subsequent_tier.clear()
                 break
+
+        self.tier_queue.finish(lookup_id)
+        aborted = self._consume_tier_abort(lookup_id, epoch)
+        owned = self.event_manager.publish_or_take_abandoned(
+            EventType.LOADING, lookup_id, task, force_take=aborted
+        )
+        if owned:
+            self._release_prefetch_result(res)
+            if self._split_metadata_lookup_enabled():
+                self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
+            else:
+                self.async_lookup_server.send_response_to_scheduler(
+                    lookup_id, 0, epoch=epoch
+                )
+            return
 
         retrieved_length = cum_chunk_lengths_total[total_retrieved_chunks]
         logger.info(
