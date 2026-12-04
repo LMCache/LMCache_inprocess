@@ -417,3 +417,9 @@ CPU pin=False 的批量 GET 遇到查询后键消失时返回之前的连续前�
 vLLM v0.33.0 的 `KVConnectorBase_V1.bind_kv_cache_manager` 会由调度器调用，并可绑定 block pool；`get_num_new_matched_tokens` 在逐请求调度时由 vLLM 调用。基于本地整合 HEAD 建立独立候选，先在该候选用公开 bind 接口向 LMCache 实现传递 KV cache manager，在逐请求 hook 内按现有限额、代次和抢占规则提交当前请求的 metadata lookup；用绑定的 block pool 判断 HBM 空闲。移除类级 schedule 修改及等待队列私有遍历，兼容缺少 bind hook 的旧版：空闲状态未知时保守等待已提交的查询并保留超时回退；不破坏非分层路径。测试真实 TierAdmission 与受控连接器：绑定/未绑定、重复查询、窗口限制、pending/ready/miss、抢占代次、多个连接器隔离及关闭，确认不修改 Scheduler 类；运行分层与资源归属回归、Ruff、编译构建并候选 main 提交。按请求 hook 能在 vLLM 实际调用时才发起查询，与原先整轮预先遍历等待队列的时机不同，需记录并验证性能和公平性；真实 vLLM/GPU、多进程及不同版本的绑定调用仍待验证，未验证前不移植到整合分支或推送。
 
 结果：候选位于 `.git/pr35-vllm-hook-candidate`，基于整合提交 `5a3a27d`，本地提交 `f2fad12`；类级补丁和生产代码中等待队列私有遍历已移除，按请求 hook 查询并接收公开块池绑定。真实 TierAdmission 配合受控 vLLM/设备替身的分层及资源回归 176 项通过，Ruff、Python 编译、源码包/wheel 构建和包检查通过。逐请求查询时机与批量扫描不同；真实 vLLM、MultiConnector、GPU、多进程、吞吐与公平性尚未验证，未移植至整合分支或推送。候选窗口被占满且工作端无法释放时仍可能等待。
+
+## 公开调度 hook 候选分进程通信验证计划
+
+使用独立 Python worker 进程、真实异步 lookup server/client 方法、ZMQ IPC 和 msgspec 消息，配合受控 worker 引擎和候选逐请求 hook，验证 pending→ready、epoch、重复查询及取消消息；安全退出进程和 socket。运行专项及关联回归、Ruff、编译构建并本地提交；真实 vLLM、实际存储与 GPU、性能和公平性另行验证。
+
+结果：实际异步 server 在独立 worker 中接收真实 ZMQ/msgpack 查询与取消，调度侧用实际 client 的提交和聚合方法验证相同 epoch、pending→ready 和重复 hook 只发送一次，worker 正常退出。worker 引擎与 token database 为替身，client 通过 `__new__` 手动配置并驱动聚合；关联回归 177 项通过，Ruff、Python 编译、源码包/wheel 和包检查通过。真实 vLLM、实际存储、GPU、负载性能和公平性仍未验证。
