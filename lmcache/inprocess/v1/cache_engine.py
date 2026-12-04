@@ -52,6 +52,7 @@ from lmcache.inprocess.v1.memory_allocators.cu_file_memory_allocator import (
     CuFileMemoryAllocator,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
+from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.system_detection import NUMADetector, NUMAMapping
 from lmcache.inprocess.v1.token_database import (
@@ -115,6 +116,28 @@ class LMCacheEngine:
         broadcast_object_fn: Callable[[Any, int], Any],
     ):
         logger.info("Creating LMCacheEngine with config: %s", config)
+        extra_config = config.extra_config or {}
+        repeat_retrieval = extra_config.get("experimental_repeat_retrieval", False)
+        if not isinstance(repeat_retrieval, bool):
+            raise ValueError("experimental_repeat_retrieval must be a boolean")
+        if repeat_retrieval and (
+            not config.enable_async_loading
+            or not config.local_cpu
+            or config.use_layerwise
+            or config.enable_blending
+            or config.enable_pd
+            or config.enable_p2p
+            or config.local_disk
+            or config.remote_url
+            or config.storage_plugins
+            or config.remote_storage_plugins
+            or extra_config.get("enable_nixl_storage", False)
+        ):
+            raise ValueError(
+                "experimental_repeat_retrieval requires asynchronous local CPU "
+                "storage without other backends, layerwise, or blending"
+            )
+        self._repeat_retrieval_leases = RetrievalLeases() if repeat_retrieval else None
         self.config = config
         self.metadata = metadata
         self.token_database = token_database

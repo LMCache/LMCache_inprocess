@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Literal, cast
 from unittest.mock import MagicMock, call
 import asyncio
+import copy
 import inspect
 import logging
 import threading
@@ -3043,3 +3044,106 @@ def test_repeatable_lease_same_key_across_tiers_keeps_each_owner(
     engine.lookup_unpin("A")
     assert [obj.get_ref_count() for obj in (first, second)] == [1, 1]
     assert [obj.metadata.pin_count for obj in (first, second)] == [1, 1]
+
+
+def test_configured_repeat_retrieval_uses_engine_constructor(cache_case, monkeypatch):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    assert isinstance(engine._repeat_retrieval_leases, RetrievalLeases)
+    engine.storage_manager = original.storage_manager
+    monkeypatch.setattr(engine.storage_manager, "close", MagicMock())
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    for _ in range(2):
+        assert engine.retrieve(cache_case.tokens, req_id="A").all()
+    assert cache_case.connector.batched_to_gpu.call_count == 2
+    _assert_counts(cache_case.memory_objs, [1, 1, 1], refs=2)
+    engine.lookup_unpin("A")
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    engine.close()
+    engine.storage_manager.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("enable_async_loading", False),
+        ("local_cpu", False),
+        ("use_layerwise", True),
+        ("enable_blending", True),
+        ("enable_pd", True),
+        ("enable_p2p", True),
+        ("local_disk", "file:///tmp/test"),
+        ("remote_url", "redis://localhost"),
+        ("storage_plugins", ["plugin"]),
+        ("remote_storage_plugins", ["plugin"]),
+    ],
+)
+def test_repeat_retrieval_rejects_unvalidated_modes(cache_case, field, value):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    setattr(config, field, value)
+    with pytest.raises(ValueError, match="experimental_repeat_retrieval"):
+        LMCacheEngine(
+            config,
+            original.metadata,
+            original.token_database,
+            cache_case.connector,
+            MagicMock(),
+            MagicMock(),
+        )
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_repeat_retrieval_rejects_nonboolean_config(cache_case, value):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.extra_config = {"experimental_repeat_retrieval": value}
+    with pytest.raises(ValueError, match="must be a boolean"):
+        LMCacheEngine(
+            config,
+            original.metadata,
+            original.token_database,
+            cache_case.connector,
+            MagicMock(),
+            MagicMock(),
+        )
+
+
+def test_repeat_retrieval_remains_disabled_by_default(cache_case):
+    assert cache_case.engine._repeat_retrieval_leases is None
+
+
+def test_repeat_retrieval_rejects_nixl_storage(cache_case):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.extra_config = {
+        "experimental_repeat_retrieval": True,
+        "enable_nixl_storage": True,
+    }
+    with pytest.raises(ValueError, match="experimental_repeat_retrieval"):
+        LMCacheEngine(
+            config,
+            original.metadata,
+            original.token_database,
+            cache_case.connector,
+            MagicMock(),
+            MagicMock(),
+        )

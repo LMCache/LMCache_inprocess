@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental ownership for repeatable reads; not wired into the engine."""
+"""Experimental ownership for repeatable reads, disabled by default."""
 
 from contextlib import contextmanager
 from threading import Condition, RLock, get_ident
@@ -153,9 +153,9 @@ class RetrievalLeases:
                 token[0] = True
             self._condition.notify_all()
             if not self._condition.wait_for(
-                lambda: not self._readers
-                and not self._pending
-                and not self._background,
+                lambda: (
+                    not self._readers and not self._pending and not self._background
+                ),
                 timeout=timeout,
             ):
                 raise TimeoutError("Timed out waiting for retrieval work to finish")
