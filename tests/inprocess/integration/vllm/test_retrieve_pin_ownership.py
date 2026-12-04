@@ -3678,3 +3678,134 @@ def test_unvalidated_backends_do_not_auto_enable_repeat(cache_case, field, value
     from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
 
     assert validate_repeat_retrieval_config(config) is False
+
+
+@pytest.mark.parametrize("hits", [1, 2])
+def test_p2p_real_get_objects_are_repeatable_under_controlled_peer(cache_case, hits):
+    import msgspec
+
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        BatchedLookupAndGetRetMsg,
+        P2PBackend,
+    )
+
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine.remove_after_retrieve = False
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    keys = cache_case.keys[:2]
+    objects = [
+        create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1])) for _ in keys
+    ]
+    backend = P2PBackend.__new__(P2PBackend)
+    backend.lookup_id_to_peer_mapping = {"A": ("peer", "location")}
+    backend.config = SimpleNamespace(save_unfull_chunk=False)
+    backend.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
+    backend.dtypes = [torch.bfloat16]
+    backend.fmt = MemoryFormat.KV_T2D
+    backend.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    backend.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objs: list(range(len(objs)))
+    )
+    backend.peer_init_url = "local"
+    backend.max_retry_count = 1
+
+    class Socket:
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            return msgspec.msgpack.encode(
+                BatchedLookupAndGetRetMsg(num_hit_chunks=hits)
+            )
+
+    async def load():
+        backend.target_peer_info_mapping = {
+            "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+        }
+        return await backend.batched_get_non_blocking(
+            "A", keys, {"cum_chunk_lengths": [0, CHUNK_SIZE, 2 * CHUNK_SIZE]}
+        )
+
+    try:
+        prefetched = asyncio.run(load())
+        assert prefetched == objects[:hits]
+        assert [obj.get_ref_count() for obj in objects] == [1] * hits + [0] * (2 - hits)
+        assert [obj.metadata.pin_count for obj in objects] == [1] * hits + [0] * (
+            2 - hits
+        )
+        _complete_prefetch(engine, list(zip(keys[:hits], prefetched, strict=True)))
+        tokens = cache_case.tokens[: 2 * CHUNK_SIZE]
+        cache_case.connector.batched_to_gpu.reset_mock()
+        first = engine.retrieve(tokens, req_id="A")
+        second = engine.retrieve(tokens, req_id="A")
+        assert torch.equal(first, second)
+        assert int(first.sum()) == hits * CHUNK_SIZE
+        assert cache_case.connector.batched_to_gpu.call_count == 2
+        for transfer in cache_case.connector.batched_to_gpu.call_args_list:
+            assert transfer.args[0] == objects[:hits]
+        engine.lookup_unpin("A")
+        assert [obj.get_ref_count() for obj in objects] == [0, 0]
+        assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("failure", ["socket", "remote"])
+def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
+    import msgspec
+
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        P2PBackend,
+        P2PErrorCode,
+        P2PErrorMsg,
+    )
+
+    objects = [create_test_memory_obj() for _ in range(2)]
+    backend = P2PBackend.__new__(P2PBackend)
+    backend.lookup_id_to_peer_mapping = {"A": ("peer", "location")}
+    backend.config = SimpleNamespace(save_unfull_chunk=False)
+    backend.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
+    backend.dtypes = [torch.bfloat16]
+    backend.fmt = MemoryFormat.KV_T2D
+    backend.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    backend.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objs: list(range(len(objs)))
+    )
+    backend.peer_init_url = "local"
+    backend.max_retry_count = 1
+
+    class Socket:
+        async def send(self, _message):
+            if failure == "socket":
+                raise RuntimeError("injected send failure")
+
+        async def recv(self):
+            return msgspec.msgpack.encode(
+                P2PErrorMsg(error_code=P2PErrorCode.P2P_SERVER_ERROR)
+            )
+
+    async def load():
+        backend.target_peer_info_mapping = {
+            "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+        }
+        return await backend.batched_get_non_blocking(
+            "A",
+            cache_case.keys[:2],
+            {"cum_chunk_lengths": [0, CHUNK_SIZE, 2 * CHUNK_SIZE]},
+        )
+
+    try:
+        assert asyncio.run(load()) == []
+        assert [obj.get_ref_count() for obj in objects] == [0, 0]
+        assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()

@@ -125,7 +125,8 @@ with optional local disk. Set `extra_config.experimental_repeat_retrieval` to
 Boolean `false` to retain single-use behavior. Layerwise, blending, PD, P2P,
 remote, NIXL and plugin storage do not auto-enable repeated retrieval; explicitly
 enabling it in those configurations is rejected. Those configurations still
-need repeated-retrieval support and verification.
+need repeated-retrieval support and verification. Controlled P2P get tests
+cover object ownership and repeat reads, without real network or DMA.
 
 The scheduler integration uses connector hooks instead of a class-level scheduler
 patch. Host-memory return now uses a public storage-manager notification. CPU
