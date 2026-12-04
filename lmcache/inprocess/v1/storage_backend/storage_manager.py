@@ -35,6 +35,7 @@ from lmcache.inprocess.v1.storage_backend.abstract_backend import (
     StorageBackendInterface,
 )
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskBackend
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.utils import start_loop_in_thread_with_exceptions
@@ -653,6 +654,42 @@ class StorageManager:
         )
         self.async_lookup_server.send_response_to_scheduler(lookup_id, retrieved_length)
 
+    def _schedule_disk_prefetch(self, backend, lookup_id, keys, spec, chunks, leases):
+        if self.async_serializer is None:
+            backend.release_lookup_pin_lease(leases)
+            raise RuntimeError("Async serializer is not initialized")
+        source = backend.batched_get_non_blocking(lookup_id, keys, spec)
+        started = False
+
+        async def run():
+            nonlocal started
+            started = True
+            return await source
+
+        wrapped = run()
+        serialized = None
+        try:
+            serialized = self.async_serializer.run(wrapped, chunks)
+            task = asyncio.create_task(serialized)
+        except BaseException:
+            wrapped.close()
+            source.close()
+            if serialized is not None and serialized is not wrapped:
+                close = getattr(serialized, "close", None)
+                if callable(close):
+                    close()
+            backend.release_lookup_pin_lease(leases)
+            raise
+
+        def release_if_unstarted(_future):
+            if not started:
+                wrapped.close()
+                source.close()
+                backend.release_lookup_pin_lease(leases)
+
+        task.add_done_callback(release_if_unstarted)
+        return task
+
     async def async_lookup_and_prefetch(
         self,
         lookup_id: str,
@@ -731,9 +768,16 @@ class StorageManager:
         for backend_name, backend in self.get_active_storage_backends(
             search_range=search_range
         ):
-            num_hit_keys_raw = await backend.batched_async_contains(
-                lookup_id, keys, pin
-            )
+            lookup_lease = None
+            if pin and isinstance(backend, LocalDiskBackend):
+                (
+                    num_hit_keys_raw,
+                    lookup_lease,
+                ) = await backend.batched_async_contains_with_pin_lease(lookup_id, keys)
+            else:
+                num_hit_keys_raw = await backend.batched_async_contains(
+                    lookup_id, keys, pin
+                )
             # Round down to a whole-chunk boundary. If a backend has only
             # some of a chunk's per-layer keys (e.g., partial eviction),
             # we treat the chunk as a miss to keep the chunk-level
@@ -746,8 +790,12 @@ class StorageManager:
             # dropped from backend_keys and never retrieved, so release those
             # pins here to avoid leaking refcount budget.
             if pin and num_hit_keys < num_hit_keys_raw:
-                for k in keys[num_hit_keys:num_hit_keys_raw]:
-                    backend.unpin(k)
+                if lookup_lease is not None:
+                    backend.release_lookup_pin_lease(lookup_lease[num_hit_keys:])
+                    lookup_lease = lookup_lease[:num_hit_keys]
+                else:
+                    for k in keys[num_hit_keys:num_hit_keys_raw]:
+                        backend.unpin(k)
 
             if num_hit_chunks == 0:
                 continue
@@ -758,20 +806,22 @@ class StorageManager:
             backend_keys = keys[:num_hit_keys]
             loading_task_keys.append(backend_keys)
 
-            assert self.async_serializer is not None, (
-                "Async serializer must be initialized via post_init before using "
-                "async_lookup_and_prefetch."
-            )
-            # num_hit_chunks is only used for the multi serializer
-            get_coro = self.async_serializer.run(
-                backend.batched_get_non_blocking(
-                    lookup_id,
-                    backend_keys,
-                    {"cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1]},
-                ),
-                num_hit_chunks,
-            )
-            loading_task = asyncio.create_task(get_coro)
+            spec = {"cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1]}
+            if lookup_lease is not None:
+                spec["lookup_pin_lease"] = lookup_lease
+                loading_task = self._schedule_disk_prefetch(
+                    backend, lookup_id, backend_keys, spec, num_hit_chunks, lookup_lease
+                )
+            else:
+                assert self.async_serializer is not None, (
+                    "Async serializer must be initialized via post_init before using "
+                    "async_lookup_and_prefetch."
+                )
+                get_coro = self.async_serializer.run(
+                    backend.batched_get_non_blocking(lookup_id, backend_keys, spec),
+                    num_hit_chunks,
+                )
+                loading_task = asyncio.create_task(get_coro)
             loading_task.add_done_callback(
                 functools.partial(
                     self.prefetch_single_done_callback,

@@ -10,11 +10,12 @@ The candidate has not been pushed or submitted as a PR.
 Read-time missing files, short reads and metadata replacement now also return
 only the completed prefix while releasing failed and later staging objects.
 Background prefetch now retains its buffers after caller cancellation and
-rolls back a failure before the read starts. Seventeen targeted cases and 103
-isolated WSL storage tests passed; the disk suite emitted 23 asyncio worker
+rolls back a failure before the read starts. Legacy asynchronous disk lookup
+uses metadata-bound pin leases. Twenty-three targeted cases and 109 isolated
+WSL storage tests passed; the disk suite emitted 23 asyncio worker
 teardown warnings. Ruff, Python compilation, source/wheel builds and package
-checks passed. Whole-loop shutdown and lookup-pin ownership remain outside
-this candidate.
+checks passed. Whole-loop shutdown and synchronous lookup-pin ownership remain
+outside this candidate.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
 the main [LMCache](https://github.com/LMCache/LMCache) distribution. It keeps the

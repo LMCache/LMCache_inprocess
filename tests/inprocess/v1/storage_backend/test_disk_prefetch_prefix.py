@@ -33,6 +33,7 @@ def _backend(metas, allocations):
     backend.disk_lock = threading.Lock()
     backend.dict = metas
     backend.cache_policy = MagicMock()
+    backend.keys_in_request = []
     backend.local_cpu_backend = SimpleNamespace(
         allocate=MagicMock(side_effect=allocations)
     )

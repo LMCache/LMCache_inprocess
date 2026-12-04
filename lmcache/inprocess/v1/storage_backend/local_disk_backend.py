@@ -2,6 +2,7 @@
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 import asyncio
 import os
@@ -42,6 +43,12 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULT_THREAD_COUNT = 4
+
+
+@dataclass
+class DiskLookupPinLease:
+    metadata: DiskCacheMetadata
+    active: bool = True
 
 
 # TODO(Jiayi): handle cases where cache is repetitvely prefetched.
@@ -603,7 +610,20 @@ class LocalDiskBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
-        task = asyncio.create_task(self._prepare_and_read(lookup_id, keys))
+        leases = (
+            transfer_spec.get("lookup_pin_lease")
+            if isinstance(transfer_spec, dict)
+            else None
+        )
+
+        async def owned_read():
+            try:
+                return await self._prepare_and_read(lookup_id, keys, leases)
+            finally:
+                if leases is not None:
+                    self.release_lookup_pin_lease(leases)
+
+        task = asyncio.create_task(owned_read())
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -626,7 +646,10 @@ class LocalDiskBackend(StorageBackendInterface):
             raise
 
     async def _prepare_and_read(
-        self, lookup_id: str, keys: list[CacheEngineKey]
+        self,
+        lookup_id: str,
+        keys: list[CacheEngineKey],
+        leases: Optional[list[DiskLookupPinLease]] = None,
     ) -> list[MemoryObj]:
         mem_objs: list[MemoryObj] = []
         paths: list[str] = []
@@ -638,10 +661,16 @@ class LocalDiskBackend(StorageBackendInterface):
             "lookup_id: %s; Prefetching %s keys from disk.", lookup_id, len(keys)
         )
         try:
-            for key in keys:
+            for index, key in enumerate(keys):
                 with self.disk_lock:
                     meta = self.dict.get(key)
-                    if meta is None:
+                    if meta is None or (
+                        leases is not None
+                        and (
+                            not leases[index].active
+                            or leases[index].metadata is not meta
+                        )
+                    ):
                         logger.warning("Key %s disappeared before prefetch", key)
                         break
                     path, dtype, shape, fmt = (
@@ -731,6 +760,41 @@ class LocalDiskBackend(StorageBackendInterface):
                     self.keys_in_request.append(key)
                 num_hit_counts += 1
         return num_hit_counts
+
+    async def batched_async_contains_with_pin_lease(
+        self, lookup_id: str, keys: list[CacheEngineKey]
+    ) -> tuple[int, list[DiskLookupPinLease]]:
+        del lookup_id
+        leases = []
+        with self.disk_lock:
+            initial_length = len(self.keys_in_request)
+            try:
+                for key in keys:
+                    meta = self.dict.get(key)
+                    if meta is None:
+                        break
+                    meta.pin()
+                    leases.append(DiskLookupPinLease(meta))
+                    self.keys_in_request.append(key)
+            except BaseException:
+                del self.keys_in_request[initial_length:]
+                for lease in leases:
+                    lease.metadata.unpin()
+                    lease.active = False
+                raise
+        return len(leases), leases
+
+    def release_lookup_pin_lease(self, leases: list[DiskLookupPinLease]) -> None:
+        with self.disk_lock:
+            for lease in leases:
+                if lease.active:
+                    try:
+                        lease.metadata.unpin()
+                        lease.active = False
+                    except Exception:
+                        logger.warning(
+                            "Failed to release disk lookup pin", exc_info=True
+                        )
 
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
