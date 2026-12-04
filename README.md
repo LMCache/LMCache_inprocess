@@ -25,7 +25,9 @@ rejects layerwise, blending, PD, P2P, disk, remote, NIXL and plugin storage.
 The engine creates the lease at initialization and retires it at request cleanup
 or close; the vLLM integration passes the lookup epoch at cleanup. Actual vLLM
 and GPU operation have not been validated, so this is not ready for production.
-Event claims and cleanup use one lock.
+Event claims and cleanup use one lock. A local test runs legacy CPU lookup
+and prefetch on a separate event-loop thread before two reads and cleanup;
+the storage manager is partially constructed and the GPU and response are mocked.
 The lease-enabled path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
 A controlled two-tier test also covers one key backed by two CPU objects,

@@ -220,3 +220,9 @@ PD receiver 使用 `remove_after_retrieve`，其清理路径与普通读取的�
 邮件要求同一请求在没有推进状态的配套调用之间重复 retrieve，现有租约仅由测试赋值，实际引擎无法启用。增加 extra_config 的布尔开关 `experimental_repeat_retrieval`，默认关闭；实际引擎构造时校验，开启后创建 RetrievalLeases，不再依靠测试赋值。暂限定异步、普通非逐层/非 blending、非 PD/P2P、仅本地 CPU 的配置，拒绝磁盘、远程、NIXL 和存储插件等尚未验证的组合，避免静默提供未经验证的行为；开关不是功能已完整或建议生产使用的声明。用真实 LMCacheEngine 构造、真实 CPU 对象及受控 GPU 接口完成查询结果登记、连续两次 retrieve、正常请求 cleanup 和 close；测试默认关闭、非法类型及不支持组合，运行关联回归、编译构建，更新 README 并本地提交。实际 vLLM/GPU、其他后端、真实调度与生产默认启用仍待完成。
 
 结果：实际引擎初始化接受布尔实验开关并创建租约，默认关闭；受控 CPU-only 配置连续两次读取、请求清理和关闭通过，非法值及异步/后端兼容条件拒绝测试通过。关联回归 192 项、Ruff、Python 编译、源码包/wheel 构建及包检查通过。启用仅限实验本地 CPU 配置，GPU 接口仍为替身；真实 vLLM/GPU、跨后端、PD、多进程和生产默认启用尚未完成。
+
+## 实验配置的真实 CPU 异步查询链计划
+
+先前引擎配置测试人工放入完成事件，不能证明新配置与查询、预取、回调连通。以真实构造的实验配置引擎、实际 StorageManager 查询/聚合方法、LocalCPUBackend 和独立事件循环线程执行旧协议 lookup/prefetch，等待真实完成事件后连续两次 retrieve，并通过 lookup_unpin 和 close 核对 pin、引用及后台状态。仅 GPU 复制和服务端发送使用替身；不声称真实 vLLM/GPU、完整 StorageManager 初始化或多进程。运行关联回归、Ruff、编译构建并本地提交；分层查询实际链另行覆盖。
+
+结果：真实配置引擎通过 StorageManager 的实际旧协议 CPU lookup/prefetch 和独立事件循环产生完成事件及一次正确长度响应；连续两次读取后正常 unpin 和 close，真实 CPU 对象 pin/引用恢复。关联回归 193 项通过；StorageManager 部分构造，GPU、服务端响应及关闭为替身，真实 vLLM/GPU、多进程及分层链仍待验证。
