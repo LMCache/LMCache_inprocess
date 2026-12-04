@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
+    LMCacheConnectorMetadata,
+    LMCacheConnectorV1Impl,
+    SaveSpec,
+)
+from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+
+
+@pytest.mark.parametrize("mode", ["no_api", "no_hot", "single_pool", "disabled"])
+def test_admission_unavailable_returns_unknown(mode):
+    backend = object.__new__(LocalCPUBackend)
+    backend.use_hot = mode != "no_hot"
+    backend._split_pools = mode != "single_pool"
+    backend.ensure_free_chunks = MagicMock(return_value=1)
+    if mode == "no_api":
+        backend = object()
+    engine = SimpleNamespace(
+        storage_manager=SimpleNamespace(allocator_backend=backend),
+        config=SimpleNamespace(
+            split_metadata_lookup=mode != "disabled", enable_async_loading=True
+        ),
+    )
+    assert LMCacheEngine.pre_evict_for_save(engine, 1, 4, 4) is None
+
+
+@pytest.mark.parametrize("capacity", [None, 0, 2])
+def test_engine_preserves_actual_or_unknown_capacity(capacity):
+    backend = SimpleNamespace(
+        supports_store_admission=lambda: True,
+        ensure_free_chunks=MagicMock(return_value=capacity),
+    )
+    engine = SimpleNamespace(
+        storage_manager=SimpleNamespace(allocator_backend=backend),
+        config=SimpleNamespace(split_metadata_lookup=True, enable_async_loading=True),
+    )
+    assert LMCacheEngine.pre_evict_for_save(engine, 2, 8, 4) == capacity
+    backend.ensure_free_chunks.assert_called_once_with(2, need_bytes=8, span_bytes=4)
+
+
+@pytest.mark.parametrize("capacity", [None, 0, 1])
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_adapter_store_falls_back_only_when_capacity_unknown(capacity, layerwise):
+    req = SimpleNamespace(
+        req_id="A", token_ids=[1, 2, 3, 4],
+        slot_mapping=torch.arange(4),
+        save_spec=SaveSpec(skip_leading_tokens=0, can_save=True),
+        is_last_prefill=True, disagg_spec=None, request_configs=None,
+    )
+    meta = LMCacheConnectorMetadata(requests=[req])
+    engine = SimpleNamespace(
+        lookup_unpin=MagicMock(), store=MagicMock(),
+        store_layer=MagicMock(side_effect=lambda *args, **kwargs: iter([None])),
+        pre_evict_for_save=MagicMock(return_value=capacity),
+    )
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._parent = SimpleNamespace(
+        _connector_metadata=meta, _get_connector_metadata=lambda: meta
+    )
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector.kv_role = "kv_both"
+    connector.use_layerwise = layerwise
+    connector.enable_blending = False
+    connector.config = SimpleNamespace(pd_bidirectional=False)
+    connector.num_layers = 1
+    connector._lmcache_chunk_size = 4
+    connector.device = "cpu"
+    connector.kv_caches = {"layer0": torch.zeros(1)}
+    connector._layerwise_save_storers = {}
+    if layerwise:
+        connector.save_kv_layer("layer0", torch.zeros(1), None)
+        store = engine.store_layer
+    else:
+        connector.wait_for_save()
+        store = engine.store
+    if capacity == 0:
+        store.assert_not_called()
+    else:
+        store.assert_called_once()
+        assert store.call_args.kwargs["drop_on_alloc_miss"] is (capacity is not None)

@@ -1084,32 +1084,29 @@ class LMCacheConnectorV1Impl:
         requests: list[ReqMeta],
         *,
         layerwise: bool,
-    ) -> int:
+    ) -> Optional[int]:
         """Evict what fits, and return how many aligned slots are free afterwards.
 
-        The caller skips a request that still does not fit. Zero means the
-        free list could not be seen, or nothing is free.
+        None means admission is unavailable; zero means no slots are free.
         """
         engine = self.lmcache_engine
         if engine is None:
-            return 0
+            return None
         pre_evict = getattr(engine, "pre_evict_for_save", None)
         if not callable(pre_evict):
-            return 0
+            return None
         savable = [
             self._savable_tokens_for_save(request, layerwise=layerwise)
             for request in requests
         ]
         num_chunks = chunks_for_save_batch(savable, self._lmcache_chunk_size)
-        if num_chunks <= 0:
-            return 0
         if layerwise:
             num_chunks *= max(int(self.num_layers), 1)
         slot_bytes = self._store_slot_bytes()
         # slot_bytes is one chunk. store() allocates one chunk at a time, so
         # holes add. The returned count is how many such allocations fit.
         need_bytes = num_chunks * slot_bytes if slot_bytes > 0 else 0
-        return int(pre_evict(num_chunks, need_bytes, slot_bytes))
+        return pre_evict(num_chunks, need_bytes, slot_bytes)
 
     def _store_slot_bytes(self) -> int:
         """Aligned bytes of one store chunk. Zero when the backend cannot say."""
@@ -1175,7 +1172,7 @@ class LMCacheConnectorV1Impl:
             self._layerwise_save_storers.get(request.req_id) is None
             for request in connector_metadata.requests
         )
-        free_slots = 0
+        free_slots = None
         if first_pass:
             for request in connector_metadata.requests:
                 self.lmcache_engine.lookup_unpin(request.req_id)
@@ -1195,7 +1192,7 @@ class LMCacheConnectorV1Impl:
                 if not first_pass:
                     continue
                 slots = self._aligned_slots_for_save(request, layerwise=True)
-                if slots <= 0 or slots > free_slots:
+                if free_slots is not None and (slots <= 0 or slots > free_slots):
                     if slots > free_slots:
                         logger.info(
                             "Dropping KV for request %s: need %d aligned slots, "
@@ -1205,7 +1202,8 @@ class LMCacheConnectorV1Impl:
                             free_slots,
                         )
                     continue
-                free_slots -= slots
+                if free_slots is not None:
+                    free_slots -= slots
                 token_ids = request.token_ids
                 assert isinstance(token_ids, list)
 
@@ -1253,7 +1251,7 @@ class LMCacheConnectorV1Impl:
                     offset=skip_leading_tokens,
                     sync=is_first,
                     req_id=request.req_id,
-                    drop_on_alloc_miss=True,
+                    drop_on_alloc_miss=free_slots is not None,
                 )
                 self._layerwise_save_storers[request.req_id] = layerwise_storer
                 if is_first:
@@ -1366,12 +1364,12 @@ class LMCacheConnectorV1Impl:
             )
 
             slots = self._aligned_slots_for_save(request, layerwise=False)
-            if slots <= 0:
+            if free_slots is not None and slots <= 0:
                 continue
             # free_slots counts one-chunk allocations across holes. A hole
             # smaller than one chunk is zero. The whole request is skipped
             # when fewer than that many allocations fit.
-            if slots > free_slots:
+            if free_slots is not None and slots > free_slots:
                 logger.info(
                     "Dropping KV for request %s: need %d aligned slots, "
                     "%d free; skipping D2H",
@@ -1380,7 +1378,8 @@ class LMCacheConnectorV1Impl:
                     free_slots,
                 )
                 continue
-            free_slots -= slots
+            if free_slots is not None:
+                free_slots -= slots
 
             is_last_prefill = request.is_last_prefill
             if is_last_prefill:
@@ -1416,7 +1415,7 @@ class LMCacheConnectorV1Impl:
                 transfer_spec=request.disagg_spec,
                 request_configs=request.request_configs,
                 req_id=request.req_id,
-                drop_on_alloc_miss=True,
+                drop_on_alloc_miss=free_slots is not None,
             )
 
             # Probe decoder cache after store

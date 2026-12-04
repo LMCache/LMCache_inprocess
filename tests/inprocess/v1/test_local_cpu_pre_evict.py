@@ -458,8 +458,8 @@ def test_watermark_reclaim_admits_store_when_the_slots_fit():
         LMCStatsMonitor.DestroyInstance()
 
 
-def test_ensure_free_chunks_returns_zero_when_the_free_list_is_hidden():
-    """No free list means the caller treats the pool as full and skips D2H."""
+def test_ensure_free_chunks_returns_unknown_when_the_free_list_is_hidden():
+    """An unavailable free list must not be mistaken for an empty pool."""
     backend, allocator = _backend(2 * 1024 * 1024)
     try:
         _fill(backend)
@@ -469,7 +469,7 @@ def test_ensure_free_chunks_returns_zero_when_the_free_list_is_hidden():
             pass
 
         backend.memory_allocator = _BareAllocator()
-        assert backend.ensure_free_chunks(4) == 0
+        assert backend.ensure_free_chunks(4) is None
         assert len(backend.hot_cache) == before
     finally:
         allocator.close()

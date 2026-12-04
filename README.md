@@ -9,10 +9,20 @@ module layout. The tier, pre-eviction, local disk and storage regression
 suite passed 102 tests with vLLM and device interfaces stubbed. Ruff,
 Python compilation, source/wheel builds and package checks passed.
 
-This merge does not resolve the remaining review findings: store admission
-fallback, prefetch ownership, configuration and scheduling behavior still
-require fixes and verification. Real vLLM/GPU integration and performance
-are unverified. The merge is local and has not been pushed.
+This merge does not resolve the remaining review findings: prefetch ownership,
+configuration, scheduling, and backend-specific store behavior still require
+fixes and verification. Real vLLM/GPU integration and performance are
+unverified. The merge is local and has not been pushed.
+
+### Store admission fallback
+
+Normal and layerwise saves now fall back to normal allocation and eviction
+when store admission is disabled or capacity is unavailable. A measured zero
+capacity still prevents admission. CPU allocator, storage, tier and adapter
+regressions passed 115 tests with vLLM/device stubs; Ruff, Python compilation,
+source/wheel builds and package checks passed. Real PD, Maru, vLLM and GPU
+paths are not verified. The implicit 20 GiB pool split and other review
+findings remain open. This change is local and has not been pushed.
 
 ## 2026-11-21 LMCache dev 烟雾测试
 

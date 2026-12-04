@@ -383,7 +383,7 @@ class LMCacheEngine:
         num_chunks: int,
         need_bytes: int = 0,
         span_bytes: int = 0,
-    ) -> int:
+    ) -> Optional[int]:
         """Reclaim the store pool before this step's stores allocate.
 
         ``num_chunks`` is how many one-chunk allocations this step still needs.
@@ -394,12 +394,20 @@ class LMCacheEngine:
         KV off the GPU.
         """
         if self.storage_manager is None:
-            return 0
+            return None
+        if not (
+            getattr(self.config, "split_metadata_lookup", False)
+            and getattr(self.config, "enable_async_loading", False)
+        ):
+            return None
         backend = self.storage_manager.allocator_backend
+        supports = getattr(backend, "supports_store_admission", None)
+        if not callable(supports) or not supports():
+            return None
         ensure = getattr(backend, "ensure_free_chunks", None)
         if not callable(ensure):
-            return 0
-        return int(ensure(num_chunks, need_bytes=need_bytes, span_bytes=span_bytes))
+            return None
+        return ensure(num_chunks, need_bytes=need_bytes, span_bytes=span_bytes)
 
     @_lmcache_nvtx_annotate
     @torch.inference_mode()

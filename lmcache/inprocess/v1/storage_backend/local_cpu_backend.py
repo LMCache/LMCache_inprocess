@@ -1057,13 +1057,16 @@ class LocalCPUBackend(AllocatorBackendInterface):
         with lock:
             return aligned_free_slot_count(free_blocks, aligned_bytes)
 
+    def supports_store_admission(self) -> bool:
+        return self.use_hot and self._split_pools
+
     @_lmcache_nvtx_annotate
     def ensure_free_chunks(
         self,
         num_chunks: int,
         need_bytes: int = 0,
         span_bytes: int = 0,
-    ) -> int:
+    ) -> Optional[int]:
         """Reclaim the store pool until this step has enough chunk slots.
 
         ``span_bytes`` is one aligned chunk. ``store`` allocates one chunk at
@@ -1074,14 +1077,14 @@ class LocalCPUBackend(AllocatorBackendInterface):
         Victims are ``can_evict`` objects in the store pool only. Pinned
         objects and in-flight disk writes stay. Returns how many one-chunk
         allocations fit afterwards, which may be less than ``num_chunks``.
-        No sleep. A missing free list returns 0.
+        No sleep. An unavailable free list returns None.
         """
         del need_bytes
         if not self.use_hot:
-            return 0
+            return None
         aligned_bytes = self._aligned_slot_bytes()
         if aligned_bytes is None:
-            return 0
+            return None
         # One slot is one chunk. The caller's span is that size when known.
         slot_bytes = span_bytes if span_bytes > 0 else aligned_bytes
 
@@ -1091,7 +1094,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         while True:
             stats = self._pool_free_stats(store_pool, slot_bytes)
             if stats is None:
-                return 0
+                return None
             _free_bytes, _largest_slots, slot_count = stats
             if num_chunks <= 0 or slot_count >= num_chunks:
                 break
