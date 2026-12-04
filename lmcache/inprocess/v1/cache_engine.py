@@ -2117,6 +2117,7 @@ class LMCacheEngine:
             logger.info("storage_manager closed successfully")
         except Exception as e:
             logger.error("Error closing storage_manager: %s", e)
+            raise
 
         logger.info("LMCacheEngine closed.")
 

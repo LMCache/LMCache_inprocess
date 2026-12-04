@@ -117,3 +117,22 @@ def test_pending_gauge_tracks_retry_and_metric_failure():
     queue.add([("next", next_obj, next_owner)])
     next_owner.release.assert_called_once_with()
     next_obj.ref_count_down.assert_called_once_with()
+
+
+def test_engine_propagates_storage_close_failure_after_precheck():
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine._reclaim_failed_transfers = MagicMock(return_value=True)
+    engine.hidden_state_store = None
+    engine.lmcache_worker = None
+    storage = SimpleNamespace(
+        retry_prefetch_releases=MagicMock(return_value=True),
+        close=MagicMock(side_effect=[RuntimeError("failed prefetch releases"), None]),
+    )
+    engine.storage_manager = storage
+    with pytest.raises(RuntimeError, match="failed prefetch releases"):
+        engine.close()
+    engine.close()
+    assert storage.close.call_count == 2
