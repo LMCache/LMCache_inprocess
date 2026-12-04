@@ -335,3 +335,68 @@ def test_close_waits_for_legacy_background_read_and_completion_callback():
         backend.close.assert_called_once_with()
 
     asyncio.run(run())
+
+
+def test_cancelled_aggregate_keeps_backend_open_until_child_reclaimed():
+    import asyncio
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+
+    class Backend:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.gate = asyncio.Event()
+            self.close = MagicMock()
+            self.obj = MagicMock(is_pinned=True)
+
+        async def batched_async_contains(self, *_args):
+            return 1
+
+        async def batched_get_non_blocking(self, *_args):
+            self.started.set()
+            await self.gate.wait()
+            return [self.obj]
+
+    async def run():
+        backend = Backend()
+        manager = _manager(False, backend)
+        manager._prefetch_lifecycle_lock = threading.Lock()
+        manager._prefetch_inflight = 0
+        manager._prefetch_closing = False
+        manager.storage_backends = {"backend": backend}
+        manager.event_manager = EventManager()
+        manager.async_serializer = SimpleNamespace(run=lambda coro, _n: coro)
+        manager.thread = MagicMock()
+        manager.thread.is_alive.return_value = False
+        await manager.async_lookup_and_prefetch("r", ["key"], [0, 4], pin=True)
+        await asyncio.wait_for(backend.started.wait(), 3)
+        future = manager.event_manager.events[EventType.LOADING][EventStatus.ONGOING][
+            "r"
+        ]
+        future.cancel()
+        for _ in range(100):
+            if (
+                manager.event_manager.get_event_status(EventType.LOADING, "r")
+                == EventStatus.NOT_FOUND
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert (
+            manager.event_manager.get_event_status(EventType.LOADING, "r")
+            == EventStatus.NOT_FOUND
+        )
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            manager.close()
+        backend.close.assert_not_called()
+        backend.gate.set()
+        for _ in range(100):
+            if not manager._prefetch_inflight:
+                break
+            await asyncio.sleep(0.01)
+        assert not manager._prefetch_inflight
+        backend.obj.unpin.assert_called_once_with()
+        backend.obj.ref_count_down.assert_called_once_with()
+        manager.close()
+        backend.close.assert_called_once_with()
+
+    asyncio.run(run())

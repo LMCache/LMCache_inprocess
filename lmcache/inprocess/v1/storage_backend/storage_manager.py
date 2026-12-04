@@ -40,7 +40,6 @@ from lmcache.inprocess.v1.event_manager import (
     PrefetchEntry,
     PrefetchReleaseQueue,
     prefetch_entry_owner,
-    release_prefetch_pin,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend import CreateStorageBackends, is_cuda_worker
@@ -919,27 +918,39 @@ class StorageManager:
             if not future.cancelled() and future.exception() is None:
                 return
 
-            def reclaim(done, keys):
+            def reclaim(done, keys, retained):
                 try:
-                    result = done.result()
-                except (Exception, asyncio.CancelledError):
-                    return
-                if result is not None:
-                    owners = getattr(done, "lmcache_pin_owners", None)
-                    pairs = (
-                        list(zip(keys, result, strict=False))
-                        if owners is None
-                        else [
-                            PrefetchEntry(key, obj, owner)
-                            for key, obj, owner in zip(
-                                keys, result, owners, strict=False
-                            )
-                        ]
-                    )
-                    self._release_prefetch_result([pairs], future)
+                    try:
+                        result = done.result()
+                    except (Exception, asyncio.CancelledError):
+                        return
+                    if result is not None:
+                        owners = getattr(done, "lmcache_pin_owners", None)
+                        pairs = (
+                            list(zip(keys, result, strict=False))
+                            if owners is None
+                            else [
+                                PrefetchEntry(key, obj, owner)
+                                for key, obj, owner in zip(
+                                    keys, result, owners, strict=False
+                                )
+                            ]
+                        )
+                        self._release_prefetch_result([pairs], future)
+                finally:
+                    if retained:
+                        self.finish_prefetch_query()
 
             for task, keys in zip(loading_tasks, loading_task_keys, strict=True):
-                task.add_done_callback(functools.partial(reclaim, keys=keys))
+                retained = self.retain_prefetch_continuation() is True
+                try:
+                    task.add_done_callback(
+                        functools.partial(reclaim, keys=keys, retained=retained)
+                    )
+                except BaseException:
+                    if retained:
+                        self.finish_prefetch_query()
+                    raise
 
         aggregate.add_done_callback(reclaim_if_failed)
         return aggregate
@@ -1364,35 +1375,42 @@ class StorageManager:
                     self._consume_tier_abort(lookup_id, epoch)
             else:
 
-                def release_unclaimed(done: asyncio.Future, tier_keys: list) -> None:
+                def release_unclaimed(
+                    done: asyncio.Future, tier_keys: list, retained: bool
+                ) -> None:
                     try:
-                        objects = done.result()
-                    except (Exception, asyncio.CancelledError):
-                        return
-                    if objects is None:
-                        return
-                    for key, obj in zip(tier_keys, objects, strict=False):
-                        if obj is None:
-                            continue
                         try:
-                            release_prefetch_pin(cpu_pin_ownership.get(key, True), obj)
-                        except Exception:
-                            logger.warning(
-                                "Could not release prefetch pin", exc_info=True
-                            )
-                        try:
-                            obj.ref_count_down()
-                        except Exception:
-                            logger.warning(
-                                "Could not release prefetch reference", exc_info=True
-                            )
+                            objects = done.result()
+                        except (Exception, asyncio.CancelledError):
+                            return
+                        if objects is None:
+                            return
+                        entries = [
+                            PrefetchEntry(key, obj, cpu_pin_ownership.get(key, True))
+                            for key, obj in zip(tier_keys, objects, strict=False)
+                            if obj is not None
+                        ]
+                        self._release_prefetch_result([entries])
+                    finally:
+                        if retained:
+                            self.finish_prefetch_query()
 
                 for tier_keys, task in zip(
                     loading_task_keys, loading_tasks, strict=True
                 ):
-                    task.add_done_callback(
-                        functools.partial(release_unclaimed, tier_keys=tier_keys)
-                    )
+                    retained = self.retain_prefetch_continuation() is True
+                    try:
+                        task.add_done_callback(
+                            functools.partial(
+                                release_unclaimed,
+                                tier_keys=tier_keys,
+                                retained=retained,
+                            )
+                        )
+                    except BaseException:
+                        if retained:
+                            self.finish_prefetch_query()
+                        raise
             if continuation and not completion_installed and all_done is not None:
                 all_done.add_done_callback(lambda _: self.finish_prefetch_query())
             raise
