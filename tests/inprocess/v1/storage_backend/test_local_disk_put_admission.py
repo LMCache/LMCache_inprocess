@@ -341,6 +341,58 @@ def test_admit_notification_failure_keeps_completed_put(caplog) -> None:
     assert "disconnected" in caplog.text
 
 
+def test_close_waits_for_put_before_closing_sender() -> None:
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    backend.batched_msg_sender = MagicMock()
+    write_started = threading.Event()
+    finish_write = threading.Event()
+    closing = threading.Event()
+    sender_closed = threading.Event()
+    notifications = []
+    backend._read_thread_pool.shutdown.side_effect = lambda **kwargs: closing.set()
+    backend.batched_msg_sender.close.side_effect = sender_closed.set
+    backend.batched_msg_sender.add_kv_op.side_effect = lambda **kwargs: (
+        notifications.append(sender_closed.is_set())
+    )
+
+    def write_file(_buffer, _path):
+        write_started.set()
+        assert finish_write.wait(5)
+
+    backend.write_file = write_file  # type: ignore[method-assign]
+    key = _create_key(110)
+    obj = _save_memory_obj(4096)
+    closer = None
+    try:
+        backend.submit_put_task(key, obj)
+        assert write_started.wait(5)
+        closer = threading.Thread(target=backend.close)
+        closer.start()
+        assert closing.wait(5)
+        assert not sender_closed.is_set()
+        finish_write.set()
+        closer.join(timeout=5)
+        assert not closer.is_alive()
+        assert notifications == [False]
+        assert sender_closed.is_set()
+        assert key not in worker.put_tasks
+        obj.ref_count_down.assert_called_once_with()
+    finally:
+        finish_write.set()
+        if closer is not None:
+            closer.join(timeout=5)
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
 def test_four_puts_overlap_inside_write_file() -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)

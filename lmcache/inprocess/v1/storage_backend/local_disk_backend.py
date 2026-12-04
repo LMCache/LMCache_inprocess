@@ -1080,7 +1080,7 @@ class LocalDiskBackend(StorageBackendInterface):
         return self.local_cpu_backend
 
     def close(self) -> None:
-        if self.batched_msg_sender is not None:
-            self.batched_msg_sender.close()
         self._read_thread_pool.shutdown(wait=True)
         self.disk_worker.close()
+        if self.batched_msg_sender is not None:
+            self.batched_msg_sender.close()
