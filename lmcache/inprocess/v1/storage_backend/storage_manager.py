@@ -998,7 +998,9 @@ class StorageManager:
         finally:
             if split:
                 with self._tier_state_lock:
-                    self._tier_open.discard(lookup_id)
+                    if self._tier_epoch_inflight.get(lookup_id) == epoch:
+                        self._tier_epoch_inflight.pop(lookup_id, None)
+                        self._tier_open.discard(lookup_id)
 
     def _split_metadata_lookup_enabled(self) -> bool:
         cfg = getattr(self, "config", None)

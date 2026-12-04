@@ -159,6 +159,16 @@ Ruff, Python compilation, source/wheel builds and package checks passed. Old
 messages across process restarts, worker cancellation records and requests
 without finish callbacks remain unresolved. Local only; not pushed.
 
+### Worker lookup epoch lifetime
+
+On metadata lookup completion the worker now removes the in-flight epoch only
+if it still belongs to that attempt. Tests cover 1,000 hit and miss IDs and
+an older same-ID lookup finishing while a newer lookup remains active; related
+regressions passed 206 tests with vLLM/device stubs. Ruff, Python compilation,
+source/wheel builds and package checks passed. Concurrent generations can
+still race when publishing results; early cancellation records, process
+faults and real devices remain open. Local only; not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or
