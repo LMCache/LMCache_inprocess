@@ -603,6 +603,31 @@ class LocalDiskBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
+        task = asyncio.create_task(self._prepare_and_read(lookup_id, keys))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+
+            def reclaim(done):
+                try:
+                    objects = done.result()
+                except (Exception, asyncio.CancelledError):
+                    return
+                for obj in objects:
+                    try:
+                        obj.unpin()
+                        obj.ref_count_down()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release abandoned disk buffer", exc_info=True
+                        )
+
+            task.add_done_callback(reclaim)
+            raise
+
+    async def _prepare_and_read(
+        self, lookup_id: str, keys: list[CacheEngineKey]
+    ) -> list[MemoryObj]:
         mem_objs: list[MemoryObj] = []
         paths: list[str] = []
         prefix_keys: list[CacheEngineKey] = []
@@ -664,14 +689,31 @@ class LocalDiskBackend(StorageBackendInterface):
         if not mem_objs:
             return []
 
-        return await self.disk_worker.submit_task(
-            "prefetch",
-            self.batched_async_load_bytes_from_disk,
-            paths=paths,
-            keys=prefix_keys,
-            memory_objs=mem_objs,
-            pinned_metas=pinned_metas,
-        )
+        started = threading.Event()
+
+        def execute_read(**kwargs):
+            started.set()
+            return self.batched_async_load_bytes_from_disk(**kwargs)
+
+        try:
+            return await self.disk_worker.submit_task(
+                "prefetch",
+                execute_read,
+                paths=paths,
+                keys=prefix_keys,
+                memory_objs=mem_objs,
+                pinned_metas=pinned_metas,
+            )
+        except BaseException:
+            if not started.is_set():
+                with self.disk_lock:
+                    for meta in pinned_metas:
+                        meta.unpin()
+                for obj in pinned_buffers:
+                    obj.unpin()
+                for obj in mem_objs:
+                    obj.ref_count_down()
+            raise
 
     async def batched_async_contains(
         self,
