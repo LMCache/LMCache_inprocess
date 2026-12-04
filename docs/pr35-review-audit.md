@@ -66,3 +66,5 @@
 
 - Python 3.12、CPU 环境从已安装的 in-process wheel 运行 smoke：LMCache 0.5.9 wheel 6 项通过。
 - 上游 LMCache dev `b9e597f82779e147747735bd420951d601e51036` 使用 `NO_GPU_EXT=1` 编译安装后，smoke 6 项通过，controller 与 standalone 的 `--help` 通过。测试复用了本地依赖并使用 vLLM 替身，不能证明真实 GPU 推理或其他 Python 版本兼容。
+
+- 已在独立 Python 3.10.22 和 3.13.18 环境安装 CPU 版 PyTorch、LMCache 0.5.9 和 in-process wheel，仓库外 smoke 各 6 项通过，controller / standalone 帮助命令均通过；每个版本有 170 条 OpenTelemetry 弃用警告。此次使用 0.5.9 发行包，并非 CI 指定的 LMCache 源码提交，真实 GPU/vLLM 仍未验证。
