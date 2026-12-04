@@ -223,25 +223,61 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 epoch = self.tier_admission.generation(lookup_id)
                 self._tier_epoch[lookup_id] = epoch
 
-        hashes: list[int] = []
-        offsets = []
-        for start, end, hash_val in self.token_database.process_tokens(
-            token_ids, make_key=False
-        ):
-            hashes.append(hash_val)  # type: ignore[arg-type]
-            offsets.append(end - start)
+        attempted_send = False
+        try:
+            hashes: list[int] = []
+            offsets = []
+            for start, end, hash_val in self.token_database.process_tokens(
+                token_ids, make_key=False
+            ):
+                hashes.append(hash_val)  # type: ignore[arg-type]
+                offsets.append(end - start)
 
-        msg = LookupRequestMsg(
-            lookup_id=lookup_id,
-            hashes=hashes,
-            offsets=offsets,
-            request_configs=request_configs,
-            epoch=epoch,
-        )
-        msg_buf = msgspec.msgpack.encode(msg)
-        for i in range(self.world_size):
-            self.push_sockets[i].send(msg_buf, copy=False)
+            msg = LookupRequestMsg(
+                lookup_id=lookup_id,
+                hashes=hashes,
+                offsets=offsets,
+                request_configs=request_configs,
+                epoch=epoch,
+            )
+            msg_buf = msgspec.msgpack.encode(msg)
+            for i in range(self.world_size):
+                attempted_send = True
+                self.push_sockets[i].send(msg_buf, copy=False)
+        except Exception:
+            if self.tier_admission is not None:
+                with self.lock:
+                    if self._tier_epoch.get(lookup_id) == epoch:
+                        self.tier_admission.retire(lookup_id)
+                        self._tier_epoch.pop(lookup_id, None)
+                        self._tier_parts = {
+                            key: value
+                            for key, value in self._tier_parts.items()
+                            if key[0] != lookup_id
+                        }
+                if attempted_send:
+                    self._cleanup_partial_lookup(lookup_id, epoch)
+            raise
         return True
+
+    def _cleanup_partial_lookup(self, lookup_id: str, epoch: int) -> None:
+        """Best-effort cleanup when some workers may have received a lookup."""
+        try:
+            msg_buf = msgspec.msgpack.encode(
+                LookupCleanupMsg(lookup_id=lookup_id, epoch=epoch)
+            )
+        except Exception:
+            logger.warning("Failed to encode partial lookup cleanup", exc_info=True)
+            return
+        for rank in range(self.world_size):
+            try:
+                self.push_sockets[rank].send(msg_buf, flags=zmq.NOBLOCK, copy=False)
+            except Exception:
+                logger.warning(
+                    "Failed to send partial lookup cleanup to rank %s",
+                    rank,
+                    exc_info=True,
+                )
 
     # TODO(Jiayi): Consider batching here
     def lookup(

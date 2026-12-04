@@ -435,3 +435,9 @@ vLLM v0.33.0 的 `KVConnectorBase_V1.bind_kv_cache_manager` 会由调度器调�
 核查发现响应线程先在锁外读取 epoch，再持锁写 `_tier_parts`，可能与取消/清理交错，将旧代分片写入新代。将注册 epoch、验证响应、聚合分片、提交 admission 状态，以及 clear/retire/cancel 对 epoch 和分片的修改统一在客户端锁内；固定锁顺序为客户端锁先于 TierAdmission 锁，网络 cleanup 在释放锁之后发送。无对应登记的响应直接丢弃，旧代不得混入新代或复活；测试受控线程交错、两 worker 部分响应、取消/清理/重用、零代未登记、正常完整 ACK 和真实 IPC。整合分支与 hook 候选分别适配、运行相关回归、Ruff、编译构建、README 并各自本地提交。消息发送部分失败的回滚另行处理，真实多 GPU 和生产调度仍需验证。
 
 结果：三组受控线程测试覆盖 clear/retire/cancel 与旧分片交错，新代必须收到两份自己的 ACK 才变为 ready；无登记 epoch=0 不留分片。整合回归 124 项、hook 候选回归 133 项通过，含真实 IPC；Ruff、Python 编译、源码包/wheel 构建及包检查通过。并行构建时一次 worker 启动超过原 15 秒测试限时，延长启动等待并单独重跑通过；消息部分发送失败、真实多 GPU 和生产调度仍待处理或验证。
+
+## 分层查询部分发送失败回滚计划
+
+分层查询在登记后计算 hash、编码或向多个 worker 发送时失败，当前会留下 pending 占用窗口，部分 worker 还可能持有 pin。保留原异常；在客户端锁内仅当登记仍属于失败代次时撤销该代与分片，避免清理同 ID 新代；只要尝试过发送，就向所有 worker 尽力非阻塞发送该旧代 cleanup，单个失败记 warning 且继续其他 worker。以受控双 worker socket 覆盖 hash/编码失败、首/后续发送失败、cleanup 自身失败、重试新代及旧 ACK；保留旧协议行为并用真实 IPC 回归。两套代码均执行关联测试、Ruff、编译构建、README 并本地提交。cleanup 发送失败无法保证远端已经释放，需明确记录，不能声称完全解决通信故障。
+
+结果：五项专项覆盖 hash/编码失败、首/后续 worker 发送失败、cleanup 失败及旧代失败时新代保留；整合回归 129 项、hook 候选 138 项通过，含实际 IPC 正常路径。Ruff、Python 编译、源码包/wheel 构建及包检查通过。故障由 socket 替身注入；cleanup 仅尽力发送，发送失败时远端释放未保证，真实多 GPU 故障仍未验证。
