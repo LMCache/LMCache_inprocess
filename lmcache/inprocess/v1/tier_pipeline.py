@@ -8,6 +8,7 @@ worker each keep an ordered queue:
 * ``kind="lookup"`` records the hit length and does not read the body.
 * ``kind="reading"`` means host GET has started and carries no length.
 * ``kind="preloaded"`` means the body is in host memory.
+* ``kind="failed"`` means one worker could not complete the lookup.
 
 A miss does not start a GET. A prefix that does not fit in host stays queued.
 """
@@ -34,6 +35,7 @@ PHASE_PENDING = "pending"
 PHASE_QUEUED = "queued"
 PHASE_MISS = "miss"
 PHASE_READY = "ready"
+PHASE_FAILED = "failed"
 
 
 def admission_tokens(
@@ -284,7 +286,12 @@ class TierAdmission:
         key = str(req_id)
         with self._lock:
             phase = self._phase.get(key, PHASE_ABSENT)
-            if phase in (PHASE_MISS, PHASE_READY):
+            if phase in (PHASE_MISS, PHASE_READY, PHASE_FAILED):
+                return
+            if kind == "failed":
+                if phase in (PHASE_PENDING, PHASE_QUEUED):
+                    self._phase[key] = PHASE_FAILED
+                    self._offered_at.pop(key, None)
                 return
             if kind == "reading":
                 # GET has started, so the metadata wait is over even if the
@@ -324,7 +331,7 @@ class TierAdmission:
         key = str(req_id)
         with self._lock:
             phase = self._phase.get(key, PHASE_ABSENT)
-            if phase not in (PHASE_PENDING, PHASE_QUEUED):
+            if phase not in (PHASE_PENDING, PHASE_QUEUED, PHASE_FAILED):
                 return
             self._phase[key] = PHASE_MISS
             self._offered_at.pop(key, None)

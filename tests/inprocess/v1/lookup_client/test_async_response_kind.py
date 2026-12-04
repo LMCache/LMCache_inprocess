@@ -14,7 +14,7 @@ from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
 )
 
 
-@pytest.mark.parametrize("kind", ["", "lookup", "reading", "preloaded"])
+@pytest.mark.parametrize("kind", ["", "lookup", "reading", "preloaded", "failed"])
 def test_response_kind_round_trips_without_changing_wire_fields(kind):
     payload = msgspec.msgpack.encode(LookupResponseMsg("r", 4, kind=kind, epoch=3))
     raw = msgspec.msgpack.decode(payload)
@@ -46,3 +46,22 @@ def test_invalid_response_kind_is_not_sent():
     with pytest.raises(ValueError, match="Unknown lookup response kind"):
         LMCacheAsyncLookupServer.send_response_to_scheduler(server, "r", 4, "prelaoded")
     send.assert_not_called()
+
+
+def test_server_close_keeps_sockets_when_thread_does_not_stop():
+    server = LMCacheAsyncLookupServer.__new__(LMCacheAsyncLookupServer)
+    server.running = True
+    server.thread = MagicMock()
+    server.thread.is_alive.side_effect = [True, True, False, False]
+    server.push_socket = MagicMock()
+    server.pull_socket = MagicMock()
+    server.ctx = MagicMock()
+    with pytest.raises(RuntimeError, match="thread did not stop"):
+        server.close()
+    server.push_socket.close.assert_not_called()
+    server.pull_socket.close.assert_not_called()
+    server.ctx.term.assert_not_called()
+    server.close()
+    server.push_socket.close.assert_called_once_with(linger=0)
+    server.pull_socket.close.assert_called_once_with(linger=0)
+    server.ctx.term.assert_called_once()

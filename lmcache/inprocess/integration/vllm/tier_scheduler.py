@@ -10,6 +10,7 @@ import zmq
 # First Party
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
+    PHASE_FAILED,
     PHASE_MISS,
     PHASE_PENDING,
     PHASE_QUEUED,
@@ -59,7 +60,7 @@ def offer_request_lookup(
         phase = PHASE_ABSENT
     if preempt_n > seen:
         preempt_seen[req_id] = preempt_n
-    if phase in (PHASE_PENDING, PHASE_QUEUED, PHASE_READY, PHASE_MISS):
+    if phase in (PHASE_PENDING, PHASE_QUEUED, PHASE_READY, PHASE_MISS, PHASE_FAILED):
         return False
     try:
         limit = max(1, int(window))

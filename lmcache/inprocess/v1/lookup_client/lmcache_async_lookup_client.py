@@ -31,7 +31,7 @@ from lmcache.inprocess.v1.rpc_utils import (
     get_zmq_rpc_path_lmcache,
     get_zmq_socket,
 )
-from lmcache.inprocess.v1.tier_pipeline import TierAdmission
+from lmcache.inprocess.v1.tier_pipeline import PHASE_FAILED, TierAdmission
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -442,6 +442,17 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             expected = self._tier_epoch.get(msg.lookup_id)
             if expected is None or int(getattr(msg, "epoch", 0)) != expected:
                 return
+            if msg.kind == "failed":
+                self.tier_admission.note(msg.lookup_id, msg.kind, 0)
+                self._tier_parts = {
+                    part_key: values
+                    for part_key, values in self._tier_parts.items()
+                    if part_key[0] != msg.lookup_id
+                }
+                self._publish_tier_metrics_locked()
+                return
+            if self.tier_admission.phase(msg.lookup_id) == PHASE_FAILED:
+                return
             bucket = self._tier_parts.setdefault(key, [])
             bucket.append(int(msg.num_hit_tokens))
             if len(bucket) < self.world_size:
@@ -662,6 +673,9 @@ class LMCacheAsyncLookupServer:
             "bind",
         )
 
+        # Allow the receive thread to observe shutdown without closing its
+        # socket from another thread while recv is blocked.
+        self.pull_socket.setsockopt(zmq.RCVTIMEO, 100)
         self.lmcache_engine = lmcache_engine
         self.running = True
 
@@ -710,6 +724,8 @@ class LMCacheAsyncLookupServer:
                 else:
                     logger.warning("Unknown message type: %s", type(msg))
 
+            except zmq.Again:
+                continue
             except Exception as e:
                 logger.error("Error processing request from scheduler: %s", e)
 
@@ -735,11 +751,12 @@ class LMCacheAsyncLookupServer:
 
     def close(self):
         self.running = False
-        try:
-            if self.thread.is_alive():
-                self.thread.join(timeout=1.0)
-            self.push_socket.close(linger=0)  # type: ignore[arg-type]
-            self.pull_socket.close(linger=0)  # type: ignore[arg-type]
-            self.ctx.term()
-        except Exception as e:
-            logger.warning("Failed to join thread during close: %s", e)
+        if self.thread is threading.current_thread():
+            raise RuntimeError("Cannot close async lookup server from its own thread")
+        if self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+        if self.thread.is_alive():
+            raise RuntimeError("Async lookup server thread did not stop")
+        self.push_socket.close(linger=0)  # type: ignore[arg-type]
+        self.pull_socket.close(linger=0)  # type: ignore[arg-type]
+        self.ctx.term()

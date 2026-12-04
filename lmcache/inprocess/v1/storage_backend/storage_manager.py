@@ -100,6 +100,16 @@ def _tracked_prefetch_query(method):
         reserved = self.begin_prefetch_query() is True
         try:
             return await method(self, *args, **kwargs)
+        except Exception:
+            if kwargs.get("tier_pre_registered"):
+                lookup_id = args[0] if args else kwargs["lookup_id"]
+                try:
+                    self._send_tier_ack(lookup_id, 0, "failed", kwargs.get("epoch", 0))
+                except Exception:
+                    logger.warning(
+                        "Failed to report tier lookup failure", exc_info=True
+                    )
+            raise
         finally:
             if reserved:
                 self.finish_prefetch_query()
@@ -740,7 +750,8 @@ class StorageManager:
                     EventType.LOADING, lookup_id, task, force_take=True
                 )
             if self._split_metadata_lookup_enabled():
-                self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
+                kind = "preloaded" if task.cancelled() else "failed"
+                self._send_tier_ack(lookup_id, 0, kind, epoch)
                 return
             self.async_lookup_server.send_response_to_scheduler(
                 lookup_id, 0, epoch=epoch
@@ -1686,7 +1697,7 @@ class StorageManager:
                     loading_task.lmcache_pin_owners = lookup_lease
                 loading_tasks.append(loading_task)
             all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
-        except BaseException:
+        except BaseException as error:
 
             def reclaim_started(done, tier):
                 try:
@@ -1721,7 +1732,18 @@ class StorageManager:
                 self.tier_queue.finish(lookup_id)
                 self._unpin_tier_load(load)
                 if self._split_metadata_lookup_enabled():
-                    self._send_tier_ack(lookup_id, 0, "preloaded", load.epoch)
+                    kind = (
+                        "preloaded"
+                        if isinstance(error, asyncio.CancelledError)
+                        else "failed"
+                    )
+                    try:
+                        self._send_tier_ack(lookup_id, 0, kind, load.epoch)
+                    except Exception:
+                        logger.warning(
+                            "Failed to report tier prefetch start failure",
+                            exc_info=True,
+                        )
             finally:
                 if loading_tasks and (tracker is not None or retained):
                     group = asyncio.gather(*loading_tasks, return_exceptions=True)

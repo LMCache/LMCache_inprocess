@@ -368,3 +368,15 @@ def test_split_other_submission_errors_are_not_hidden():
     client.submit_lookup = MagicMock(side_effect=ValueError("broken"))
     with pytest.raises(ValueError, match="broken"):
         make_impl(client).get_num_new_matched_tokens(request("req"), 0)
+
+
+def test_worker_failure_is_cleaned_by_scheduler_on_next_request():
+    client = Client()
+    impl = make_impl(client)
+    req = request("failed")
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    client.tier_admission.note("failed", "failed", 0)
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.cancelled == ["failed"]
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.cancelled == ["failed"]

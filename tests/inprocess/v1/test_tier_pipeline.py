@@ -664,7 +664,7 @@ def test_failed_prefetch_acks_zero_for_both_protocols():
         _failed_future("split"), "r", [0, 4], [1], keys_per_chunk=1, epoch=2
     )
     assert split.tier_queue.is_reading("r") is False
-    assert split.async_lookup_server.responses == [("r", 0, "preloaded")]
+    assert split.async_lookup_server.responses == [("r", 0, "failed")]
     assert split.async_lookup_server.epochs == [2]
 
     off = _manager(False, _Backend(0))

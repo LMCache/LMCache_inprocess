@@ -377,6 +377,11 @@ def test_invalid_tier_lookup_only_rolls_back_its_registration(
                 tier_pre_registered=owned,
             )
         )
+    assert manager.async_lookup_server.responses == (
+        [("req", 0, "failed")] if owned else []
+    )
+    if owned:
+        assert manager.async_lookup_server.epochs == [2]
     if not owned:
         expected = {2} if other_epoch is None else {2, other_epoch}
         assert manager._tier_active_epochs == {"req": expected}

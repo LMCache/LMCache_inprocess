@@ -5,12 +5,12 @@ from typing import Dict, Literal, Optional
 # Third Party
 import msgspec
 
-LookupResponseKind = Literal["", "lookup", "reading", "preloaded"]
+LookupResponseKind = Literal["", "lookup", "reading", "preloaded", "failed"]
 
 
 def validate_response_kind(kind: str) -> None:
     """Reject unsupported ACK kinds before sending them on the wire."""
-    if kind not in ("", "lookup", "reading", "preloaded"):
+    if kind not in ("", "lookup", "reading", "preloaded", "failed"):
         raise ValueError(f"Unknown lookup response kind: {kind!r}")
 
 
@@ -46,6 +46,7 @@ class LookupResponseMsg(AsyncLookupMsg):
     in host memory. ``kind="lookup"`` is only the metadata hit length.
     ``kind="reading"`` means host GET has started and carries no length.
     ``kind="preloaded"`` means the body is in host memory.
+    ``kind="failed"`` reports a worker failure for this lookup epoch.
     """
 
     lookup_id: str

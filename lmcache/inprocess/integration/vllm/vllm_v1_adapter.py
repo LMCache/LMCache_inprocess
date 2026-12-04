@@ -56,6 +56,7 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
 )
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
+    PHASE_FAILED,
     PHASE_MISS,
     PHASE_PENDING,
     PHASE_QUEUED,
@@ -1775,6 +1776,9 @@ class LMCacheConnectorV1Impl:
             # recomputes. Otherwise they stay None. A metadata ACK that never
             # arrives still becomes a miss after lookup_timeout_ms.
             phase = self.lookup_client.lookup_phase(req_id)
+            if phase == PHASE_FAILED:
+                self.lookup_client.cancel_lookup(req_id)
+                return 0
             if offered and phase in (PHASE_PENDING, PHASE_QUEUED):
                 return None
             offered_at = self.lookup_client.lookup_offered_at(req_id)

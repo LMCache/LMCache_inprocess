@@ -368,3 +368,112 @@ def test_legacy_late_response_cleanup_precedes_id_reuse(tmp_path):
         if process.stderr:
             process.stderr.close()
     assert process.returncode == 0, worker_stderr
+
+
+def test_two_worker_failure_cleans_both_over_real_ipc(tmp_path):
+    engine_id = "pr35_fail_" + uuid.uuid4().hex[:12]
+    context = zmq.Context()
+    pull = context.socket(zmq.PULL)
+    pull.bind("ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_scheduler", 0, 0))
+    pushes = []
+    workers = []
+    worker_errors = []
+    worker_code = (
+        WORKER.replace(
+            "engine_id, directory = sys.argv[1:]",
+            "engine_id, directory, rank = sys.argv[1:]; rank = int(rank)",
+        )
+        .replace("worker_id=0", "worker_id=rank")
+        .replace(
+            "        self.server.send_response_to_scheduler("
+            "lookup_id, 8, 'lookup', epoch)\n"
+            "        self.server.send_response_to_scheduler("
+            "lookup_id, 8, 'preloaded', epoch)",
+            "        if rank == 0:\n"
+            "            self.server.send_response_to_scheduler("
+            "lookup_id, 0, 'failed', epoch)\n"
+            "        else:\n"
+            "            self.server.send_response_to_scheduler("
+            "lookup_id, 8, 'lookup', epoch)",
+        )
+    )
+    try:
+        for rank in range(2):
+            directory = tmp_path / str(rank)
+            directory.mkdir()
+            push = context.socket(zmq.PUSH)
+            push.connect(
+                "ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", 0, rank)
+            )
+            pushes.append(push)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    worker_code,
+                    engine_id,
+                    str(directory),
+                    str(rank),
+                ],
+                cwd=Path.cwd(),
+                env=os.environ.copy(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            workers.append(proc)
+        for rank, proc in enumerate(workers):
+            wait_for_file(tmp_path / str(rank) / "ready", proc)
+        client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+        client.tier_admission = TierAdmission()
+        client._tier_epoch = {}
+        client._tier_parts = {}
+        client.lock = threading.Lock()
+        client.world_size = 2
+        client.push_sockets = pushes
+        client.token_database = type(
+            "Tokens",
+            (),
+            {"process_tokens": lambda self, tokens, make_key: [(0, 4, 123)]},
+        )()
+        impl = make_impl(client)
+        req = request("request")
+        assert impl.get_num_new_matched_tokens(req, 0) is None
+        epoch = client.tier_admission.generation("request")
+        for _ in range(2):
+            assert pull.poll(5000, zmq.POLLIN)
+            response = msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
+            client._collect_tier_response(response)
+        assert client.lookup_phase("request") == "failed"
+        assert impl.get_num_new_matched_tokens(req, 0) == 0
+        for rank, proc in enumerate(workers):
+            directory = tmp_path / str(rank)
+            wait_for_file(directory / "cleanup", proc)
+            assert (directory / "cleanup").read_text().splitlines() == [
+                f"request:{epoch}"
+            ]
+    finally:
+        for proc in workers:
+            if proc.stdin and proc.poll() is None:
+                try:
+                    proc.stdin.write(b"\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+        for proc in workers:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stderr:
+                worker_errors.append(proc.stderr.read().decode(errors="replace"))
+                proc.stderr.close()
+        for push in pushes:
+            push.close(linger=0)
+        pull.close(linger=0)
+        context.term()
+    assert all(proc.returncode == 0 for proc in workers), worker_errors
