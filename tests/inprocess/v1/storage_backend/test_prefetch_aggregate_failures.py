@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from tests.inprocess.utils import create_test_memory_obj
 from tests.inprocess.v1.storage_backend.test_disk_prefetch_prefix import _key
@@ -92,3 +93,63 @@ def test_aggregate_failure_and_cancellation_reclaim_results(mode):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+def test_failed_prior_tier_does_not_unpin_cpu_external_holder():
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+
+    async def run():
+        manager = StorageManager.__new__(StorageManager)
+        manager.event_manager = EventManager()
+        manager.async_serializer = SimpleNamespace(run=lambda coro, _n: coro)
+        responded = asyncio.Event()
+        responses = []
+
+        class FailedBackend:
+            async def batched_async_contains(self, *_args):
+                return 1
+
+            async def batched_get_non_blocking(self, *_args):
+                raise RuntimeError("injected GET failure")
+
+        async def contains(_lookup_id, _keys, pin):
+            assert not pin
+            return 1
+
+        async def get(*_args):
+            return [obj]
+
+        cpu = LocalCPUBackend.__new__(LocalCPUBackend)
+        cpu.batched_async_contains = contains
+        cpu.batched_get_non_blocking = get
+
+        def respond(_lookup_id, length):
+            responses.append(length)
+            responded.set()
+
+        manager.async_lookup_server = SimpleNamespace(
+            send_response_to_scheduler=respond
+        )
+        manager.get_active_storage_backends = lambda search_range=None: [
+            ("failure", FailedBackend()),
+            ("cpu", cpu),
+        ]
+        await manager.async_lookup_and_prefetch(
+            "request", [_key(1), _key(2)], [0, 4, 8], pin=False
+        )
+        await asyncio.wait_for(responded.wait(), 3)
+        result = manager.event_manager.pop_event(EventType.LOADING, "request").result()
+        assert responses == [0]
+        assert result == [[], []]
+        assert obj.get_ref_count() == 1
+        assert obj.metadata.pin_count == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()

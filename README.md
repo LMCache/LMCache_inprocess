@@ -126,6 +126,9 @@ storage regression passes on CPU-backed test objects. Real GPU/device and
 multi-process validation, other backends' internal ownership, event-loop
 shutdown, and the separate retrieval ownership changes remain incomplete.
 See `docs/pr35-disk-prefix-plan.md` for the test scope and known warnings.
+An additional controlled CPU-backend test verifies that cleanup after an
+earlier tier fails preserves an independently held pin when lookup uses
+`pin=False`; the related storage suite passes 113 tests with 23 warnings.
 
 Create a GitHub release with a `vX.Y.Z` tag. The release workflow builds the
 source distribution and universal wheel, validates both, uploads them as GitHub
