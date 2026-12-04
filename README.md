@@ -70,6 +70,12 @@ Install this distribution for that preset. The `lmcache-mp` adapter remains
 owned by LMCache. When upgrading across the extraction, upgrade LMCache first
 and then install or reinstall this distribution so the shim remains installed.
 
+Package-level InProcess TensorRT-LLM exports are available from
+`lmcache.inprocess.integration.tensorrt_llm`. Once the companion LMCache core
+change ships, the core `lmcache.integration.tensorrt_llm` package will export
+only the MP adapter. Earlier core releases may still expose the InProcess
+symbols at that path.
+
 ## Development and validation
 
 ```bash
