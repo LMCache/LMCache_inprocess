@@ -16,7 +16,9 @@ An ADMIT notification failure is logged after the local entry is published;
 the notification is not retried by this candidate.
 Four writes through the actual pool were also checked against files in a WSL
 temporary directory using buffered I/O and stand-in memory objects.
-The latest WSL disk regression passed 49 tests with RuntimeWarning treated as
+Backend close waits for disk workers before closing the notification sender;
+concurrent submissions during shutdown still need further validation.
+The latest WSL disk regression passed 50 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
