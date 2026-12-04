@@ -3809,3 +3809,126 @@ def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("hits", [1, 2])
+def test_repeat_p2p_through_engine_and_storage_manager(cache_case, monkeypatch, hits):
+    import msgspec
+
+    from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        BatchedLookupAndGetRetMsg,
+        P2PBackend,
+    )
+
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine.remove_after_retrieve = False
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    config = copy.copy(engine.config)
+    config.enable_async_loading = True
+    config.split_metadata_lookup = False
+    engine.config = config
+    manager = engine.storage_manager
+    manager.config = config
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.async_serializer = SimpleNamespace(run=lambda coro, _chunks: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.loop = asyncio.new_event_loop()
+    objects = [
+        create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+        for _ in range(2)
+    ]
+    payloads = [
+        bytes([index + 21]) * len(obj.byte_array) for index, obj in enumerate(objects)
+    ]
+    peer = P2PBackend.__new__(P2PBackend)
+    peer.lookup_id_to_peer_mapping = {}
+    peer.lmcache_instance_id = "local"
+    peer.tp_rank = 0
+    peer.config = SimpleNamespace(save_unfull_chunk=False)
+    peer.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.KV_T2D
+    peer.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    peer.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objs: list(range(len(objs)))
+    )
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+
+    async def controller(_message):
+        return BatchedP2PLookupRetMsg(layout_info=[("remote", "cpu", 2, "peer")])
+
+    async def connect(_url):
+        return None
+
+    class Socket:
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            for obj, payload in zip(objects[:hits], payloads[:hits], strict=True):
+                obj.byte_array.cast("B")[:] = payload
+            return msgspec.msgpack.encode(
+                BatchedLookupAndGetRetMsg(num_hit_chunks=hits)
+            )
+
+    peer.lmcache_worker = SimpleNamespace(async_put_and_wait_msg=controller)
+    peer._ensure_peer_connection = connect
+    peer.target_peer_info_mapping = {
+        "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+    }
+    manager.storage_backends = OrderedDict([("P2PBackend", peer)])
+    monkeypatch.setattr(manager, "close", MagicMock())
+    thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    thread.start()
+    copies = []
+
+    def record_copy(values, *_args, **_kwargs):
+        copies.append([bytes(value.byte_array) for value in values])
+
+    cache_case.connector.batched_to_gpu.side_effect = record_copy
+    tokens = cache_case.tokens[: 2 * CHUNK_SIZE]
+    try:
+        engine.async_lookup_and_prefetch("A", tokens=tokens, pin=True)
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        for _ in range(2):
+            mask = engine.retrieve(tokens, req_id="A")
+            assert mask.tolist() == [True] * (hits * CHUNK_SIZE) + [False] * (
+                (2 - hits) * CHUNK_SIZE
+            )
+        assert copies == [payloads[:hits], payloads[:hits]]
+        engine.lookup_unpin("A")
+        assert [obj.get_ref_count() for obj in objects] == [0, 0]
+        assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+        manager.async_lookup_server.send_response_to_scheduler.assert_called_once_with(
+            "A", hits * CHUNK_SIZE, epoch=0
+        )
+        engine.close()
+    finally:
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        thread.join(5)
+        manager.loop.close()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
