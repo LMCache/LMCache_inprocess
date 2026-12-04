@@ -377,10 +377,13 @@ class LocalDiskBackend(StorageBackendInterface):
 
         # Push kv admit msg with batching
         if self.batched_msg_sender is not None and not has_stored:
-            self.batched_msg_sender.add_kv_op(
-                op_type=OpType.ADMIT,
-                key=key.chunk_hash,
-            )
+            try:
+                self.batched_msg_sender.add_kv_op(
+                    op_type=OpType.ADMIT,
+                    key=key.chunk_hash,
+                )
+            except Exception as exc:
+                logger.warning("Failed to send disk admit for key %s: %s", key, exc)
 
     def submit_put_task(
         self,
@@ -862,24 +865,30 @@ class LocalDiskBackend(StorageBackendInterface):
             write completes for this key. Callback exceptions are caught and
             logged.
         """
-        kv_chunk = memory_obj.tensor
-        assert kv_chunk is not None
-        buffer = memory_obj.byte_array
-        path = self._key_to_path(key)
-
-        size = len(buffer)
-        with self.disk_lock:
-            self.usage += size
-            self.stats_monitor.update_local_storage_usage(self.usage)
-
-        # TODO(Jiayi): need to add ref count in disk memory object
+        size = 0
+        usage_counted = False
         try:
+            kv_chunk = memory_obj.tensor
+            assert kv_chunk is not None
+            buffer = memory_obj.byte_array
+            path = self._key_to_path(key)
+            size = len(buffer)
+            with self.disk_lock:
+                self.usage += size
+                usage_counted = True
+                self.stats_monitor.update_local_storage_usage(self.usage)
+
+            # TODO(Jiayi): need to add ref count in disk memory object
             self.write_file(buffer, path)
         except Exception:
             logger.exception("Disk put failed for key %s", key)
             with self.disk_lock:
-                self.usage -= size
-                self.stats_monitor.update_local_storage_usage(self.usage)
+                if usage_counted:
+                    self.usage -= size
+                    try:
+                        self.stats_monitor.update_local_storage_usage(self.usage)
+                    except Exception:
+                        logger.exception("Failed to update disk usage after put error")
                 self.current_cache_size -= memory_obj.get_physical_size()
                 self.cache_policy.update_on_force_evict(key)
                 self.disk_worker.remove_put_task(key)

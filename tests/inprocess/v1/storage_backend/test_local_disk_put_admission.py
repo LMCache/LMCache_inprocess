@@ -2,13 +2,14 @@
 # Standard
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 import asyncio
 import threading
 import time
 
 # Third Party
 import torch
+import pytest
 
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey
@@ -284,6 +285,60 @@ def _wait_until(predicate, timeout: float = 5.0) -> None:
             return
         time.sleep(0.01)
     assert predicate()
+
+
+@pytest.mark.parametrize("failure", ["buffer", "path", "monitor"])
+def test_put_preparation_failure_releases_reservation(failure: str) -> None:
+    worker = _create_worker()
+    backend = _save_backend(worker)
+    backend.current_cache_size = 10
+    backend.usage = 4
+    key = _create_key(98)
+    worker.put_tasks.add(key)
+    memory_obj = _save_memory_obj(10)
+    if failure == "buffer":
+        type(memory_obj).byte_array = PropertyMock(side_effect=RuntimeError("buffer"))
+    elif failure == "monitor":
+        backend.stats_monitor.update_local_storage_usage.side_effect = RuntimeError(
+            "monitor"
+        )
+    with patch.object(
+        backend,
+        "_key_to_path",
+        side_effect=RuntimeError("path") if failure == "path" else None,
+        return_value="/tmp/disk-put-test/fake",
+    ):
+        with patch.object(backend, "write_file") as write_file:
+            backend.async_save_bytes_to_disk(key, memory_obj)
+
+    assert backend.current_cache_size == 0
+    assert backend.usage == 4
+    assert key not in worker.put_tasks
+    backend.cache_policy.update_on_force_evict.assert_called_once_with(key)
+    memory_obj.ref_count_down.assert_called_once_with()
+    write_file.assert_not_called()
+
+
+def test_admit_notification_failure_keeps_completed_put(caplog) -> None:
+    worker = _create_worker()
+    backend = _save_backend(worker)
+    backend.current_cache_size = 10
+    backend.batched_msg_sender = MagicMock()
+    backend.batched_msg_sender.add_kv_op.side_effect = RuntimeError("disconnected")
+    key = _create_key(99)
+    worker.put_tasks.add(key)
+    memory_obj = _save_memory_obj(10)
+    callback = MagicMock()
+    with patch.object(backend, "write_file"):
+        backend.async_save_bytes_to_disk(key, memory_obj, callback)
+
+    assert backend.contains(key)
+    assert backend.usage == 10
+    assert backend.current_cache_size == 10
+    assert key not in worker.put_tasks
+    memory_obj.ref_count_down.assert_called_once_with()
+    callback.assert_called_once_with(key)
+    assert "disconnected" in caplog.text
 
 
 def test_four_puts_overlap_inside_write_file() -> None:
