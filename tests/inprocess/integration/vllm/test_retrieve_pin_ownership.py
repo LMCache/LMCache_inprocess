@@ -351,6 +351,42 @@ def test_cpu_unstarted_get_cancellation_releases_lookup_lease(cache_case):
         assert backend.unpin(key)
 
 
+@pytest.mark.parametrize("force_remove", [False, True])
+def test_cpu_get_can_transfer_lookup_lease_without_identity_gap(
+    cache_case, force_remove
+):
+    backend = cache_case.backend
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    count, leases = asyncio.run(
+        backend.batched_async_contains_with_pin_lease("A", [key])
+    )
+    assert count == 1
+    result = asyncio.run(
+        backend.batched_get_non_blocking(
+            "A",
+            [key],
+            {"lookup_pin_lease": leases, "retain_lookup_pin_lease": True},
+        )
+    )
+    assert result == [obj]
+    assert leases[0].active
+    if force_remove:
+        obj.ref_count_up()
+        assert backend.remove(key, force=True)
+        assert not leases[0].active
+        obj.pin()
+    backend.release_lookup_pin_lease(leases)
+    backend.release_lookup_pin_lease(leases)
+    assert obj.metadata.pin_count == int(force_remove)
+    result[0].ref_count_down()
+    if force_remove:
+        obj.unpin()
+        obj.ref_count_down()
+    else:
+        assert not leases[0].active
+        assert backend.remove(key, force=True)
+
+
 def test_forced_remove_invalidates_cpu_lease_before_key_reuse(cache_case):
     backend = cache_case.backend
     key = cache_case.keys[0]

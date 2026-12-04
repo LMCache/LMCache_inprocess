@@ -134,6 +134,15 @@ Install this distribution for that preset. The `lmcache-mp` adapter remains
 owned by LMCache. When upgrading across the extraction, upgrade LMCache first
 and then install or reinstall this distribution so the shim remains installed.
 
+## PR 35 candidate status
+
+The CPU backend provides an opt-in handoff that keeps a lookup pin lease
+registered after prefetch obtains references. Forced removal invalidates that
+lease. **Not yet completed:** event ownership transfer, cancellation and close
+integration, production enablement, real GPU and PD network verification. The wheel also
+contains a previously tracked TensorRT shim outside the package boundary stated
+in AGENTS.md; its packaging status needs review.
+
 ## Development and validation
 
 ```bash

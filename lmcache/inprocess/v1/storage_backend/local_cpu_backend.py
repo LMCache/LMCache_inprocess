@@ -411,7 +411,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 if leases is not None and isinstance(error, KeyError):
                     return []
                 raise
-            if leases is not None:
+            if leases is not None and not transfer_spec.get(
+                "retain_lookup_pin_lease", False
+            ):
                 for lease in leases:
                     self._finish_lookup_lease_locked(lease, release_pin=False)
         return mem_objs
