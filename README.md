@@ -2,6 +2,18 @@
 
 ## Local PR #35 integration status
 
+### Missing and truncated disk files
+
+Disk reads now reject a missing file or a short read instead of returning an
+incomplete cache object. Single-chunk synchronous reads release their staging
+reference on failure; batched synchronous reads and asynchronous prefetch
+likewise report a miss. Nine cases using real temporary files passed. The
+combined WSL regression passed 346 tests with 23 asyncio worker teardown
+warnings in the disk backend test suite. Ruff, Python compilation, source and
+wheel builds, and package checks passed. Stale metadata cleanup, O_DIRECT
+short reads, task submission/cancellation, disk lookup pin ownership and real
+vLLM/GPU execution remain to be investigated or verified.
+
 ### Disk prefetch buffer ownership
 
 Failed disk reads and successful reads after a prefix gap now release both
@@ -9,7 +21,7 @@ the staging buffer pin and its reference. Disk I/O pins are bound to the
 metadata object used to start the read, so replacement does not unpin a new
 entry. Three targeted cases and 302 combined regressions passed in local WSL;
 Ruff, Python compilation, source/wheel builds and package checks passed.
-Submission failure, cancellation, short disk reads and lookup pin ownership
+Submission failure, cancellation and lookup pin ownership
 still need investigation; real vLLM/GPU execution remains unverified.
 
 ### In-flight GET failures and aggregation cancellation

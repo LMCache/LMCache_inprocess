@@ -300,3 +300,46 @@ def test_discarded_disk_buffers_release_only_their_own_pins(failure):
                 memory.unpin()
             while memory.get_ref_count():
                 memory.ref_count_down()
+
+
+@pytest.mark.parametrize("mode", ["single", "batch", "async"])
+@pytest.mark.parametrize("file_state", ["complete", "short", "missing"])
+def test_real_disk_reads_do_not_return_incomplete_buffers(tmp_path, mode, file_state):
+    key = _key(101)
+    path = tmp_path / "chunk"
+    memory = create_test_memory_obj()
+    memory.ref_count_up()
+    memory.pin()  # Independent holder.
+    size = len(memory.byte_array)
+    if file_state != "missing":
+        path.write_bytes(bytes([42]) * (size if file_state == "complete" else size - 1))
+    meta = _meta(str(path))
+    backend, _ = _backend({key: meta}, [memory])
+    backend.os_disk_bs = 4096
+    backend.use_odirect = False
+    backend.read_file = LocalDiskBackend.read_file.__get__(backend)
+    try:
+        if mode == "single":
+            result = backend.get_blocking(key)
+        elif mode == "batch":
+            result = backend._load_chunk_into_memory(key, str(path), memory)
+        else:
+            results = asyncio.run(backend.batched_get_non_blocking("lookup", [key]))
+            result = results[0] if results else None
+        if file_state == "complete":
+            assert result is memory
+            assert bytes(memory.byte_array) == bytes([42]) * size
+            assert memory.get_ref_count() == 2
+            assert memory.metadata.pin_count == (2 if mode == "async" else 1)
+        else:
+            assert result is None
+            assert memory.get_ref_count() == 1
+            assert memory.metadata.pin_count == 1
+            assert backend.dict[key] is meta
+        assert meta.pin_count == 0
+    finally:
+        backend._read_thread_pool.shutdown(wait=True)
+        while memory.is_pinned:
+            memory.unpin()
+        while memory.get_ref_count():
+            memory.ref_count_down()
