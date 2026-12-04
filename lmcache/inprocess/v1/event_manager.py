@@ -65,6 +65,25 @@ class EventManager:
             )
             return done_events.pop(event_id)
 
+    def finish_if_current(
+        self,
+        event_type: EventType,
+        event_id: str,
+        future: asyncio.Future,
+        *,
+        done: bool,
+    ) -> bool:
+        """Finish only the ongoing event belonging to this particular future."""
+        with self.lock:
+            statuses = self.events[event_type]
+            ongoing = statuses[EventStatus.ONGOING]
+            if ongoing.get(event_id) is not future:
+                return False
+            del ongoing[event_id]
+            if done:
+                statuses[EventStatus.DONE][event_id] = future
+            return True
+
     def update_event_status(
         self,
         event_type: EventType,

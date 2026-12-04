@@ -118,6 +118,15 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 
 ## Release
 
+### PR 35 disk-prefix candidate status
+
+The local candidate handles disk-prefix preparation and read failures, lookup
+pin leases, and aggregation of failed or cancelled prefetches. Its focused
+storage regression passes on CPU-backed test objects. Real GPU/device and
+multi-process validation, other backends' internal ownership, event-loop
+shutdown, and the separate retrieval ownership changes remain incomplete.
+See `docs/pr35-disk-prefix-plan.md` for the test scope and known warnings.
+
 Create a GitHub release with a `vX.Y.Z` tag. The release workflow builds the
 source distribution and universal wheel, validates both, uploads them as GitHub
 release artifacts, and publishes to PyPI through Trusted Publishing when the

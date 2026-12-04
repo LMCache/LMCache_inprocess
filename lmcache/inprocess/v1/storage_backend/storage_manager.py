@@ -573,10 +573,21 @@ class StorageManager:
             convert each tier's per-key result count back to chunk units.
         """
         assert self.async_lookup_server is not None
-        self.event_manager.update_event_status(
-            EventType.LOADING, lookup_id, status=EventStatus.DONE
-        )
-        res = task.result()
+        try:
+            res = task.result()
+        except (Exception, asyncio.CancelledError):
+            if self.event_manager.finish_if_current(
+                EventType.LOADING, lookup_id, task, done=False
+            ):
+                self.async_lookup_server.send_response_to_scheduler(lookup_id, 0)
+            return
+        ownership = getattr(task, "_prefetch_pin_ownership", {})
+
+        def release_pairs(pairs):
+            for key, mem_obj in pairs:
+                if ownership.get(key, False) and mem_obj.is_pinned:
+                    mem_obj.unpin()
+                mem_obj.ref_count_down()
 
         # Calculate total retrieved chunks across all tiers based on actual results
         # from batched_get_non_blocking, not the batched_async_contains results.
@@ -634,18 +645,25 @@ class StorageManager:
 
             # Release the tail rounded off by actual_chunks; else staging buffer leaks.
             tail_start = actual_chunks * keys_per_chunk
-            for _, mem_obj in tier_result[tail_start:]:
-                mem_obj.ref_count_down()
+            release_pairs(tier_result[tail_start:])
+            del tier_result[tail_start:]
 
             # If a tier retrieved fewer chunks than expected, we stop counting
             # because subsequent chunks are not contiguous
             if actual_chunks < expected_chunks:
                 # Release all chunks in subsequent tiers since they won't be used
                 for subsequent_tier in res[tier_idx + 1 :]:
-                    for _, mem_obj in subsequent_tier:
-                        mem_obj.ref_count_down()
+                    release_pairs(subsequent_tier)
+                    subsequent_tier.clear()
                 break
 
+        if not self.event_manager.finish_if_current(
+            EventType.LOADING, lookup_id, task, done=True
+        ):
+            for tier_result in res:
+                release_pairs(tier_result)
+                tier_result.clear()
+            return
         retrieved_length = cum_chunk_lengths_total[total_retrieved_chunks]
         logger.info(
             "Responding to scheduler for lookup id %s with retrieved length %s",
@@ -909,15 +927,39 @@ class StorageManager:
         #  Tuple(loading_task_keys[1][0] : MemoryObj2)
         #  Tuple(loading_task_keys[1][1] : MemoryObj3)
         async def gather_with_keys() -> list[list[tuple[CacheEngineKey, MemoryObj]]]:
-            loading_results = await asyncio.gather(*loading_tasks)
+            loading_results = await asyncio.shield(
+                asyncio.gather(*loading_tasks, return_exceptions=True)
+            )
             return [
-                list(zip(keys, results, strict=False))
+                []
+                if isinstance(results, BaseException)
+                else list(zip(keys, results, strict=False))
                 for keys, results in zip(
                     loading_task_keys, loading_results, strict=False
                 )
             ]
 
         all_done = asyncio.create_task(gather_with_keys())
+        all_done._prefetch_pin_ownership = {
+            key: owns_pin
+            for keys_for_task, owns_pin in zip(
+                loading_task_keys, loading_task_owns_pin, strict=True
+            )
+            for key in keys_for_task
+        }
+
+        def reclaim_on_failure(future):
+            if future.cancelled() or future.exception() is not None:
+                for loading_task, owns_pin in zip(
+                    loading_tasks, loading_task_owns_pin, strict=True
+                ):
+                    loading_task.add_done_callback(
+                        functools.partial(
+                            self._release_unclaimed_prefetch, owns_pin=owns_pin
+                        )
+                    )
+
+        all_done.add_done_callback(reclaim_on_failure)
         # Register the event before adding the callback to avoid race conditions
         self.event_manager.add_event(
             EventType.LOADING,
