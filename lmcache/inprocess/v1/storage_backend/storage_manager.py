@@ -38,8 +38,10 @@ from lmcache.inprocess.v1.event_manager import (
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend import CreateStorageBackends, is_cuda_worker
 from lmcache.inprocess.v1.storage_backend.abstract_backend import (
+    AllocationPurpose,
     AllocatorBackendInterface,
     StorageBackendInterface,
+    validate_allocation_purpose,
 )
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskBackend
@@ -371,7 +373,7 @@ class StorageManager:
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction=True,
         busy_loop=True,
-        purpose: str = "store",
+        purpose: AllocationPurpose = "store",
     ) -> Optional[MemoryObj]:
         """
         Allocate memory object with memory allocator.
@@ -382,6 +384,7 @@ class StorageManager:
         """
         # TODO (Jiayi): We might need to pre-allocate and management
         # disk in a similar way as CPU.
+        validate_allocation_purpose(purpose)
         assert self.allocator_backend is not None
         memory_obj = self.allocator_backend.allocate(
             shapes,
@@ -403,7 +406,7 @@ class StorageManager:
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction=True,
         busy_loop=True,
-        purpose: str = "store",
+        purpose: AllocationPurpose = "store",
     ) -> Optional[list[MemoryObj]]:
         """
         Batched allocate memory object with memory allocator.
@@ -413,6 +416,7 @@ class StorageManager:
         """
         # TODO (Jiayi): We might need to pre-allocate and management
         # disk in a similar way as CPU.
+        validate_allocation_purpose(purpose)
         if self.allocator_backend is None:
             raise RuntimeError("Allocator backend not available for scheduler role")
         memory_objs = self.allocator_backend.batched_allocate(

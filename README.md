@@ -147,6 +147,11 @@ The expanded 150-test regression also covers a lookup starting before an old
 GET enters reading and being cancelled or failing afterwards. The previous
 127-test selection had omitted these two existing race-test modules.
 
+The allocation-purpose interface now documents and types `store` and `preload`;
+the manager and CPU pool selector reject other values before allocating. The
+related WSL regression passed 192 tests. Direct calls to other backend
+implementations and wire-message kind validation remain outside this change.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

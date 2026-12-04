@@ -22,7 +22,9 @@ from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator impor
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend.abstract_backend import (
+    AllocationPurpose,
     AllocatorBackendInterface,
+    validate_allocation_purpose,
 )
 from lmcache.inprocess.v1.storage_backend.batched_message_sender import (
     BatchedMessageSender,
@@ -885,7 +887,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         fmt: Optional[MemoryFormat] = None,
         eviction: bool = True,
         busy_loop: bool = True,
-        purpose: str = "store",
+        purpose: AllocationPurpose = "store",
     ) -> Optional[MemoryObj]:
         """
         Allocate a memory object of shape and dtype
@@ -1003,7 +1005,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 return size
         return None
 
-    def _aligned_slot_bytes(self, purpose: str = "store") -> Optional[int]:
+    def _aligned_slot_bytes(
+        self, purpose: AllocationPurpose = "store"
+    ) -> Optional[int]:
         """One chunk rounded up to the selected allocator's alignment."""
         chunk_bytes: Optional[int] = None
         if (
@@ -1034,8 +1038,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
             return self.store_allocator
         return self.memory_allocator
 
-    def _allocator_for(self, purpose: str):
+    def _allocator_for(self, purpose: AllocationPurpose):
         """Pick the pool for this allocate. One allocator ignores purpose."""
+        validate_allocation_purpose(purpose)
         if not self._split_pools:
             return self.memory_allocator
         if purpose == "preload":
@@ -1216,7 +1221,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         fmt: Optional[MemoryFormat] = None,
         eviction: bool = True,
         busy_loop: bool = True,
-        purpose: str = "store",
+        purpose: AllocationPurpose = "store",
     ) -> Optional[List[MemoryObj]]:
         """
         Batched allocate `batch_size` memory objects of shape and dtype

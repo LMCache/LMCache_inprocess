@@ -4,6 +4,7 @@
 # Standard
 import logging
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 # Third Party
 import torch
@@ -61,6 +62,46 @@ def test_preload_alignment_unknown_returns_none():
     # A resident partial store object is not a reliable full preload chunk.
     backend._store_chunk_bytes = lambda: 32
     assert backend.aligned_preload_slot_bytes() is None
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_unknown_allocation_purpose_never_allocates(split, batched):
+    backend, store = _backend(1 << 20)
+    preload = MixedMemoryAllocator(1 << 20)
+    backend._split_pools = split
+    backend.store_allocator = store
+    backend.preload_allocator = preload
+    try:
+        before_store = backend._pool_allocatable_slots(store, 4096)
+        before_preload = backend._pool_allocatable_slots(preload, 4096)
+        with pytest.raises(ValueError, match="Unknown allocation purpose"):
+            if batched:
+                backend.batched_allocate(_SHAPE, _DTYPE, 1, purpose="prelaod")
+            else:
+                backend.allocate(_SHAPE, _DTYPE, purpose="prelaod")
+        assert backend._pool_allocatable_slots(store, 4096) == before_store
+        assert backend._pool_allocatable_slots(preload, 4096) == before_preload
+    finally:
+        store.close()
+        preload.close()
+        LMCStatsMonitor.DestroyInstance()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_manager_rejects_unknown_purpose_before_calling_backend(batched):
+    from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+
+    backend = SimpleNamespace(allocate=MagicMock(), batched_allocate=MagicMock())
+    manager = StorageManager.__new__(StorageManager)
+    manager.allocator_backend = backend
+    with pytest.raises(ValueError, match="Unknown allocation purpose"):
+        if batched:
+            manager.batched_allocate(_SHAPE, _DTYPE, 1, purpose="prelaod")
+        else:
+            manager.allocate(_SHAPE, _DTYPE, purpose="prelaod")
+    backend.allocate.assert_not_called()
+    backend.batched_allocate.assert_not_called()
 
 
 def _key(key_id: int) -> CacheEngineKey:
@@ -468,9 +509,7 @@ def test_watermark_reclaim_admits_store_when_the_slots_fit():
         resident = _fill(backend)
         assert len(resident) >= 4
         slot_bytes = backend.aligned_store_slot_bytes()
-        span = backend.ensure_free_chunks(
-            4, span_bytes=slot_bytes
-        )
+        span = backend.ensure_free_chunks(4, span_bytes=slot_bytes)
         assert span >= 4
         held = []
         for _ in range(4):
