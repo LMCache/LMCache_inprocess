@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -53,6 +54,7 @@ def test_unused_prefetch_released_after_wait_for_save(scenario, ongoing):
         if ongoing:
             assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
             manager = StorageManager.__new__(StorageManager)
+            manager._tier_state_lock = threading.RLock()
             manager.event_manager = events
             manager.async_lookup_server = SimpleNamespace(
                 send_response_to_scheduler=MagicMock()
@@ -121,6 +123,7 @@ def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
         if ongoing:
             assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
             manager = StorageManager.__new__(StorageManager)
+            manager._tier_state_lock = threading.RLock()
             manager.event_manager = events
             manager.async_lookup_server = SimpleNamespace(
                 send_response_to_scheduler=MagicMock()

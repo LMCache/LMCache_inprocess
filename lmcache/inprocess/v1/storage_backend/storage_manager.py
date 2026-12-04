@@ -63,6 +63,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _locked_tier_state(method):
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._tier_state_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 # Helper function to get the class name of the backend
 def get_backend_cname(backend: StorageBackendInterface) -> str:
     return backend.__class__.__name__
@@ -281,6 +290,7 @@ class StorageManager:
         self.async_serializer: Optional[AsyncSerializer] = None
         self.tier_queue = TierWorkerQueue()
         # lookup_id -> epoch of the attempt that was cancelled.
+        self._tier_state_lock = threading.RLock()
         self._tier_abort: dict[str, int] = {}
         self._tier_cancelled: dict[str, set[int]] = {}
         self._tier_open: set[str] = set()
@@ -622,10 +632,11 @@ class StorageManager:
             res = task.result()
         except (Exception, asyncio.CancelledError):
             logger.exception("Prefetch failed for lookup id %s", lookup_id)
-            self.tier_queue.finish(lookup_id)
-            abandoned = self.event_manager.publish_or_take_abandoned(
-                EventType.LOADING, lookup_id, task
-            )
+            with self._tier_state_lock:
+                self.tier_queue.finish(lookup_id)
+                abandoned = self.event_manager.publish_or_take_abandoned(
+                    EventType.LOADING, lookup_id, task
+                )
             if self._split_metadata_lookup_enabled():
                 self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
                 return
@@ -704,11 +715,12 @@ class StorageManager:
                     subsequent_tier.clear()
                 break
 
-        self.tier_queue.finish(lookup_id)
-        aborted = self._consume_tier_abort(lookup_id, epoch)
-        owned = self.event_manager.publish_or_take_abandoned(
-            EventType.LOADING, lookup_id, task, force_take=aborted
-        )
+        with self._tier_state_lock:
+            self.tier_queue.finish(lookup_id)
+            aborted = self._consume_tier_abort(lookup_id, epoch)
+            owned = self.event_manager.publish_or_take_abandoned(
+                EventType.LOADING, lookup_id, task, force_take=aborted
+            )
         if owned:
             self._release_prefetch_result(res)
             if self._split_metadata_lookup_enabled():
@@ -813,11 +825,12 @@ class StorageManager:
         # we also keep track of the keys for each tier and each chunk
         loading_task_keys: list[list[CacheEngineKey]] = []
         split = self._split_metadata_lookup_enabled()
-        if split and self._consume_cancelled_epoch(lookup_id, epoch):
-            # Cleanup arrived before this attempt was marked open. Do not pin.
-            return
         if split:
-            self._track_tier_lookup(lookup_id, epoch)
+            with self._tier_state_lock:
+                if self._consume_cancelled_epoch(lookup_id, epoch):
+                    # Cleanup arrived before this attempt was marked open.
+                    return
+                self._track_tier_lookup(lookup_id, epoch)
         try:
             if split and self._abort_matches(lookup_id, epoch):
                 self._consume_tier_abort(lookup_id, epoch)
@@ -900,42 +913,38 @@ class StorageManager:
                 keys = keys[num_hit_keys:]
 
             if defer:
-                if self._abort_matches(lookup_id, epoch):
-                    # The scheduler cancelled while contains was still running.
-                    # Drop the pins and do not queue a GET.
-                    self._unpin_deferred(deferred_tiers)
-                    self._consume_tier_abort(lookup_id, epoch)
-                    return
-                hit_tokens = (
-                    cum_chunk_lengths_total[num_total_hit_chunks]
-                    if num_total_hit_chunks
-                    else 0
-                )
-                # Metadata only. A miss does not start a GET. A positive hit
-                # is queued before the ACK so a GET that is already reading
-                # cannot leave the scheduler waiting for a body we dropped.
-                if hit_tokens <= 0:
-                    self._send_tier_ack(lookup_id, 0, "lookup", epoch)
-                    self.tier_queue.note_lookup(lookup_id, 0, None)
-                    return
-                load = TierLoad(
-                    num_chunks=num_total_hit_chunks,
-                    tiers=deferred_tiers,
-                    cum_chunk_lengths_total=cum_chunk_lengths_total,
-                    tier_expected_chunks=list(tier_expected_chunks),
-                    keys_per_chunk=keys_per_chunk,
-                    epoch=epoch,
-                )
-                accepted, replaced = self.tier_queue.note_lookup(
-                    lookup_id, hit_tokens, load
-                )
-                if replaced is not None:
-                    self._unpin_tier_load(replaced)
-                if not accepted:
-                    self._unpin_deferred(deferred_tiers)
-                    self._send_tier_ack(lookup_id, 0, "lookup", epoch)
-                    return
-                self._send_tier_ack(lookup_id, hit_tokens, "lookup", epoch)
+                with self._tier_state_lock:
+                    if self._abort_matches(lookup_id, epoch):
+                        self._unpin_deferred(deferred_tiers)
+                        self._consume_tier_abort(lookup_id, epoch)
+                        return
+                    hit_tokens = (
+                        cum_chunk_lengths_total[num_total_hit_chunks]
+                        if num_total_hit_chunks
+                        else 0
+                    )
+                    if hit_tokens <= 0:
+                        self._send_tier_ack(lookup_id, 0, "lookup", epoch)
+                        self.tier_queue.note_lookup(lookup_id, 0, None)
+                        return
+                    load = TierLoad(
+                        num_chunks=num_total_hit_chunks,
+                        tiers=deferred_tiers,
+                        cum_chunk_lengths_total=cum_chunk_lengths_total,
+                        tier_expected_chunks=list(tier_expected_chunks),
+                        keys_per_chunk=keys_per_chunk,
+                        epoch=epoch,
+                    )
+                    accepted, replaced = self.tier_queue.note_lookup(
+                        lookup_id, hit_tokens, load
+                    )
+                    if replaced is not None:
+                        self._unpin_tier_load(replaced)
+                    if not accepted:
+                        self._unpin_deferred(deferred_tiers)
+                        self._send_tier_ack(lookup_id, 0, "lookup", epoch)
+                        return
+                    self._send_tier_ack(lookup_id, hit_tokens, "lookup", epoch)
                 self._schedule_tier_drain()
                 return
 
@@ -988,7 +997,8 @@ class StorageManager:
             )
         finally:
             if split:
-                self._tier_open.discard(lookup_id)
+                with self._tier_state_lock:
+                    self._tier_open.discard(lookup_id)
 
     def _split_metadata_lookup_enabled(self) -> bool:
         cfg = getattr(self, "config", None)
@@ -1150,20 +1160,21 @@ class StorageManager:
                         return True
                     return free_now - reserved_bytes >= chunk_bytes * load.num_chunks
 
-                item = self.tier_queue.take_next_fitting(fits)
-                if item is None:
-                    break
-                lookup_id, load = item
-                if self._abort_matches(lookup_id, load.epoch):
-                    self._consume_tier_abort(lookup_id, load.epoch)
-                    self.tier_queue.finish(lookup_id)
-                    self._unpin_tier_load(load)
-                    continue
-                if aligned is not None:
-                    reserved += aligned * load.num_chunks
-                self._send_tier_ack(lookup_id, 0, "reading", load.epoch)
-                self._launch_tier_get(lookup_id, load)
-                started = True
+                with self._tier_state_lock:
+                    item = self.tier_queue.take_next_fitting(fits)
+                    if item is None:
+                        break
+                    lookup_id, load = item
+                    if self._abort_matches(lookup_id, load.epoch):
+                        self._consume_tier_abort(lookup_id, load.epoch)
+                        self.tier_queue.finish(lookup_id)
+                        self._unpin_tier_load(load)
+                        continue
+                    if aligned is not None:
+                        reserved += aligned * load.num_chunks
+                    self._send_tier_ack(lookup_id, 0, "reading", load.epoch)
+                    self._launch_tier_get(lookup_id, load)
+                    started = True
             if started:
                 with self._tier_bytes_lock():
                     self._tier_release_hold = 0
@@ -1237,6 +1248,7 @@ class StorageManager:
             )
         )
 
+    @_locked_tier_state
     def note_tier_lookup_started(self, lookup_id: str, epoch: int = 0) -> None:
         """Record that a lookup is open before its coroutine is scheduled.
 
@@ -1249,6 +1261,7 @@ class StorageManager:
             return
         self._track_tier_lookup(lookup_id, int(epoch))
 
+    @_locked_tier_state
     def abort_tier_load(self, lookup_id: str, epoch: int = 0) -> bool:
         """Drop a queued GET. A GET already running is released when it finishes.
 
@@ -1313,6 +1326,7 @@ class StorageManager:
         self._remember_cancelled_epoch(lookup_id, epoch)
         return False
 
+    @_locked_tier_state
     def _remember_cancelled_epoch(self, lookup_id: str, epoch: int) -> None:
         cancelled = getattr(self, "_tier_cancelled", None)
         if not isinstance(cancelled, dict):
@@ -1324,6 +1338,7 @@ class StorageManager:
             cancelled[lookup_id] = bucket
         bucket.add(int(epoch))
 
+    @_locked_tier_state
     def _cancelled_epoch(self, lookup_id: str, epoch: int) -> bool:
         cancelled = getattr(self, "_tier_cancelled", None)
         if not isinstance(cancelled, dict):
@@ -1331,6 +1346,7 @@ class StorageManager:
         bucket = cancelled.get(lookup_id)
         return bool(bucket) and int(epoch) in bucket
 
+    @_locked_tier_state
     def _consume_cancelled_epoch(self, lookup_id: str, epoch: int) -> bool:
         if not self._cancelled_epoch(lookup_id, epoch):
             return False
@@ -1340,6 +1356,7 @@ class StorageManager:
             self._tier_cancelled.pop(lookup_id, None)
         return True
 
+    @_locked_tier_state
     def _track_tier_lookup(self, lookup_id: str, epoch: int) -> None:
         if lookup_id not in self._tier_open:
             stale = self._tier_abort.get(lookup_id)
@@ -1354,6 +1371,7 @@ class StorageManager:
         self._tier_epoch_inflight[lookup_id] = epoch
         self._tier_open.add(lookup_id)
 
+    @_locked_tier_state
     def _abort_matches(self, lookup_id: str, epoch: int) -> bool:
         aborted = getattr(self, "_tier_abort", None)
         if not aborted or lookup_id not in aborted:
@@ -1362,6 +1380,7 @@ class StorageManager:
             return aborted.get(lookup_id) == int(epoch)
         return True
 
+    @_locked_tier_state
     def _consume_tier_abort(self, lookup_id: str, epoch: int) -> bool:
         if not self._abort_matches(lookup_id, epoch):
             return False

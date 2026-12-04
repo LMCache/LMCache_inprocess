@@ -65,6 +65,16 @@ source/wheel builds and package checks passed. Cleanup before event registration
 tier-state races, overlapping generations, backend failures and real devices
 remain open. This change is local and has not been pushed.
 
+### Tier state and cancellation
+
+A reentrant lock now protects tier-state transitions, queue publication,
+the transition from waiting to a registered read, and completion ownership.
+Controlled thread tests cover cancellation during queue publication and read
+event registration; the combined suite passed 154 tests with vLLM/device
+stubs. Ruff, Python compilation, source/wheel builds and package checks
+passed. Overlapping generations, backend stalls, message loss and actual
+vLLM/GPU behavior remain unverified. This change is local and not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or

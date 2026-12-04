@@ -6,6 +6,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 import asyncio
+import threading
 
 # Third Party
 import pytest
@@ -319,6 +320,7 @@ class _Ack:
 def _manager(split: bool, backend: _Backend):
     storage_manager = _storage_manager_cls()
     manager = storage_manager.__new__(storage_manager)
+    manager._tier_state_lock = threading.RLock()
     manager.config = SimpleNamespace(
         split_metadata_lookup=split,
         enable_async_loading=True,

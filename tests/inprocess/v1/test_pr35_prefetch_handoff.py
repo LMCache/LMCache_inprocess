@@ -49,6 +49,7 @@ def test_cleanup_handoffs_prefetch_result_once(timing):
         engine = LMCacheEngine.__new__(LMCacheEngine)
         engine.event_manager = events
         manager = StorageManager.__new__(StorageManager)
+        manager._tier_state_lock = threading.RLock()
         manager.event_manager = events
         manager.async_lookup_server = SimpleNamespace(
             send_response_to_scheduler=MagicMock()
@@ -102,6 +103,7 @@ def test_stale_cleanup_does_not_abandon_running_new_epoch():
         engine = LMCacheEngine.__new__(LMCacheEngine)
         engine.event_manager = events
         manager = StorageManager.__new__(StorageManager)
+        manager._tier_state_lock = threading.RLock()
         manager.event_manager = events
         manager.async_lookup_server = SimpleNamespace(
             send_response_to_scheduler=MagicMock()
