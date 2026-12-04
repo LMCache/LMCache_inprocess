@@ -2,6 +2,19 @@
 
 ## Local PR #35 integration status
 
+### Disk write split candidate
+
+A separate local clone at `.git/pr35-disk-put-candidate`, based on `15b228d`,
+isolates the disk-write thread pool and its tests in commit `9103c33`. Its
+isolated WSL storage regression passed 89 tests. In both copies, failed disk
+write submission or execution now removes the failed key from the cache policy
+along with its reservation and in-flight marker; the integration regression
+passed 401 tests. Both runs had 23 disk-worker teardown warnings. Ruff, Python
+compilation, source/wheel builds and package checks passed. The candidate has
+not been pushed; the other PR changes remain in the integration copy. Current
+upstream compatibility, disk performance and concurrent usage accounting still
+need verification.
+
 ### Lookup epoch through retrieval
 
 Split lookup records its generation in the load specification and passes it

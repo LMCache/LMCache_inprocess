@@ -12,6 +12,7 @@ import torch
 
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey
+from lmcache.inprocess.v1.storage_backend.cache_policy import get_cache_policy
 from lmcache.inprocess.v1.storage_backend.local_disk_backend import (
     LocalDiskBackend,
     LocalDiskWorker,
@@ -90,6 +91,24 @@ def test_try_insert_put_task_is_atomic() -> None:
 
     assert results.count(True) == 1
     assert worker.put_tasks == {key}
+
+
+def test_submit_failure_releases_reservation_and_reference() -> None:
+    key = _create_key(12)
+    backend = _create_backend(current_cache_size=7, max_cache_size=100, entries={})
+    backend.cache_policy = get_cache_policy("LFU")
+    memory_obj = _create_memory_obj(10)
+    cast(MagicMock, backend.disk_worker.submit_put).side_effect = RuntimeError(
+        "injected submit failure"
+    )
+    backend.submit_put_task(key, memory_obj)
+    assert backend.current_cache_size == 7
+    assert key not in backend.disk_worker.put_tasks
+    assert key not in backend.dict
+    assert key not in backend.cache_policy.key_to_freq
+    assert not backend.cache_policy.freq_to_keys
+    cast(MagicMock, memory_obj.ref_count_up).assert_called_once_with()
+    cast(MagicMock, memory_obj.ref_count_down).assert_called_once_with()
 
 
 def test_rejected_put_can_be_retried_after_capacity_is_released() -> None:
@@ -320,8 +339,10 @@ def test_failed_write_drops_ref_and_put_task() -> None:
     thread.start()
     worker = LocalDiskWorker(loop, max_workers=1)
     backend = _save_backend(worker)
+    backend.cache_policy = get_cache_policy("LFU")
     backend.current_cache_size = 4096
     key = _create_key(9)
+    backend.cache_policy.update_on_put(key)
     memory_obj = _save_memory_obj(4096)
 
     def failing_write(buffer, path) -> None:
@@ -344,4 +365,6 @@ def test_failed_write_drops_ref_and_put_task() -> None:
     assert key not in backend.dict
     assert backend.current_cache_size == 0
     assert backend.usage == 0
+    assert key not in backend.cache_policy.key_to_freq
+    assert not backend.cache_policy.freq_to_keys
     memory_obj.ref_count_down.assert_called_once_with()

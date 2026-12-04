@@ -487,9 +487,10 @@ class LocalDiskBackend(StorageBackendInterface):
         except Exception:
             logger.exception("Failed to submit disk put for key %s", key)
             memory_obj.ref_count_down()
-            self.disk_worker.remove_put_task(key)
             with self.disk_lock:
                 self.current_cache_size -= required_size
+                self.cache_policy.update_on_force_evict(key)
+                self.disk_worker.remove_put_task(key)
 
     # TODO(Jiayi): enable real batching
     def batched_submit_put_task(
@@ -879,8 +880,9 @@ class LocalDiskBackend(StorageBackendInterface):
             self.stats_monitor.update_local_storage_usage(self.usage)
             with self.disk_lock:
                 self.current_cache_size -= memory_obj.get_physical_size()
+                self.cache_policy.update_on_force_evict(key)
+                self.disk_worker.remove_put_task(key)
             memory_obj.ref_count_down()
-            self.disk_worker.remove_put_task(key)
             return
 
         # ref count down here because there's a ref_count_up in
