@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 
+import pytest
+
 from lmcache.inprocess.integration.vllm.lmcache_connector_v1 import (
     LMCacheConnectorV1Dynamic,
 )
@@ -79,6 +81,44 @@ def test_request_hook_starts_once_and_admits_ready():
     client.tier_admission.note("a", "preloaded", 8)
     assert impl.get_num_new_matched_tokens(req, 0) == 8
     assert client.sent == ["a"]
+
+
+def test_skip_prefix_cache_does_not_start_lookup():
+    client = Client()
+    impl = make_impl(client)
+    req = request("skip")
+    req.skip_reading_prefix_cache = True
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.sent == []
+    assert client.cancelled == []
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_skip_prefix_cache_retires_existing_lookup_once(ready):
+    client = Client()
+    impl = make_impl(client)
+    req = request("skip")
+    other = request("other")
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    assert impl.get_num_new_matched_tokens(other, 0) is None
+    if ready:
+        client.tier_admission.note("skip", "preloaded", 8)
+    req.skip_reading_prefix_cache = True
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.retired == ["skip"]
+    assert client.lookup_phase("other") == "pending"
+
+
+def test_skip_prefix_cache_in_legacy_mode():
+    client = Client()
+    impl = make_impl(client)
+    impl.config.split_metadata_lookup = False
+    req = request("skip")
+    req.skip_reading_prefix_cache = True
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.sent == [] and client.retired == []
 
 
 def test_binding_and_window_are_per_connector():

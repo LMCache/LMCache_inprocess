@@ -1708,6 +1708,14 @@ class LMCacheConnectorV1Impl:
         if self.lookup_client is None:
             return 0
 
+        if getattr(request, "skip_reading_prefix_cache", False):
+            if (
+                self._split_metadata_lookup_enabled()
+                and self.lookup_client.lookup_phase(req_id) != PHASE_ABSENT
+            ):
+                self.lookup_client.retire_lookup(req_id)
+            return 0
+
         lookup_epoch = 0
         if self._split_metadata_lookup_enabled():
             offered = offer_request_lookup(
