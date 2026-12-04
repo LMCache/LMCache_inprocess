@@ -1495,8 +1495,37 @@ class StorageManager:
                 )
             all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
         except BaseException:
+
+            def reclaim_started(done, tier):
+                try:
+                    result = done.result()
+                except (Exception, asyncio.CancelledError):
+                    return
+                if result is None:
+                    return
+                if (
+                    isinstance(tier.backend, LocalCPUBackend)
+                    and load.retain_cpu_pin_leases
+                    and len(set(tier.keys)) == len(tier.keys)
+                ):
+                    for obj in result:
+                        try:
+                            obj.ref_count_down()
+                        except Exception:
+                            logger.warning(
+                                "Failed to release CPU prefetch reference",
+                                exc_info=True,
+                            )
+                else:
+                    self._release_prefetch_result(
+                        [list(zip(tier.keys, result, strict=False))]
+                    )
+
             try:
-                for task in loading_tasks:
+                for tier, task in zip(load.tiers, loading_tasks, strict=False):
+                    task.add_done_callback(
+                        functools.partial(reclaim_started, tier=tier)
+                    )
                     task.cancel()
                 self.tier_queue.finish(lookup_id)
                 self._unpin_tier_load(load)

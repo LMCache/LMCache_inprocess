@@ -1629,6 +1629,68 @@ def test_split_second_get_start_failure_cancels_first_and_finishes_tracking(
     assert not manager.tier_queue.is_reading("A")
 
 
+def test_split_start_failure_reclaims_completed_cpu_result(cache_case, monkeypatch):
+    backend, manager = cache_case.backend, cache_case.engine.storage_manager
+    tracker = RetrievalLeases()
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=True, enable_async_loading=True
+    )
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    monkeypatch.setattr(manager, "_send_tier_ack", lambda *_args: None)
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)  # A separate request.
+    count, pins = asyncio.run(backend.batched_async_contains_with_pin_lease("A", [key]))
+    assert count == 1
+    first = TierRead(
+        backend=backend, keys=[key], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    second = TierRead(
+        backend=MagicMock(), keys=[], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    load = TierLoad(
+        num_chunks=2,
+        tiers=[first, second],
+        cum_chunk_lengths_total=[0, CHUNK_SIZE, 2 * CHUNK_SIZE],
+        tier_expected_chunks=[1, 1],
+        keys_per_chunk=1,
+        epoch=1,
+        lookup_pin_leases={backend: pins},
+        retain_cpu_pin_leases=True,
+        shutdown_leases=tracker,
+    )
+    assert manager.tier_queue.note_lookup("A", 2 * CHUNK_SIZE, load)[0]
+    assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
+    calls = 0
+
+    def schedule(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("second tier startup failed")
+        obj.ref_count_up()
+        future = asyncio.get_running_loop().create_future()
+        future.set_result([obj])
+        return future
+
+    monkeypatch.setattr(manager, "_schedule_prefetch_get", schedule)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="second tier startup failed"):
+            manager._launch_tier_get("A", load)
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if tracker._background == 0:
+                break
+        assert tracker._background == 0
+
+    asyncio.run(run())
+    assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+    assert not pins[0].active
+    assert backend.unpin(key)
+
+
 def test_aggregate_task_creation_failure_closes_coroutine(cache_case, monkeypatch):
     manager = cache_case.engine.storage_manager
     observed = []
