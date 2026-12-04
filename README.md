@@ -23,8 +23,9 @@ closes the notification sender. Controlled concurrency tests cover simultaneous
 close, submission, and callback reentry. Once shutdown starts, failed close
 attempts remain closed to new puts and can be retried. Worker shutdown tracks
 completed stages when the asynchronous executor fails before shutdown; read
-shutdown races remain unverified.
-The latest WSL disk and storage-manager regression passed 64 tests with RuntimeWarning treated as
+shutdown races remain unverified. A write callback attempting to close its own
+backend or worker receives an error instead of waiting for its own thread.
+The latest WSL disk and storage-manager regression passed 66 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from

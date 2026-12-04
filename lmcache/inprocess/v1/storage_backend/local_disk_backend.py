@@ -63,6 +63,7 @@ class LocalDiskWorker:
             thread_name_prefix="disk-put",
         )
         self.loop = loop
+        self._put_thread = threading.local()
         self._close_condition = threading.Condition()
         self._close_started = False
         self._closing = False
@@ -106,11 +107,22 @@ class LocalDiskWorker:
         :param kwargs: Keyword arguments for ``fn``.
         :raises RuntimeError: The worker has already been closed.
         """
+
+        def run_put():
+            self._put_thread.active = True
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._put_thread.active = False
+
         with self._close_condition:
             if self._close_started:
                 raise RuntimeError("LocalDiskWorker is closed")
-            future = self._write_pool.submit(fn, *args, **kwargs)
+            future = self._write_pool.submit(run_put)
         future.add_done_callback(self._log_write_future)
+
+    def is_put_thread(self) -> bool:
+        return bool(getattr(self._put_thread, "active", False))
 
     @staticmethod
     def _log_write_future(future: Future) -> None:
@@ -151,6 +163,8 @@ class LocalDiskWorker:
             return key in self.put_tasks
 
     def close(self):
+        if self.is_put_thread():
+            raise RuntimeError("Cannot close disk worker from its put thread")
         with self._close_condition:
             while self._closing:
                 self._close_condition.wait()
@@ -941,6 +955,9 @@ class LocalDiskBackend(StorageBackendInterface):
         return self.local_cpu_backend
 
     def close(self) -> None:
+        is_put_thread = getattr(self.disk_worker, "is_put_thread", None)
+        if callable(is_put_thread) and is_put_thread() is True:
+            raise RuntimeError("Cannot close disk backend from its put thread")
         with self._lifecycle_condition:
             while self._closing:
                 self._lifecycle_condition.wait()

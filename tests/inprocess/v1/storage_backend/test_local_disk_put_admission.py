@@ -34,6 +34,7 @@ def _create_key(key_id: int) -> CacheEngineKey:
 
 def _create_worker() -> LocalDiskWorker:
     worker = object.__new__(LocalDiskWorker)
+    worker._put_thread = threading.local()
     worker.put_lock = threading.Lock()
     worker.put_tasks = set()
     worker.submit_task = MagicMock(  # type: ignore[method-assign]
@@ -534,6 +535,64 @@ def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
             if closer.ident is not None:
                 closer.join(5)
         worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+@pytest.mark.parametrize("close_concurrently", [False, True])
+def test_put_callback_cannot_close_its_own_backend(close_concurrently: bool) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    started, proceed, callback_done = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    failures = []
+    backend.write_file = lambda *_args: (started.set(), proceed.wait(5))
+
+    def callback(_key):
+        for close_method in (backend.close, worker.close):
+            try:
+                close_method()
+            except RuntimeError as exc:
+                failures.append(str(exc))
+        callback_done.set()
+
+    closer = None
+    obj = _save_memory_obj(4096)
+    try:
+        backend.submit_put_task(_create_key(504), obj, on_complete_callback=callback)
+        assert started.wait(5)
+        if close_concurrently:
+            closer = threading.Thread(target=backend.close)
+            closer.start()
+            _wait_until(lambda: backend._closing)
+        proceed.set()
+        assert callback_done.wait(5)
+        if closer is not None:
+            closer.join(5)
+            assert not closer.is_alive()
+        else:
+            assert not backend._close_started
+            backend.close()
+        assert len(failures) == 2
+        assert all("put thread" in message for message in failures)
+        assert backend._closed and worker._closed
+        assert not worker.put_tasks
+        obj.ref_count_down.assert_called_once()
+    finally:
+        proceed.set()
+        if closer is not None:
+            closer.join(5)
+        if not worker._closed:
+            worker.close()
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(5)
         loop.close()
