@@ -9,6 +9,9 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import LMCacheConnectorV
 from lmcache.inprocess.integration.vllm import vllm_v1_adapter as adapter_module
 from lmcache.inprocess.v1 import config as config_module
 from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory
+from lmcache.inprocess.v1.lookup_client.hit_limit_lookup_client import (
+    HitLimitLookupClient,
+)
 from lmcache.inprocess.v1.lookup_client.chunk_statistics_lookup_client import (
     ChunkStatisticsLookupClient,
 )
@@ -36,7 +39,6 @@ def config(**kwargs):
     "option,value",
     [
         ("enable_scheduler_bypass_lookup", True),
-        ("hit_miss_ratio", 0.5),
         ("external_lookup_client", "plugin"),
     ],
 )
@@ -92,6 +94,7 @@ def test_scheduler_accepts_client_with_all_split_capabilities():
                 "retire",
                 "has_ready",
                 "generation",
+                "mark_unoffered_miss",
             )
         }
     )
@@ -188,7 +191,8 @@ def test_split_statistics_forwards_cancel_and_duplicate_submission():
     assert wrapper.lookup_phase("r") == "miss"
 
 
-def test_factory_creates_real_statistics_wrapper_for_split(monkeypatch):
+@pytest.mark.parametrize("hit_ratio", [None, 0.5])
+def test_factory_creates_real_statistics_wrapper_for_split(monkeypatch, hit_ratio):
     from lmcache.inprocess.v1.lookup_client import lmcache_async_lookup_client
 
     inner = Client()
@@ -200,6 +204,7 @@ def test_factory_creates_real_statistics_wrapper_for_split(monkeypatch):
         split_metadata_lookup=True,
         enable_async_loading=True,
         enable_chunk_statistics=True,
+        hit_miss_ratio=hit_ratio,
         extra_config={
             "chunk_statistics_mem_bf_expected_chunks": 1000,
             "chunk_statistics_mem_bf_false_positive_rate": 0.01,
@@ -225,3 +230,129 @@ def test_statistics_wrapper_cannot_mask_missing_inner_split_method():
     connector = make_impl(wrapper)
     with pytest.raises(ValueError, match="actual_lookup_client.cancel_lookup"):
         connector._validate_split_lookup_client()
+
+
+@pytest.mark.parametrize("ratio,expected", [(0.0, 8), (0.5, 4), (1.0, 0)])
+def test_split_hit_limit_keeps_results_stable_and_cleans_zero(ratio, expected):
+    inner = Client()
+    wrapper = HitLimitLookupClient(
+        inner, SimpleNamespace(hit_miss_ratio=ratio, chunk_size=4)
+    )
+    connector = make_impl(wrapper)
+    connector._validate_split_lookup_client()
+    req = request("limited")
+    assert connector.get_num_new_matched_tokens(req, 0) is None
+    inner.tier_admission.note("limited", "preloaded", 8)
+    assert connector.get_num_new_matched_tokens(req, 0) == expected
+    assert connector.get_num_new_matched_tokens(req, 0) == expected
+    assert inner.sent == ["limited"]
+    if expected == 0:
+        assert inner.retired == ["limited"]
+        assert wrapper._request_lengths == {}
+    else:
+        assert inner.retired == []
+        wrapper.retire_lookup("limited")
+        assert wrapper._request_lengths == {}
+
+
+def test_hit_limit_does_not_replace_length_for_duplicate_or_keep_failed_submit():
+    inner = Client()
+    wrapper = HitLimitLookupClient(
+        inner, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    assert wrapper.submit_lookup(list(range(12)), "r")
+    assert not wrapper.submit_lookup(list(range(100)), "r")
+    inner.tier_admission.note("r", "preloaded", 8)
+    assert wrapper.preloaded_tokens("r") == 4
+    wrapper.cancel_lookup("r")
+    assert wrapper._request_lengths == {}
+    inner.submit_lookup = MagicMock(side_effect=RuntimeError("send failed"))
+    with pytest.raises(RuntimeError, match="send failed"):
+        wrapper.submit_lookup([1], "new")
+    assert wrapper._request_lengths == {}
+
+
+def test_split_nested_statistics_and_hit_limit():
+    inner = Client()
+    limited = HitLimitLookupClient(
+        inner, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    wrapper = statistics_wrapper(limited)
+    connector = make_impl(wrapper)
+    connector._validate_split_lookup_client()
+    req = request("nested")
+    assert connector.get_num_new_matched_tokens(req, 0) is None
+    inner.tier_admission.note("nested", "preloaded", 8)
+    assert connector.get_num_new_matched_tokens(req, 0) == 4
+    assert connector.get_num_new_matched_tokens(req, 0) == 4
+    wrapper.recorder.record_async.assert_called_once_with(req.all_token_ids, "nested")
+    wrapper.retire_lookup("nested")
+    assert not limited._request_lengths
+
+
+def test_nested_wrapper_cannot_hide_incomplete_base_client():
+    inner = Client()
+    inner.retire_lookup = None
+    limited = HitLimitLookupClient(
+        inner, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    connector = make_impl(statistics_wrapper(limited))
+    with pytest.raises(ValueError, match="actual_lookup_client.retire_lookup"):
+        connector._validate_split_lookup_client()
+
+
+def test_zero_capped_ready_then_skip_does_not_retire_twice():
+    inner = Client()
+    wrapper = HitLimitLookupClient(
+        inner, SimpleNamespace(hit_miss_ratio=1.0, chunk_size=4)
+    )
+    connector = make_impl(wrapper)
+    req = request("r")
+    assert connector.get_num_new_matched_tokens(req, 0) is None
+    inner.tier_admission.note("r", "preloaded", 8)
+    assert connector.get_num_new_matched_tokens(req, 0) == 0
+    req.skip_reading_prefix_cache = True
+    assert connector.get_num_new_matched_tokens(req, 0) == 0
+    assert inner.retired == ["r"]
+
+
+def test_concurrent_duplicate_submissions_keep_accepted_length():
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    results = []
+
+    def submit(tokens, _lookup_id, _configs=None):
+        calls.append(len(tokens))
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(3)
+            return True
+        return False
+
+    inner = SimpleNamespace(submit_lookup=submit, preloaded_tokens=lambda _id: 8)
+    wrapper = HitLimitLookupClient(
+        inner, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    first = threading.Thread(
+        target=lambda: results.append(wrapper.submit_lookup(list(range(12)), "r"))
+    )
+    second = threading.Thread(
+        target=lambda: results.append(wrapper.submit_lookup(list(range(100)), "r"))
+    )
+    try:
+        first.start()
+        assert entered.wait(3)
+        second.start()
+        assert calls == [12]
+        release.set()
+        first.join(3)
+        second.join(3)
+        assert not first.is_alive() and not second.is_alive()
+        assert results == [True, False]
+        assert wrapper.preloaded_tokens("r") == 4
+        assert wrapper._request_lengths == {"r": 12}
+    finally:
+        release.set()
+        first.join(3)
+        if second.ident is not None:
+            second.join(3)

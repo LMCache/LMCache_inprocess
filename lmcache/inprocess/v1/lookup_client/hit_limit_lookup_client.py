@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from typing import TYPE_CHECKING, Optional, Union
+import threading
 
 # First Party
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
@@ -30,6 +31,8 @@ class HitLimitLookupClient(LookupClientInterface):
         assert config.hit_miss_ratio is not None and 0 <= config.hit_miss_ratio <= 1
         self.actual_lookup_client = actual_lookup_client
         self.config = config
+        self._length_lock = threading.Lock()
+        self._request_lengths: dict[str, int] = {}
         logger.info(
             "create HitLimitLookupClient succeed, "
             "the hit ratio upper is %s, chunk size is %s",
@@ -52,43 +55,79 @@ class HitLimitLookupClient(LookupClientInterface):
             lookup_id,
             request_configs,
         )
-        if result is not None:
-            total_tokens_length = len(token_ids)
-            assert result <= total_tokens_length
-            current_hit_ratio = 0.0
-            if total_tokens_length > 0:
-                current_hit_ratio = result / total_tokens_length
-            # limit the hit tokens
-            hit_ratio_upper = 1 - self.config.hit_miss_ratio
-            if current_hit_ratio > hit_ratio_upper:
-                origin_result = result
-                # align to chunk size
-                chunk_size = self.config.chunk_size
-                new_result = (
-                    int(total_tokens_length * hit_ratio_upper)
-                    // chunk_size
-                    * chunk_size
-                )
-                # check again
-                result = min(result, new_result)
-                logger.debug(
-                    "hit ratio upper: %s is smaller than "
-                    "the real hit ratio %s, "
-                    "the origin result is %s, "
-                    "the new result is %s, the final result is %s",
-                    hit_ratio_upper,
-                    current_hit_ratio,
-                    origin_result,
-                    new_result,
-                    result,
-                )
+        return self._limit(result, len(token_ids))
+
+    def _limit(self, result: Optional[int], token_count: int) -> Optional[int]:
+        if result is None:
+            return None
+        assert result <= token_count
+        hit_ratio_upper = 1 - self.config.hit_miss_ratio
+        if token_count > 0 and result / token_count > hit_ratio_upper:
+            cap = int(token_count * hit_ratio_upper) // self.config.chunk_size
+            result = min(result, cap * self.config.chunk_size)
         return result
+
+    @property
+    def tier_admission(self):
+        return self.actual_lookup_client.tier_admission
+
+    def submit_lookup(
+        self,
+        token_ids: Union["torch.Tensor", list[int]],
+        lookup_id: str,
+        request_configs: Optional[dict] = None,
+    ) -> bool:
+        with self._length_lock:
+            inserted = lookup_id not in self._request_lengths
+            if inserted:
+                self._request_lengths[lookup_id] = len(token_ids)
+            try:
+                accepted = self.actual_lookup_client.submit_lookup(
+                    token_ids, lookup_id, request_configs
+                )
+            except BaseException:
+                if inserted:
+                    self._request_lengths.pop(lookup_id, None)
+                raise
+            if not accepted and inserted:
+                self._request_lengths.pop(lookup_id, None)
+            return accepted
+
+    def lookup_phase(self, lookup_id: str):
+        return self.actual_lookup_client.lookup_phase(lookup_id)
+
+    def lookup_offered_at(self, lookup_id: str):
+        return self.actual_lookup_client.lookup_offered_at(lookup_id)
+
+    def preloaded_tokens(self, lookup_id: str) -> int:
+        value = self.actual_lookup_client.preloaded_tokens(lookup_id)
+        with self._length_lock:
+            length = self._request_lengths.get(lookup_id)
+        if length is None:
+            return 0
+        return int(self._limit(value, length) or 0)
+
+    def cancel_lookup(self, lookup_id: str) -> None:
+        self.actual_lookup_client.cancel_lookup(lookup_id)
+        with self._length_lock:
+            self._request_lengths.pop(lookup_id, None)
+
+    def retire_lookup(self, lookup_id: str) -> None:
+        self.actual_lookup_client.retire_lookup(lookup_id)
+        with self._length_lock:
+            self._request_lengths.pop(lookup_id, None)
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         self.actual_lookup_client.clear_lookup_status(lookup_id)
+        with self._length_lock:
+            self._request_lengths.pop(lookup_id, None)
 
     def supports_producer_reuse(self) -> bool:
         return self.actual_lookup_client.supports_producer_reuse()
 
     def close(self) -> None:
-        self.actual_lookup_client.close()
+        try:
+            self.actual_lookup_client.close()
+        finally:
+            with self._length_lock:
+                self._request_lengths.clear()

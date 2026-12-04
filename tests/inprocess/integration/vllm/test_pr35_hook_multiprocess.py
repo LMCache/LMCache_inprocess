@@ -17,6 +17,9 @@ from unittest.mock import MagicMock
 from lmcache.inprocess.v1.lookup_client.chunk_statistics_lookup_client import (
     ChunkStatisticsLookupClient,
 )
+from lmcache.inprocess.v1.lookup_client.hit_limit_lookup_client import (
+    HitLimitLookupClient,
+)
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupClient,
@@ -76,11 +79,12 @@ def wait_for_file(path, process, timeout=30):
     raise AssertionError(f"worker did not produce {path.name}")
 
 
+@pytest.mark.parametrize("hit_ratio", [None, 0.5, 1.0])
 @pytest.mark.parametrize("statistics", [False, True])
 @pytest.mark.parametrize("hbm_free", [False, True])
 @pytest.mark.parametrize("skip_phase", [None, "pending", "ready"])
 def test_request_hook_uses_real_ipc_across_processes(
-    tmp_path, hbm_free, skip_phase, statistics
+    tmp_path, hbm_free, skip_phase, statistics, hit_ratio
 ):
     engine_id = "pr35_" + uuid.uuid4().hex[:12]
     context = zmq.Context()
@@ -112,10 +116,15 @@ def test_request_hook_uses_real_ipc_across_processes(
             (),
             {"process_tokens": lambda self, tokens, make_key: [(0, 4, 123)]},
         )()
+        active_client = client
+        if hit_ratio is not None:
+            active_client = HitLimitLookupClient(
+                active_client, SimpleNamespace(hit_miss_ratio=hit_ratio, chunk_size=4)
+            )
         wrapper = None
         if statistics:
             wrapper = ChunkStatisticsLookupClient.__new__(ChunkStatisticsLookupClient)
-            wrapper.actual_lookup_client = client
+            wrapper.actual_lookup_client = active_client
             wrapper.lock = threading.RLock()
             wrapper.enabled = True
             wrapper.request_seen = set()
@@ -124,7 +133,7 @@ def test_request_hook_uses_real_ipc_across_processes(
             wrapper.check_exit_time = 0.0
             wrapper.recorder = SimpleNamespace(record_async=MagicMock())
             wrapper._check_exit_conditions = MagicMock()
-        impl = make_impl(wrapper if wrapper is not None else client)
+        impl = make_impl(wrapper if wrapper is not None else active_client)
         if hbm_free:
             impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
         req = request("request")
@@ -144,7 +153,8 @@ def test_request_hook_uses_real_ipc_across_processes(
         if skip_phase == "pending":
             assert client.lookup_phase("request") == "absent"
         else:
-            assert impl.get_num_new_matched_tokens(req, 0) == 8
+            expected = 8 if hit_ratio is None else (4 if hit_ratio == 0.5 else 0)
+            assert impl.get_num_new_matched_tokens(req, 0) == expected
             if skip_phase == "ready":
                 req.skip_reading_prefix_cache = True
                 assert impl.get_num_new_matched_tokens(req, 0) == 0
@@ -154,7 +164,7 @@ def test_request_hook_uses_real_ipc_across_processes(
             wrapper.recorder.record_async.assert_called_once_with(
                 req.all_token_ids, "request"
             )
-        if skip_phase is None:
+        if skip_phase is None and hit_ratio != 1.0:
             client.retire_lookup("request")
         wait_for_file(tmp_path / "cleanup", process)
         assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]

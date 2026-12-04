@@ -56,8 +56,10 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
 )
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
+    PHASE_MISS,
     PHASE_PENDING,
     PHASE_QUEUED,
+    PHASE_READY,
     admission_cancels_lookup,
     admission_tokens,
     forget_preempt,
@@ -1610,13 +1612,24 @@ class LMCacheConnectorV1Impl:
         missing = [
             name for name in methods if not callable(getattr(client, name, None))
         ]
-        wrapped = getattr(client, "actual_lookup_client", None)
-        if wrapped is not None and wrapped is not client:
+        wrapped = client
+        seen = set()
+        for _ in range(16):
+            seen.add(id(wrapped))
+            nested = getattr(wrapped, "actual_lookup_client", None)
+            if nested is None:
+                break
+            if id(nested) in seen:
+                missing.append("actual_lookup_client cycle")
+                break
+            wrapped = nested
             missing.extend(
                 f"actual_lookup_client.{name}"
                 for name in methods
                 if not callable(getattr(wrapped, name, None))
             )
+        else:
+            missing.append("actual_lookup_client nesting limit")
         admission = getattr(client, "tier_admission", None)
         missing.extend(
             f"tier_admission.{name}"
@@ -1627,6 +1640,7 @@ class LMCacheConnectorV1Impl:
                 "retire",
                 "has_ready",
                 "generation",
+                "mark_unoffered_miss",
             )
             if not callable(getattr(admission, name, None))
         )
@@ -1729,7 +1743,8 @@ class LMCacheConnectorV1Impl:
         if getattr(request, "skip_reading_prefix_cache", False):
             if (
                 self._split_metadata_lookup_enabled()
-                and self.lookup_client.lookup_phase(req_id) != PHASE_ABSENT
+                and self.lookup_client.lookup_phase(req_id)
+                not in (PHASE_ABSENT, PHASE_MISS)
             ):
                 self.lookup_client.retire_lookup(req_id)
             elif not self._split_metadata_lookup_enabled():
@@ -1785,6 +1800,11 @@ class LMCacheConnectorV1Impl:
             )
             if admission_cancels_lookup(phase, admitted):
                 self.lookup_client.cancel_lookup(req_id)
+            elif admitted == 0 and phase == PHASE_READY:
+                # A wrapper may cap a preloaded hit to zero. Release the
+                # completed prefetch and keep the decision stable.
+                self.lookup_client.retire_lookup(req_id)
+                admission.mark_unoffered_miss(req_id)
             elif admitted == 0 and phase == PHASE_ABSENT:
                 admission.mark_unoffered_miss(req_id)
             if admitted is None:

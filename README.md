@@ -134,8 +134,9 @@ patch. Host-memory return now uses a public storage-manager notification. CPU
 and disk async lease lookups do not accumulate synchronous lookup keys. Default
 async lookups retain cleanup requests that arrive before event registration.
 Controlled adapter tests cover admission fallback for PD and CPU configurations.
-Split lookup supports the chunk-statistics wrapper; hit limiting, scheduler
-bypass and external lookup clients remain unsupported with split lookup.
+Split lookup supports chunk-statistics and hit-limiting wrappers, including
+both together. Scheduler bypass and external lookup clients remain unsupported
+with split lookup.
 P2P deferred lookups carry attempt-specific peer information for cleanup;
 cancelled GETs retain buffers until the controlled transfer completes, and
 pre-send allocation and index failures release acquired buffers. Not yet verified: real vLLM/GPU and multi-process operation, all backend

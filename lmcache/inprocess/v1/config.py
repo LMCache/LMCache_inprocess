@@ -722,10 +722,8 @@ def validate_split_lookup_config(config) -> None:
         and getattr(config, "enable_async_loading", False)
     ):
         return
-    ratio = getattr(config, "hit_miss_ratio", None)
     if (
         getattr(config, "enable_scheduler_bypass_lookup", False)
-        or (ratio is not None and 0 <= ratio <= 1)
         or getattr(config, "external_lookup_client", None) is not None
     ):
         raise ValueError(

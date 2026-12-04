@@ -4,7 +4,7 @@
 
 本表用于定位证据，不代表对应问题已解决。候选测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、完整部署和远端 PR 状态需另行核验。候选尚未完整拆分；调度 hook、重复读取与磁盘候选已在本地组合并经受控测试，真实 vLLM/GPU 和完整运行时尚未验证。
 
-“候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的本地异步 CPU/磁盘重复读取已在本地默认启用；其他后端和逐层模式尚未实现或验证。编号 6 的 chunk statistics 包装已本地支持；命中率限制、bypass 和外部客户端组合仍被拒绝。所有条目都需要按当前最终 diff 和适用场景重新核验。
+“候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的本地异步 CPU/磁盘重复读取已在本地默认启用；其他后端和逐层模式尚未实现或验证。编号 6 的 chunk statistics 与命中率限制包装已本地支持；bypass 和外部客户端组合仍被拒绝。所有条目都需要按当前最终 diff 和适用场景重新核验。
 
 | 序号 | 邮件级别 | 原评审主题 | 线索与下一步 |
 | --- | --- | --- | --- |
@@ -13,7 +13,7 @@
 | 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | PR #35 与上游 main 整合计划 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | tier 查询和读取交接的线程同步计划 |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
-| 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计包装见 [计划](pr35-split-statistics-plan.md)，其他包装仍待处理 |
+| 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计及命中率限制包装见 [统计计划](pr35-split-statistics-plan.md) 和 [限额计划](pr35-split-hit-limit-plan.md)，bypass 与外部客户端仍待处理 |
 | 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | epoch 0 清理已完成预取计划 |
 | 8 | major | Per-request tier dictionaries grow without bound | 分层请求代次记录回收计划；worker 查询进行中代次的完成回收计划 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |
