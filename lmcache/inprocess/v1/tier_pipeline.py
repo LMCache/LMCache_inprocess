@@ -389,8 +389,3 @@ class TierAdmission:
         self._preloaded.pop(key, None)
         self._offered_at.pop(key, None)
         self._order = [item for item in self._order if item != key]
-
-
-def forget_preempt(preempt_seen: dict[str, int], req_id: str) -> None:
-    """Drop one request's preemption count after that request has finished."""
-    preempt_seen.pop(str(req_id), None)

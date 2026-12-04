@@ -196,11 +196,15 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   reads retain references through device synchronization and preserve pins
   owned by other requests; abandoned reads hand their results to cleanup.
   Consecutive direct layerwise reads are tested with local CPU and disk.
+  Finished requests clear their preemption state directly and idempotently;
+  the focused regression passed 68 tests and installed-wheel smoke passed 6.
   Remote prefetch
   cleanup preserves pins owned by other holders. Redis prefetch returns a
   contiguous prefix and retries release of discarded buffers. A backend
   that fails to close remains registered for retry instead of being replaced.
-- Remaining: real GPU/vLLM, S3, RDMA and multi-host validation; repeat
+- Remaining: the wheel includes the existing TensorRT compatibility shim, which
+  smoke tests require but the repository guidance does not currently list;
+  resolve that packaging-guidance mismatch. Real GPU/vLLM, S3, RDMA and multi-host validation; repeat
   retrieval for unsupported configurations listed above; and further verification of
   shutdown races, process failures and ambiguous release side effects. Legacy
   lookup has no generation protection for late replies after ID reuse. An

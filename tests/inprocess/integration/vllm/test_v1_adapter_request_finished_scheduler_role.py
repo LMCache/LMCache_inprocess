@@ -152,6 +152,7 @@ def test_finished_request_removes_only_its_pending_scheduler_state(aborted):
     client = _FakeLookupClient()
     connector = _make_connector(engine=None, lookup_client=client, async_loading=True)
     connector._requests_priority = {"done": 1, "other": 2}
+    connector._tier_preempt_seen = {"done": 3, "other": 4}
     connector.load_specs = {"done": object(), "other": object()}
     tracker = object()
     connector._request_trackers["done"] = tracker
@@ -162,6 +163,7 @@ def test_finished_request_removes_only_its_pending_scheduler_state(aborted):
     assert connector.request_finished(request, []) == (False, None)
     assert connector.request_finished(request, []) == (False, None)
     assert connector._requests_priority == {"other": 2}
+    assert connector._tier_preempt_seen == {"other": 4}
     assert list(connector.load_specs) == ["other"]
     assert connector._request_trackers["done"] is tracker
 

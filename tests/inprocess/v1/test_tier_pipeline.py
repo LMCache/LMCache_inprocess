@@ -30,7 +30,6 @@ from lmcache.inprocess.v1.tier_pipeline import (
     admission_cancels_lookup,
     admission_tokens,
     completion_kind,
-    forget_preempt,
     metadata_lookup_expired,
 )
 
@@ -422,8 +421,6 @@ def test_preempt_cancels_pending_and_offers_again():
     offer_waiting_lookups(scheduler, client, prepare, window=2, preempt_seen=seen)
     assert client.retired == ["a"]
     assert "a" in seen
-    forget_preempt(seen, "a")
-    assert "a" not in seen
 
 
 def test_retired_generation_does_not_take_the_old_ack():

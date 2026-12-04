@@ -47,7 +47,7 @@
 | 37 | nit | String parameters with fixed values do not list them | 分配用途类型与运行时校验计划；异步响应 kind 类型与消息兼容计划，仍需逐项检查 |
 | 38 | nit | tier_pipeline.py does not follow the module layout | 需核实当前文件布局 |
 | 39 | nit | _host_free_bytes does not return host free bytes | 审查命名与无用池统计计划 |
-| 40 | nit | Trivial single-use helpers | 删除审查指出的无用预算与前缀助手计划；仍需逐处核实 |
+| 40 | nit | Trivial single-use helpers | 已移除邮件点名的调度桥接助手与单次调用的 `forget_preempt`；请求结束测试覆盖幂等清理与保留其他请求 |
 | 41 | minor | Reaches into private members of other classes and packages | 空闲列表无锁时回退计划；其他私有接口仍需逐项核实 |
 | 42 | minor | Duplicated alignment helpers and imports inside functions | 统一保存与预取 chunk 对齐计划；其他导入仍需逐项核实 |
 | 43 | minor | Stringly-typed protocol and weak typing on new APIs | 异步响应 kind 类型与消息兼容计划；其他接口仍需逐项核实 |

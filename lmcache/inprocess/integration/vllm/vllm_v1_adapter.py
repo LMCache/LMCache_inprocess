@@ -63,7 +63,6 @@ from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_READY,
     admission_cancels_lookup,
     admission_tokens,
-    forget_preempt,
     metadata_lookup_expired,
 )
 from lmcache.v1.common.banner import print_banner_once
@@ -2288,7 +2287,7 @@ class LMCacheConnectorV1Impl:
                 state.pop(request.request_id, None)
         seen = getattr(self, "_tier_preempt_seen", None)
         if isinstance(seen, dict):
-            forget_preempt(seen, request.request_id)
+            seen.pop(str(request.request_id), None)
 
         # Layerwise save uses request-scoped generators. If request finishes
         # without entering wait_for_save (abort/error/evict path), make sure
