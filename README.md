@@ -38,6 +38,9 @@ Waiting for tracked work uses `blocking_timeout_secs`; a timeout keeps storage
 open and allows close to be retried after the work finishes.
 The remove-after-retrieve combination has a documented expected-failure test:
 forced CPU removal currently clears independent pins held by another owner.
+Controlled tests of the actual PD remove methods show different sync/async
+reference ownership and a possible stale async dictionary entry after the
+last external reference is released; transport was not exercised.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see
