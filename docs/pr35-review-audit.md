@@ -24,7 +24,7 @@
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理、代次和状态指标已实现；worker/scheduler 生命周期、取消上限及响应竞态测试共 57 项通过。并发异常和长期运行边界仍需核查，见 [计划](pr35-scheduler-metrics-plan.md) |
 | 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
-| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，P2P 异步配置默认启用重复读取，并通过本机引擎、管理器及两端后端的字节复制受控测试；本机真实 Redis 两次读取及缺失数据通过；本地 CPU/磁盘直接逐层读取两次通过，逐层异步预取与真实 P2P 网络仍未完成 |
+| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询覆盖 pending/queued/timeout/ready/miss，核对结果相同及清理消息不重复；异步 CPU/磁盘、本机 Redis 和受控 P2P 的重复读取，以及 CPU/磁盘直接逐层读取相关 28 项回归通过。GPU 复制为替身；逐层异步预取、blending、其他远程后端及真实 P2P 网络未完成，显式关闭重复读取时仍为单次消费 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | `test_pr35_store_rollback.py` 对普通与逐层保存注入部分分配后失败，核对所有对象引用归零、真实 CPU 分配器空闲槽恢复、未执行 GPU 复制或提交、原有事件保留；含保存准入回退的相关回归 72 项通过。GPU 复制采用替身，真实设备未验证 |
 | 19 | minor | Other in-flight containers need the same safeguard | `LocalDiskWorker.prefetch_tasks` 是基线已有字段，项目内仅初始化、没有读写调用；旧协议未知/完成后的迟到响应已过滤并跟踪部分发送。同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，外部使用该字段不能排除 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。部分启动失败时 CPU 预取引用释放失败也进入重试队列；不能据此声称全部代码中的异常都已逐处核查 |
