@@ -1,5 +1,17 @@
 # LMCache InProcess
 
+## Local disk prefetch prefix candidate
+
+This local candidate makes disk prefetch return only a successfully read
+contiguous prefix when keys disappear or staging allocation is exhausted,
+and rolls back resources acquired during failed preparation. The scope and
+remaining work are recorded in [the plan](docs/pr35-disk-prefix-plan.md).
+The candidate has not been pushed or submitted as a PR.
+Five targeted cases and 91 isolated WSL storage tests passed; the disk suite
+emitted 23 asyncio worker teardown warnings. Ruff, Python compilation,
+source/wheel builds and package checks passed. Actual read-time failures and
+metadata replacement remain outside this candidate.
+
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
 the main [LMCache](https://github.com/LMCache/LMCache) distribution. It keeps the
 existing Python import path, `lmcache.inprocess`, so current vLLM, TensorRT-LLM,
