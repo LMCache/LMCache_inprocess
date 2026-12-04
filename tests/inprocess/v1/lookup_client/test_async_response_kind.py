@@ -8,7 +8,10 @@ import msgspec
 import pytest
 
 # First Party
-from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+    LookupCleanupAckMsg,
+    LookupResponseMsg,
+)
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupServer,
 )
@@ -65,3 +68,15 @@ def test_server_close_keeps_sockets_when_thread_does_not_stop():
     server.push_socket.close.assert_called_once_with(linger=0)
     server.pull_socket.close.assert_called_once_with(linger=0)
     server.ctx.term.assert_called_once()
+
+
+def test_cleanup_ack_wire_round_trip():
+    # Standard
+    from typing import Union
+
+    ack = LookupCleanupAckMsg("request", 7, 3)
+    encoded = msgspec.msgpack.encode(ack)
+    decoded = msgspec.msgpack.decode(
+        encoded, type=Union[LookupResponseMsg, LookupCleanupAckMsg]
+    )
+    assert decoded == ack

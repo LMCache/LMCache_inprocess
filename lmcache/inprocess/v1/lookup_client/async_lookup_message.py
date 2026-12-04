@@ -71,3 +71,14 @@ class LookupCleanupMsg(AsyncLookupMsg):
 
     def describe(self) -> str:
         return f"Cleanup memory for lookup_id={self.lookup_id}"
+
+
+class LookupCleanupAckMsg(AsyncLookupMsg):
+    """A worker accepted cleanup for this request and epoch."""
+
+    lookup_id: str
+    epoch: int
+    worker_id: int
+
+    def describe(self) -> str:
+        return f"Cleanup acknowledged for lookup_id={self.lookup_id}"

@@ -18,7 +18,10 @@ import zmq
 
 # First Party
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
-from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+    LookupCleanupAckMsg,
+    LookupResponseMsg,
+)
 from lmcache.inprocess.v1.lookup_client.chunk_statistics_lookup_client import (
     ChunkStatisticsLookupClient,
 )
@@ -453,6 +456,11 @@ def test_two_worker_failure_cleans_both_over_real_ipc(tmp_path):
             assert (directory / "cleanup").read_text().splitlines() == [
                 f"request:{epoch}"
             ]
+        for _ in range(2):
+            assert pull.poll(5000, zmq.POLLIN)
+            ack = msgspec.msgpack.decode(pull.recv(), type=LookupCleanupAckMsg)
+            client._collect_cleanup_ack(ack)
+        assert not client._tier_cleanup_pending
     finally:
         for proc in workers:
             if proc.stdin and proc.poll() is None:
@@ -477,3 +485,91 @@ def test_two_worker_failure_cleans_both_over_real_ipc(tmp_path):
         pull.close(linger=0)
         context.term()
     assert all(proc.returncode == 0 for proc in workers), worker_errors
+
+
+def test_cleanup_ack_loss_retries_over_real_ipc(tmp_path):
+    engine_id = "pr35_ack_" + uuid.uuid4().hex[:12]
+    context = zmq.Context()
+    pull = context.socket(zmq.PULL)
+    push = context.socket(zmq.PUSH)
+    pull.bind("ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_scheduler", 0, 0))
+    push.connect("ipc://" + get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", 0, 0))
+    worker_code = ("import msgspec\n" + WORKER).replace(
+        "engine.server = server\n(directory / 'ready').write_text('ready')",
+        """engine.server = server
+original_push = server.push_socket
+class DropFirstAck:
+    def __init__(self):
+        self.dropped = False
+    def send(self, payload, **kwargs):
+        decoded = msgspec.msgpack.decode(payload)
+        if decoded.get('type') == 'LookupCleanupAckMsg' and not self.dropped:
+            self.dropped = True
+            (directory / 'ack_dropped').write_text('dropped')
+            return None
+        return original_push.send(payload, **kwargs)
+server.push_socket = DropFirstAck()
+(directory / 'ready').write_text('ready')""",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", worker_code, engine_id, str(tmp_path)],
+        cwd=Path.cwd(),
+        env=os.environ.copy(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    error = ""
+    try:
+        wait_for_file(tmp_path / "ready", proc)
+        client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+        client.tier_admission = TierAdmission()
+        client._tier_epoch = {}
+        client._tier_parts = {}
+        client.lock = threading.Lock()
+        client.world_size = 1
+        client.push_sockets = [push]
+        client.token_database = type(
+            "Tokens",
+            (),
+            {"process_tokens": lambda self, tokens, make_key: [(0, 4, 123)]},
+        )()
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        epoch = client._tier_epoch["request"]
+        for _ in range(2):
+            assert pull.poll(5000, zmq.POLLIN)
+            response = msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
+            client._collect_tier_response(response)
+        client.cancel_lookup("request")
+        wait_for_file(tmp_path / "ack_dropped", proc)
+        assert client._tier_cleanup_pending == {("request", epoch): {0}}
+        client._retry_tier_cleanups(force=True)
+        assert pull.poll(5000, zmq.POLLIN)
+        ack = msgspec.msgpack.decode(pull.recv(), type=LookupCleanupAckMsg)
+        client._collect_cleanup_ack(ack)
+        assert not client._tier_cleanup_pending
+        assert (tmp_path / "cleanup").read_text().splitlines() == [
+            f"request:{epoch}",
+            f"request:{epoch}",
+        ]
+    finally:
+        if proc.stdin and proc.poll() is None:
+            try:
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stderr:
+            error = proc.stderr.read().decode(errors="replace")
+            proc.stderr.close()
+        push.close(linger=0)
+        pull.close(linger=0)
+        context.term()
+    assert proc.returncode == 0, error

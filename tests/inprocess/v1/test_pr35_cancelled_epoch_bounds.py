@@ -123,7 +123,9 @@ import time
 import threading
 from prometheus_client import Gauge
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
-from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+    LookupCleanupAckMsg, LookupResponseMsg,
+)
 from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from tests.inprocess.v1.lookup_client.test_split_lookup_send_failure import make_client
 
@@ -156,6 +158,7 @@ client.push_sockets[0].send.side_effect = RuntimeError("injected cleanup failure
 with client.lock:
     client._record_tier_cleanup_locked("old-request", 7)
 client._retry_tier_cleanups(force=True)
+client._collect_cleanup_ack(LookupCleanupAckMsg("old-request", 7, 1))
 class Owner:
     def __init__(self):
         self.calls = 0
@@ -179,6 +182,7 @@ m._consume_cancelled_epoch("request", 1)
 client.clear_lookup_status("request")
 client.push_sockets[0].send.side_effect = None
 client._retry_tier_cleanups(force=True)
+client._collect_cleanup_ack(LookupCleanupAckMsg("old-request", 7, 0))
 assert queue.retry()
 (directory / "cleared").touch()
 """

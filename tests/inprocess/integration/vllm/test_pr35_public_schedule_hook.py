@@ -354,8 +354,8 @@ def test_split_send_timeout_is_stable_miss_without_affecting_other_request():
     assert impl.get_num_new_matched_tokens(req, 0) == 0
     assert client.lookup_phase("failed") == "miss"
     assert client.tier_admission.inflight() == 0
-    assert first.call_count == 2  # query and best-effort cleanup
-    assert second.call_count == 2
+    assert first.call_count == 2  # query and cleanup for accepted request
+    assert second.call_count == 1  # Again means this rank did not accept it
     assert impl.get_num_new_matched_tokens(req, 0) == 0
     assert first.call_count == 2
     second.side_effect = None

@@ -12,7 +12,10 @@ import pytest
 import zmq
 
 # First Party
-from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+    LookupCleanupAckMsg,
+    LookupResponseMsg,
+)
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupClient,
 )
@@ -94,7 +97,7 @@ def test_partial_send_attempts_all_worker_cleanup_and_keeps_original_error(
         msg["epoch"] == 1 and kw["flags"] == zmq.NOBLOCK for _, msg, kw in cleanup
     )
     assert "Failed to send tier cleanup for r epoch 1 to rank 0" in caplog.text
-    assert client._tier_cleanup_pending == {("r", 1): {0}}
+    assert client._tier_cleanup_pending == {("r", 1): {0, 1}}
     assert client.tier_admission.phase("r") == PHASE_ABSENT
     assert client._tier_epoch == {} and client._tier_parts == {}
     client._collect_tier_response(LookupResponseMsg("r", 8, kind="lookup", epoch=1))
@@ -443,10 +446,14 @@ def test_tier_cleanup_retries_only_unsent_rank(action, failed_rank):
         socket.send.reset_mock()
     client.push_sockets[failed_rank].send.side_effect = [RuntimeError("blocked"), None]
     getattr(client, f"{action}_lookup")("r")
+    assert client._tier_cleanup_pending == {("r", epoch): {0, 1}}
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 1 - failed_rank))
     assert client._tier_cleanup_pending == {("r", epoch): {failed_rank}}
     metrics["pending_cleanups"].set.assert_called_with(1)
     assert all(socket.send.call_count == 1 for socket in client.push_sockets)
     client._retry_tier_cleanups(force=True)
+    assert client._tier_cleanup_pending == {("r", epoch): {failed_rank}}
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, failed_rank))
     assert not client._tier_cleanup_pending
     metrics["pending_cleanups"].set.assert_called_with(0)
     assert client.push_sockets[failed_rank].send.call_count == 2
@@ -467,6 +474,9 @@ def test_tier_cleanup_encoding_failure_is_retained(monkeypatch):
         client.cancel_lookup("r")
     assert client._tier_cleanup_pending == {("r", epoch): {0, 1}}
     client._retry_tier_cleanups(force=True)
+    assert client._tier_cleanup_pending == {("r", epoch): {0, 1}}
+    for rank in (0, 1):
+        client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, rank))
     assert not client._tier_cleanup_pending
 
 
@@ -476,12 +486,14 @@ def test_pending_old_cleanup_keeps_original_epoch_after_id_reuse():
     old_epoch = client._tier_epoch["r"]
     client.push_sockets[0].send.side_effect = RuntimeError("blocked")
     client.retire_lookup("r")
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", old_epoch, 1))
     assert client._tier_cleanup_pending == {("r", old_epoch): {0}}
     client.push_sockets[0].send.side_effect = None
     assert client.submit_lookup([1, 2, 3, 4], "r")
     new_epoch = client._tier_epoch["r"]
     assert new_epoch != old_epoch
     client._retry_tier_cleanups(force=True)
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", old_epoch, 0))
     assert not client._tier_cleanup_pending
     client._collect_tier_response(
         LookupResponseMsg("r", 0, kind="failed", epoch=old_epoch)
@@ -494,9 +506,14 @@ def test_tier_cleanup_retry_is_serialized_across_threads():
     client = make_client()
     assert client.submit_lookup([1, 2, 3, 4], "r")
     client.push_sockets[0].send.side_effect = RuntimeError("blocked")
+    epoch = client._tier_epoch["r"]
     client.cancel_lookup("r")
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 1))
     assert len(client._tier_cleanup_pending) == 1
     client.push_sockets[0].send.reset_mock(side_effect=True)
+    client.push_sockets[0].send.side_effect = lambda *_a, **_k: (
+        client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 0))
+    )
     threads = [
         threading.Thread(target=client._retry_tier_cleanups, kwargs={"force": True})
         for _ in range(4)
@@ -514,7 +531,10 @@ def test_client_close_refuses_pending_cleanup_and_can_retry():
     client = make_client()
     assert client.submit_lookup([1, 2, 3, 4], "r")
     client.push_sockets[0].send.side_effect = RuntimeError("blocked")
+    epoch = client._tier_epoch["r"]
     client.cancel_lookup("r")
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 1))
+    client.running = True
     client.thread = MagicMock()
     client.thread.is_alive.return_value = False
     client.pull_socket = MagicMock()
@@ -525,7 +545,9 @@ def test_client_close_refuses_pending_cleanup_and_can_retry():
         client.close()
     client.pull_socket.close.assert_not_called()
     client.ctx.term.assert_not_called()
+    assert client.running
     client.push_sockets[0].send.side_effect = None
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 0))
     client.close()
     client.pull_socket.close.assert_called_once_with(linger=0)
     client.ctx.term.assert_called_once()
@@ -535,10 +557,17 @@ def test_tier_cleanup_retries_in_response_thread_without_new_requests():
     client = make_client()
     assert client.submit_lookup([1, 2, 3, 4], "r")
     client.push_sockets[0].send.side_effect = RuntimeError("blocked")
+    epoch = client._tier_epoch["r"]
     client.cancel_lookup("r")
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 1))
     assert len(client._tier_cleanup_pending) == 1
     delivered = threading.Event()
-    client.push_sockets[0].send.side_effect = lambda *_args, **_kwargs: delivered.set()
+
+    def deliver(*_args, **_kwargs):
+        client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 0))
+        delivered.set()
+
+    client.push_sockets[0].send.side_effect = deliver
     client._tier_cleanup_next_retry = 0
     client._push_dispatcher = object()
     client.running = True
@@ -611,3 +640,62 @@ def test_close_cannot_overtake_tier_cleanup_registration(patch_review_method):
         cancel.join(3)
         if closer.ident is not None:
             closer.join(3)
+
+
+def test_cleanup_ack_requires_matching_epoch_and_actual_worker_rank():
+    client = make_client()
+    client._tier_worker_ranks = (3, 7)
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    epoch = client._tier_epoch["r"]
+    client.cancel_lookup("r")
+    assert client._tier_cleanup_pending == {("r", epoch): {0, 1}}
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch + 1, 3))
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 0))
+    assert client._tier_cleanup_pending == {("r", epoch): {0, 1}}
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 7))
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 7))
+    assert client._tier_cleanup_pending == {("r", epoch): {0}}
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 3))
+    assert not client._tier_cleanup_pending
+
+
+@pytest.mark.parametrize("failed_rank", [0, 1])
+def test_split_send_again_cleans_only_accepted_ranks(failed_rank):
+    client = make_client()
+
+    def send(payload, **_kwargs):
+        message = msgspec.msgpack.decode(payload)
+        if message["type"] == "LookupRequestMsg":
+            raise zmq.Again()
+
+    client.push_sockets[failed_rank].send.side_effect = send
+    with pytest.raises(zmq.Again):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    if failed_rank == 0:
+        assert not getattr(client, "_tier_cleanup_pending", {})
+    else:
+        assert client._tier_cleanup_pending == {("r", 1): {0}}
+        cleanup = msgspec.msgpack.decode(client.push_sockets[0].send.call_args.args[0])
+        assert cleanup["type"] == "LookupCleanupMsg"
+        client._collect_cleanup_ack(LookupCleanupAckMsg("r", 1, 0))
+        assert not client._tier_cleanup_pending
+    assert client.push_sockets[failed_rank].send.call_count == 1
+
+
+def test_ack_during_cleanup_send_skips_already_acknowledged_rank():
+    client = make_client()
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    epoch = client._tier_epoch["r"]
+    for socket in client.push_sockets:
+        socket.send.reset_mock()
+
+    def first_send(*_args, **_kwargs):
+        client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 1))
+
+    client.push_sockets[0].send.side_effect = first_send
+    client.cancel_lookup("r")
+    client.push_sockets[0].send.assert_called_once()
+    client.push_sockets[1].send.assert_not_called()
+    assert client._tier_cleanup_pending == {("r", epoch): {0}}
+    client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 0))
+    assert not client._tier_cleanup_pending

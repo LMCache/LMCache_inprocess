@@ -15,6 +15,7 @@ from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+    LookupCleanupAckMsg,
     LookupCleanupMsg,
     LookupRequestMsg,
     LookupResponseKind,
@@ -93,6 +94,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         else:
             ranks = list(range(self.world_size))
 
+        self._tier_worker_ranks = tuple(ranks)
         worker_paths = [
             get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", rpc_port, rank)
             for rank in ranks
@@ -338,19 +340,29 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         }
                         self._publish_tier_metrics_locked()
                     if attempted_send:
-                        self._record_tier_cleanup_locked(lookup_id, epoch)
+                        # Again means this socket did not accept the request.
+                        # Other exceptions may have an ambiguous send outcome.
+                        ranks = (
+                            tuple(sent_ranks) if isinstance(exc, zmq.Again) else None
+                        )
+                        self._record_tier_cleanup_locked(lookup_id, epoch, ranks=ranks)
                 if attempted_send:
                     self._retry_tier_cleanups(force=True)
             raise
         return True
 
-    def _record_tier_cleanup_locked(self, lookup_id: str, epoch: int) -> None:
+    def _record_tier_cleanup_locked(
+        self, lookup_id: str, epoch: int, *, ranks: Optional[tuple[int, ...]] = None
+    ) -> None:
+        selected = set(range(self.world_size)) if ranks is None else set(ranks)
+        if not selected:
+            return
         pending = getattr(self, "_tier_cleanup_pending", None)
         if pending is None:
             pending = self._tier_cleanup_pending = {}
         if not hasattr(self, "_tier_cleanup_send_lock"):
             self._tier_cleanup_send_lock = threading.Lock()
-        pending.setdefault((lookup_id, int(epoch)), set(range(self.world_size)))
+        pending.setdefault((lookup_id, int(epoch)), set()).update(selected)
         self._publish_tier_metrics_locked()
 
     def _retry_tier_cleanups(self, *, force: bool = False) -> None:
@@ -369,6 +381,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 items = [(key, tuple(sorted(ranks))) for key, ranks in pending.items()]
             for (lookup_id, epoch), ranks in items:
                 for rank in ranks:
+                    with self.lock:
+                        if rank not in self._tier_cleanup_pending.get(
+                            (lookup_id, epoch), set()
+                        ):
+                            continue
                     try:
                         self._send_cleanup_message(
                             lookup_id, epoch, flags=zmq.NOBLOCK, ranks=(rank,)
@@ -381,20 +398,29 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                             rank,
                             exc_info=True,
                         )
-                    else:
-                        with self.lock:
-                            remaining = self._tier_cleanup_pending.get(
-                                (lookup_id, epoch)
-                            )
-                            if remaining is not None:
-                                remaining.discard(rank)
-                                if not remaining:
-                                    self._tier_cleanup_pending.pop(
-                                        (lookup_id, epoch), None
-                                    )
-                                self._publish_tier_metrics_locked()
         finally:
             send_lock.release()
+
+    def _collect_cleanup_ack(self, ack: LookupCleanupAckMsg) -> None:
+        """Clear only the acknowledged worker of the matching epoch."""
+        ranks = getattr(self, "_tier_worker_ranks", tuple(range(self.world_size)))
+        try:
+            rank_index = ranks.index(int(ack.worker_id))
+        except ValueError:
+            logger.warning(
+                "Ignoring cleanup acknowledgement from unknown worker %s", ack.worker_id
+            )
+            return
+        with self.lock:
+            key = (ack.lookup_id, int(ack.epoch))
+            pending = getattr(self, "_tier_cleanup_pending", {})
+            remaining = pending.get(key)
+            if remaining is None:
+                return
+            remaining.discard(rank_index)
+            if not remaining:
+                pending.pop(key, None)
+            self._publish_tier_metrics_locked()
 
     # TODO(Jiayi): Consider batching here
     def lookup(
@@ -437,7 +463,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             try:
                 msg_buf = self.pull_socket.recv(copy=False)
                 # Deserialize message using msgspec
-                msg = msgspec.msgpack.decode(msg_buf, type=LookupResponseMsg)
+                msg = msgspec.msgpack.decode(
+                    msg_buf, type=Union[LookupResponseMsg, LookupCleanupAckMsg]
+                )
+                if isinstance(msg, LookupCleanupAckMsg):
+                    self._collect_cleanup_ack(msg)
+                    continue
                 lookup_id = msg.lookup_id
                 res = msg.num_hit_tokens
 
@@ -672,14 +703,18 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         return True
 
     def close(self):
-        self.running = False
         if self.thread is threading.current_thread():
             raise RuntimeError("Cannot close async lookup client from its own thread")
+        self._retry_tier_cleanups(force=True)
+        with self.lock:
+            if getattr(self, "_tier_cleanup_pending", {}):
+                # Keep the receive thread running so acknowledgements can arrive.
+                raise RuntimeError("Cannot close with pending tier cleanups")
+            self.running = False
         if self.thread.is_alive():
             self.thread.join(timeout=1.0)
         if self.thread.is_alive():
             raise RuntimeError("Async lookup client thread did not stop")
-        self._retry_tier_cleanups(force=True)
         with self.lock:
             if getattr(self, "_tier_cleanup_pending", {}):
                 raise RuntimeError("Cannot close with pending tier cleanups")
@@ -717,13 +752,21 @@ class LMCacheAsyncLookupServer:
         scheduler_socket_path = get_zmq_rpc_path_lmcache(
             metadata.engine_id, "lookup_scheduler", rpc_port, 0
         )
-        self.push_socket = get_zmq_socket(
-            self.ctx,
-            scheduler_socket_path,
-            "ipc",
-            zmq.PUSH,  # type: ignore[attr-defined]
-            "connect",
+
+        def connect_scheduler(path):
+            socket = get_zmq_socket(self.ctx, path, "ipc", zmq.PUSH, "connect")
+            try:
+                socket.setsockopt(zmq.SNDTIMEO, 1000)
+            except Exception:
+                socket.close(linger=0)
+                raise
+            return socket
+
+        self._response_dispatcher = PushDispatcher(
+            [scheduler_socket_path], connect_scheduler
         )
+        self.push_socket = PushSocketProxy(self._response_dispatcher, 0)
+        self.worker_id = int(metadata.worker_id)
         self.pull_socket = get_zmq_socket(
             self.ctx,
             worker_socket_path,
@@ -776,9 +819,11 @@ class LMCacheAsyncLookupServer:
 
                 elif isinstance(msg, LookupCleanupMsg):
                     # Handle cleanup request - release memory objects for aborted lookup
-                    self.lmcache_engine.cleanup_memory_objs(
-                        msg.lookup_id, epoch=int(getattr(msg, "epoch", 0))
-                    )
+                    epoch = int(getattr(msg, "epoch", 0))
+                    self.lmcache_engine.cleanup_memory_objs(msg.lookup_id, epoch=epoch)
+                    if epoch:
+                        ack = LookupCleanupAckMsg(msg.lookup_id, epoch, self.worker_id)
+                        self.push_socket.send(msgspec.msgpack.encode(ack), copy=False)
 
                 else:
                     logger.warning("Unknown message type: %s", type(msg))
@@ -816,6 +861,10 @@ class LMCacheAsyncLookupServer:
             self.thread.join(timeout=1.0)
         if self.thread.is_alive():
             raise RuntimeError("Async lookup server thread did not stop")
-        self.push_socket.close(linger=0)  # type: ignore[arg-type]
+        dispatcher = getattr(self, "_response_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.close()
+        else:
+            self.push_socket.close(linger=0)  # type: ignore[arg-type]
         self.pull_socket.close(linger=0)  # type: ignore[arg-type]
         self.ctx.term()
