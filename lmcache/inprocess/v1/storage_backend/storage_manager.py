@@ -1090,6 +1090,9 @@ class StorageManager:
         deferred_tiers: list[TierRead] = []
         lookup_pin_leases: dict[Any, list[Any]] = {}
         deferred_owned = split
+        all_done = None
+        continuation = False
+        completion_installed = False
         try:
             if split and self._abort_matches(lookup_id, epoch):
                 self._consume_tier_abort(lookup_id, epoch)
@@ -1306,6 +1309,7 @@ class StorageManager:
             #  Tuple(loading_task_keys[1][0] : MemoryObj2)
             #  Tuple(loading_task_keys[1][1] : MemoryObj3)
             all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
+            continuation = self.retain_prefetch_continuation() is True
             setattr(all_done, LOADING_EPOCH_ATTR, int(epoch))
             setattr(all_done, PREFETCH_PIN_OWNERSHIP_ATTR, cpu_pin_ownership)
             # Register the event before adding the callback to avoid race conditions
@@ -1328,22 +1332,27 @@ class StorageManager:
                         epoch=epoch,
                     )
 
-                if repeat_lookup is None:
-                    complete(future)
-                else:
-                    leases, token = repeat_lookup
-                    # Preserve the tier-state -> lease -> event lock order.
-                    with self._tier_state_lock:
-                        leases.complete_lookup_event(
-                            self.event_manager,
-                            lookup_id,
-                            epoch,
-                            token,
-                            future,
-                            complete,
-                        )
+                try:
+                    if repeat_lookup is None:
+                        complete(future)
+                    else:
+                        leases, token = repeat_lookup
+                        # Preserve the tier-state -> lease -> event lock order.
+                        with self._tier_state_lock:
+                            leases.complete_lookup_event(
+                                self.event_manager,
+                                lookup_id,
+                                epoch,
+                                token,
+                                future,
+                                complete,
+                            )
+                finally:
+                    if continuation:
+                        self.finish_prefetch_query()
 
             all_done.add_done_callback(complete_prefetch)
+            completion_installed = True
         except BaseException:
             if split:
                 if deferred_owned:
@@ -1384,6 +1393,8 @@ class StorageManager:
                     task.add_done_callback(
                         functools.partial(release_unclaimed, tier_keys=tier_keys)
                     )
+            if continuation and not completion_installed and all_done is not None:
+                all_done.add_done_callback(lambda _: self.finish_prefetch_query())
             raise
         finally:
             if split:
@@ -2604,6 +2615,17 @@ class StorageManager:
             return None
         with lock:
             if self._prefetch_closing:
+                raise RuntimeError("StorageManager is closing")
+            self._prefetch_inflight += 1
+            return True
+
+    def retain_prefetch_continuation(self) -> Optional[bool]:
+        """Transfer active work to a completion callback during shutdown."""
+        lock = getattr(self, "_prefetch_lifecycle_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            if self._prefetch_closing and not self._prefetch_inflight:
                 raise RuntimeError("StorageManager is closing")
             self._prefetch_inflight += 1
             return True
