@@ -234,3 +234,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：整理一处上游测试格式；全 PR 79 个变更 Python 文件的 Ruff 规则和格式检查通过，相关保存准入回归 72 项及编译打包通过。真实 GPU/vLLM、RDMA 和剩余评审项仍待验证。
 
 - 本次完成：按项目 CI 固定版本整理 7 个源文件的 import；Ruff、isort、codespell、Buildkite 静态检查、wheel 内容检查及 306 项相关回归通过。真实 GPU/vLLM、RDMA、外部服务及剩余评审项仍需验证。
+
+- 本次完成：S3 异步批量读取遇到缺失块时只返回连续前缀，释放缺口之后的成功对象，避免块与键错配；前缀及聚合回归 57 项通过。未连接真实 S3；后缀对象释放抛异常时会告警并继续，尚无重试队列。

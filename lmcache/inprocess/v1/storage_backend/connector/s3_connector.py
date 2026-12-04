@@ -651,9 +651,23 @@ class S3Connector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
-        # batched get is already a coroutine
-        result = await self.batched_get(keys)
-        return [r for r in result if r is not None]
+        # Keep key/object positions aligned: a missing block ends the prefix.
+        results = await self.batched_get(keys)
+        prefix: List[MemoryObj] = []
+        missing = False
+        for memory_obj in results:
+            if memory_obj is None:
+                missing = True
+            elif not missing:
+                prefix.append(memory_obj)
+            else:
+                try:
+                    memory_obj.ref_count_down()
+                except Exception:
+                    logger.warning(
+                        "Failed to release S3 result after gap", exc_info=True
+                    )
+        return prefix
 
     async def batched_get_non_blocking(
         self, lookup_id: str, keys: List[CacheEngineKey]
