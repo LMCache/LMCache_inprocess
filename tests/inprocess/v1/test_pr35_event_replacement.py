@@ -66,3 +66,52 @@ def test_replacing_prefetch_keeps_one_owner_per_generation(order):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("original_status", ["ongoing", "done"])
+@pytest.mark.parametrize("epochs", [(0, 0), (2, 2), (2, 0)])
+def test_duplicate_event_does_not_replace_existing(original_status, epochs):
+    original, duplicate = create_test_memory_obj(), create_test_memory_obj()
+    for obj in (original, duplicate):
+        obj.pin()
+        obj.pin()
+        obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        first, second = loop.create_future(), loop.create_future()
+        setattr(first, LOADING_EPOCH_ATTR, epochs[0])
+        setattr(second, LOADING_EPOCH_ATTR, epochs[1])
+        manager = _manager(True, object())
+        manager.event_manager = EventManager()
+        manager._send_tier_ack = MagicMock()
+        manager._schedule_tier_drain = MagicMock()
+        assert manager._register_prefetch_event("r", first)
+        if original_status == "done":
+            first.set_result([[("first", original)]])
+            manager.prefetch_all_done_callback(first, "r", [0, 4], [1], epoch=epochs[0])
+            manager._send_tier_ack.reset_mock()
+        assert manager._register_prefetch_event("r", first)
+        assert not manager._register_prefetch_event("r", second)
+        load = TierLoad(1, [], [0, 4], [1], 1, epoch=epochs[0])
+        manager.tier_queue.note_lookup("r", 4, load)
+        assert manager.tier_queue.take_next_fitting(lambda _: True)
+        second.set_result([[("duplicate", duplicate)]])
+        manager.prefetch_all_done_callback(second, "r", [0, 4], [1], epoch=epochs[1])
+        assert duplicate.get_ref_count() == 1 and duplicate.metadata.pin_count == 1
+        assert manager.tier_queue.reading_epoch("r") == epochs[0]
+        manager._send_tier_ack.assert_not_called()
+        if original_status == "ongoing":
+            first.set_result([[("first", original)]])
+            manager.prefetch_all_done_callback(first, "r", [0, 4], [1], epoch=epochs[0])
+        assert manager.event_manager.get_event_future(EventType.LOADING, "r") is first
+        engine = LMCacheEngine.__new__(LMCacheEngine)
+        engine.event_manager = manager.event_manager
+        engine.cleanup_memory_objs("r", epoch=epochs[0])
+        assert original.get_ref_count() == 1 and original.metadata.pin_count == 1
+    finally:
+        loop.close()
+        for obj in (original, duplicate):
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()

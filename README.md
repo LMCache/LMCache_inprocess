@@ -2,6 +2,16 @@
 
 ## Local PR #35 integration status
 
+### Duplicate prefetch event registration
+
+For a request with an existing event, a different future with the same epoch
+or no epoch is rejected; its eventual result is released by its own callback.
+Registering the same future is idempotent. Six controlled cases and 384
+combined WSL regressions passed, with 23 disk-worker teardown warnings. Ruff,
+Python compilation, source/wheel builds and package checks passed. Callers
+must clean up an old unversioned event before reusing its request ID; actual
+multi-process and vLLM/GPU behavior remains unverified.
+
 ### Prefetch event replacement across epochs
 
 Registering a newer prefetch now transfers any displaced completed result for
@@ -9,8 +19,8 @@ cleanup; an older positive epoch cannot replace a newer event. A superseded
 in-flight result is reclaimed by its own completion callback without ending
 the new read or sending its response. Three controlled cases and 378 combined
 WSL regressions passed; 23 disk-worker teardown warnings remain. Ruff, Python
-compilation, source/wheel builds and package checks passed. Same-epoch and
-unversioned duplicate registration semantics, actual multi-process behavior,
+compilation, source/wheel builds and package checks passed. Duplicate event
+handling is described above; actual multi-process behavior,
 and real vLLM/GPU execution remain unverified.
 
 ### Failed async retrieve preparation

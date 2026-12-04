@@ -89,9 +89,9 @@ class EventManager:
     ) -> tuple[bool, Optional[asyncio.Future]]:
         """Register a future and transfer any displaced DONE result to caller.
 
-        Returns ``(False, None)`` for an older positive epoch. The caller must
-        release the result of a displaced DONE future and arrange cleanup of a
-        rejected or superseded ONGOING future when that future finishes.
+        Returns ``(False, None)`` for a duplicate, older or unversioned future
+        when an event already exists. The caller must release a displaced DONE
+        result and clean up rejected or superseded ONGOING results when ready.
         """
         with self.lock:
             status_dict = self.events.get(event_type, None)
@@ -100,17 +100,19 @@ class EventManager:
             )
             ongoing = status_dict[EventStatus.ONGOING].get(event_id)
             completed = status_dict[EventStatus.DONE].get(event_id)
+            if ongoing is future or completed is future:
+                return True, None
             incoming_epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
             for existing in (ongoing, completed):
+                if existing is None:
+                    continue
                 existing_epoch = int(getattr(existing, LOADING_EPOCH_ATTR, 0) or 0)
                 if (
-                    incoming_epoch
-                    and existing_epoch
-                    and incoming_epoch < existing_epoch
+                    not incoming_epoch
+                    or incoming_epoch == existing_epoch
+                    or (existing_epoch and incoming_epoch < existing_epoch)
                 ):
                     return False, None
-            if ongoing is future:
-                return True, None
             if ongoing is not None:
                 self._abandoned.discard(ongoing)
             displaced = status_dict[EventStatus.DONE].pop(event_id, None)
