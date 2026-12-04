@@ -281,59 +281,47 @@ class RedisConnector(RemoteConnector):
 
     async def _get(self, key: CacheEngineKey) -> Optional[MemoryObj]:
         key_str = key.to_string()
-        async with self.sem:
-            metadata_bytes = await self.connection.get(key_str + "metadata")
-
-            if metadata_bytes is None:
-                return None
-
-            assert not inspect.isawaitable(metadata_bytes)
-
-            metadata = RemoteMetadata.deserialize(memoryview(metadata_bytes))
-
-            memory_obj = self.local_cpu_backend.allocate(
-                metadata.shapes,
-                metadata.dtypes,
-                metadata.fmt,
-            )
-            if memory_obj is None:
-                logger.warning("Failed to allocate memory during remote receive")
-                return None
-
-            # TODO(Jiayi): Find a way to do `get` inplace
-            kv_bytes = await self.connection.get(key_str + "kv_bytes")
-        assert not inspect.isawaitable(kv_bytes)
-
-        if kv_bytes is None:
-            # TODO (Jiayi): We might need a way to better handle
-            # consistency issues.
-            # TODO (Jiayi): A better way is to aggregate metadata
-            # and kv cache in one key.
-            logger.warning(
-                "Key exists but KV cache does not exist."
-                "Might happen when the cache is evicted by redis."
-            )
+        memory_obj = None
+        delivered = False
+        try:
             async with self.sem:
-                await self.connection.delete(key_str + "metadata")
-            return None
-
-        if isinstance(memory_obj.byte_array, memoryview):
+                metadata_bytes = await self.connection.get(key_str + "metadata")
+                if metadata_bytes is None:
+                    return None
+                assert not inspect.isawaitable(metadata_bytes)
+                metadata = RemoteMetadata.deserialize(memoryview(metadata_bytes))
+                memory_obj = self.local_cpu_backend.allocate(
+                    metadata.shapes, metadata.dtypes, metadata.fmt
+                )
+                if memory_obj is None:
+                    logger.warning("Failed to allocate memory during remote receive")
+                    return None
+                kv_bytes = await self.connection.get(key_str + "kv_bytes")
+            assert not inspect.isawaitable(kv_bytes)
+            if kv_bytes is None:
+                logger.warning("Redis metadata exists but KV cache does not")
+                async with self.sem:
+                    await self.connection.delete(key_str + "metadata")
+                return None
+            if isinstance(kv_bytes, str):
+                kv_bytes = kv_bytes.encode("utf-8")
+            elif not isinstance(kv_bytes, (bytes, bytearray)):
+                kv_bytes = bytes(kv_bytes)
+            if len(kv_bytes) != metadata.length:
+                raise ValueError("Redis KV data length does not match metadata")
             view = memory_obj.byte_array
+            if not isinstance(view, memoryview):
+                view = memoryview(view)
             if view.format == "<B":
                 view = view.cast("B")
-        else:
-            view = memoryview(memory_obj.byte_array)
-
-        if isinstance(kv_bytes, (bytes, bytearray)):
             view[: metadata.length] = kv_bytes
-        elif isinstance(kv_bytes, str):
-            converted = kv_bytes.encode("utf-8")
-            view[: metadata.length] = converted
-        else:
-            converted = bytes(kv_bytes)
-            view[: metadata.length] = converted
-
-        return memory_obj
+            delivered = True
+            return memory_obj
+        finally:
+            if memory_obj is not None and not delivered:
+                self.local_cpu_backend.prefetch_release_queue.add(
+                    [(key, memory_obj, False)]
+                )
 
     async def get(self, key: CacheEngineKey) -> Optional[MemoryObj]:
         return await self.pq_executor.submit_job(
@@ -436,9 +424,37 @@ class RedisConnector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
-        # calling self.get will create a circular dependency
-        results = await asyncio.gather(*(self._get(key) for key in keys))
-        return [r for r in results if r is not None]
+        del lookup_id
+        group = asyncio.gather(
+            *(self._get(key) for key in keys), return_exceptions=True
+        )
+        cancelled = False
+        while True:
+            try:
+                results = await asyncio.shield(group)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                if group.done():
+                    results = group.result()
+                    break
+        prefix = []
+        discarded = []
+        missing = cancelled
+        for key, result in zip(keys, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning("Redis prefetch failed for %s: %s", key, result)
+                missing = True
+            elif result is None:
+                missing = True
+            elif missing:
+                discarded.append((key, result, False))
+            else:
+                prefix.append(result)
+        self.local_cpu_backend.prefetch_release_queue.add(discarded)
+        if cancelled:
+            raise asyncio.CancelledError
+        return prefix
 
     async def batched_get_non_blocking(
         self,
