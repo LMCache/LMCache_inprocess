@@ -924,23 +924,37 @@ class LocalDiskBackend(StorageBackendInterface):
         taken before the read are updated under that lock. A failed read
         drops the staging buffer and the pin, and returns ``None``.
         """
+        failure: Optional[BaseException] = None
         try:
             self.read_file(key, memory_obj.byte_array, path)
-        except Exception:
-            logger.exception("Disk read failed for key %s", key)
+            with self.disk_lock:
+                meta = self.dict.get(key)
+                if meta is not pinned_meta:
+                    raise KeyError(f"Disk metadata changed for {key}")
+                memory_obj.metadata.cached_positions = meta.cached_positions
+        except BaseException as exc:
+            failure = exc
+        try:
             with self.disk_lock:
                 pinned_meta.unpin()
-            memory_obj.unpin()
-            memory_obj.ref_count_down()
-            return None
-        with self.disk_lock:
-            meta = self.dict.get(key)
-            pinned_meta.unpin()
-            if meta is not pinned_meta:
+        except Exception as exc:
+            logger.warning("Failed to release disk I/O pin", exc_info=True)
+            if failure is None:
+                failure = exc
+        if failure is not None:
+            try:
                 memory_obj.unpin()
-                memory_obj.ref_count_down()
-                return None
-            memory_obj.metadata.cached_positions = meta.cached_positions
+            except Exception:
+                logger.warning("Failed to release disk buffer pin", exc_info=True)
+            else:
+                try:
+                    memory_obj.ref_count_down()
+                except Exception:
+                    logger.warning("Failed to release disk buffer", exc_info=True)
+            if not isinstance(failure, Exception):
+                raise failure
+            logger.warning("Disk prefetch failed for %s: %s", key, failure)
+            return None
         return memory_obj
 
     def batched_async_load_bytes_from_disk(
@@ -964,24 +978,40 @@ class LocalDiskBackend(StorageBackendInterface):
             with self.disk_lock:
                 pinned_metas = [self.dict[key] for key in keys]
         logger.debug("Executing `async_load_bytes` from disk.")
-        loaded = list(
-            self._read_thread_pool.map(
-                self._finish_prefetched_chunk,
-                paths,
-                keys,
-                memory_objs,
-                pinned_metas,
-            )
+
+        def read_one(path, key, memory_obj, pinned_meta):
+            try:
+                return self._finish_prefetched_chunk(
+                    path, key, memory_obj, pinned_meta
+                ), None
+            except BaseException as exc:
+                return None, exc
+
+        results = list(
+            self._read_thread_pool.map(read_one, paths, keys, memory_objs, pinned_metas)
         )
+        error = next((exc for _, exc in results if exc is not None), None)
+        loaded = [memory_obj for memory_obj, _ in results]
         prefix: list[MemoryObj] = []
-        for memory_obj in loaded:
-            if memory_obj is None:
-                break
-            prefix.append(memory_obj)
+        if error is None:
+            for memory_obj in loaded:
+                if memory_obj is None:
+                    break
+                prefix.append(memory_obj)
         for memory_obj in loaded[len(prefix) :]:
-            if memory_obj is not None:
+            if memory_obj is None:
+                continue
+            try:
                 memory_obj.unpin()
+            except Exception:
+                logger.warning("Failed to release disk buffer pin", exc_info=True)
+                continue
+            try:
                 memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk buffer", exc_info=True)
+        if error is not None:
+            raise RuntimeError("Disk prefetch worker terminated") from error
         return prefix
 
     def load_bytes_from_disk(

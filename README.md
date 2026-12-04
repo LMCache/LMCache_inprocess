@@ -116,6 +116,15 @@ Install this distribution for that preset. The `lmcache-mp` adapter remains
 owned by LMCache. When upgrading across the extraction, upgrade LMCache first
 and then install or reinstall this distribution so the shim remains installed.
 
+## Experimental parallel disk prefetch failure handling
+
+Parallel reads wait for all submitted tasks before reclaiming buffers after an
+exception. Successful buffers beyond a failed chunk are released, and a
+non-standard worker exception is reported to the caller with its cause.
+Failures that occur while submitting tasks to the read pool, ambiguous partial
+side effects in reference operations, production shutdown and GPU behavior
+remain unverified.
+
 ## Experimental legacy lookup cleanup
 
 Completed locally: late legacy lookup responses trigger cleanup through the
