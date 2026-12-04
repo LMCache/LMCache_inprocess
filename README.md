@@ -174,6 +174,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - Completed: split lookup and prefetch ownership handling, bounded cancellation
   tracking, cleanup acknowledgements and retry of failed resource releases.
   A batch skipped for missing attention metadata releases all its prefetches.
+  Legacy aborts with no registered lookup expire after 300 seconds when
+  polled and are capped at 8192 entries; active lookups remain tracked until
+  cleanup.
   CPU-backed regression tests and local ZeroMQ IPC tests cover these paths;
   the latest release-retry regression passed 341 tests. Full pre-commit,
   compilation and package checks passed locally. The installed wheel passed

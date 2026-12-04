@@ -699,3 +699,56 @@ def test_ack_during_cleanup_send_skips_already_acknowledged_rank():
     assert client._tier_cleanup_pending == {("r", epoch): {0}}
     client._collect_cleanup_ack(LookupCleanupAckMsg("r", epoch, 0))
     assert not client._tier_cleanup_pending
+
+
+def test_untracked_legacy_aborts_are_bounded_without_losing_active(monkeypatch):
+    # First Party
+    from lmcache.inprocess.v1.lookup_client import lmcache_async_lookup_client
+
+    monkeypatch.setattr(lmcache_async_lookup_client, "_LEGACY_UNTRACKED_ABORT_LIMIT", 3)
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status["active"] = None
+    client.cancel_lookup("active")
+    for name in ("old", "one", "two", "three"):
+        client.cancel_lookup(name)
+    assert client.aborted_lookups == {"active", "one", "two", "three"}
+    assert len(client._legacy_untracked_aborts) == 3
+    client._legacy_untracked_aborts["one"] -= 301
+    client._cleanup_finished_aborted_lookups()
+    assert "one" not in client.aborted_lookups
+    assert "active" in client.aborted_lookups
+    assert client.reqs_status["active"] is None
+
+
+def test_legacy_abort_before_submission_retained_until_cleanup():
+    client = make_client()
+    client.tier_admission = None
+    client._send_cleanup_message = MagicMock()
+    client.cancel_lookup("r")
+    assert "r" in client._legacy_untracked_aborts
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    assert "r" not in client._legacy_untracked_aborts
+    assert "r" in client.aborted_lookups
+    client._cleanup_finished_aborted_lookups()
+    client._send_cleanup_message.assert_not_called()
+    client.reqs_status["r"] = 4
+    client._cleanup_finished_aborted_lookups()
+    client._send_cleanup_message.assert_called_once_with("r")
+    assert "r" not in client.aborted_lookups
+    assert "r" not in client.reqs_status
+
+
+def test_legacy_aborted_preparation_failure_returns_to_bounded_set():
+    client = make_client()
+    client.tier_admission = None
+    client.cancel_lookup("r")
+    client.token_database.process_tokens = MagicMock(side_effect=RuntimeError("hash"))
+    with pytest.raises(RuntimeError, match="hash"):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    assert "r" not in client.reqs_status
+    assert "r" in client.aborted_lookups
+    assert "r" in client._legacy_untracked_aborts
+    client._legacy_untracked_aborts["r"] -= 301
+    client._cleanup_finished_aborted_lookups()
+    assert "r" not in client.aborted_lookups

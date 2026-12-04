@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections import OrderedDict
 from typing import Optional, Union
 import threading
 import time
@@ -36,6 +37,9 @@ from lmcache.inprocess.v1.tier_pipeline import PHASE_FAILED, TierAdmission
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
+
+_LEGACY_UNTRACKED_ABORT_LIMIT = 8192
+_LEGACY_UNTRACKED_ABORT_TTL_SECONDS = 300.0
 
 
 class LegacyLookupSendTimeout(zmq.Again):
@@ -146,6 +150,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         # Track lookup_ids that have been aborted for cleanup
         self.aborted_lookups: set[str] = set()
+        self._legacy_untracked_aborts: OrderedDict[str, float] = OrderedDict()
         self._legacy_retiring: set[str] = set()
         self._legacy_partial_ranks: dict[str, tuple[int, ...]] = {}
         self.tier_admission: Optional[TierAdmission] = None
@@ -215,6 +220,22 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         except Exception:
             logger.warning("Failed to publish scheduler tier metrics", exc_info=True)
 
+    def _prune_untracked_legacy_aborts_locked(self, now: float) -> None:
+        """Bound aborts that have no registered request; keep in-flight ones."""
+        pending = getattr(self, "_legacy_untracked_aborts", None)
+        if pending is None:
+            pending = self._legacy_untracked_aborts = OrderedDict()
+        while pending:
+            lookup_id, recorded = next(iter(pending.items()))
+            if (
+                now - recorded < _LEGACY_UNTRACKED_ABORT_TTL_SECONDS
+                and len(pending) <= _LEGACY_UNTRACKED_ABORT_LIMIT
+            ):
+                break
+            pending.popitem(last=False)
+            if lookup_id not in self.reqs_status:
+                self.aborted_lookups.discard(lookup_id)
+
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
         """
         -1 means not found;
@@ -281,9 +302,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             # Register before sending so a fast response is not mistaken for
             # an unsolicited or already retired request.
             with self.lock:
+                self._prune_untracked_legacy_aborts_locked(time.monotonic())
                 if lookup_id not in self.reqs_status:
                     self.reqs_status[lookup_id] = None
                     self.first_lookup_time[lookup_id] = time.time()
+                self._legacy_untracked_aborts.pop(lookup_id, None)
 
         attempted_send = False
         sent_ranks: list[int] = []
@@ -314,6 +337,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     self.reqs_status.pop(lookup_id, None)
                     self.first_lookup_time.pop(lookup_id, None)
                     self.res_for_each_worker.pop(lookup_id, None)
+                    if lookup_id in self.aborted_lookups:
+                        pending = self._legacy_untracked_aborts
+                        pending[lookup_id] = time.monotonic()
+                        pending.move_to_end(lookup_id)
+                        self._prune_untracked_legacy_aborts_locked(time.monotonic())
             if self.tier_admission is None and attempted_send:
                 with self.lock:
                     if not hasattr(self, "_legacy_partial_ranks"):
@@ -668,12 +696,22 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             return
         with self.lock:
             self.aborted_lookups.add(lookup_id)
+            pending = getattr(self, "_legacy_untracked_aborts", None)
+            if pending is None:
+                pending = self._legacy_untracked_aborts = OrderedDict()
+            if lookup_id not in self.reqs_status:
+                pending[lookup_id] = time.monotonic()
+                pending.move_to_end(lookup_id)
+            else:
+                pending.pop(lookup_id, None)
+            self._prune_untracked_legacy_aborts_locked(time.monotonic())
 
     def _cleanup_finished_aborted_lookups(self, *, nonblocking: bool = False) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""
         # Reserve each completed id through the same path as prefix bypass,
         # so concurrent callers cannot send duplicate cleanups.
         with self.lock:
+            self._prune_untracked_legacy_aborts_locked(time.monotonic())
             finished_lookups = [
                 lookup_id
                 for lookup_id in self.aborted_lookups
