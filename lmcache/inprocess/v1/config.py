@@ -702,7 +702,13 @@ def validate_repeat_retrieval_config(config) -> bool:
         and getattr(config, "local_cpu", False)
         and (
             not getattr(config, "use_layerwise", False)
-            or (remote_url is None and not getattr(config, "enable_p2p", False))
+            or (
+                (
+                    remote_url is None
+                    or (isinstance(remote_url, str) and remote_url.startswith("s3://"))
+                )
+                and not getattr(config, "enable_p2p", False)
+            )
         )
         and not getattr(config, "enable_blending", False)
         and not getattr(config, "enable_pd", False)
@@ -717,7 +723,7 @@ def validate_repeat_retrieval_config(config) -> bool:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
             "storage with optional local disk, P2P, Redis or S3, "
-            "without blending; layerwise supports only local CPU and disk"
+            "without blending; layerwise supports local CPU, disk and S3"
         )
     if requested is False:
         return False

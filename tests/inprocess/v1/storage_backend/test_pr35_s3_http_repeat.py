@@ -20,22 +20,31 @@ from lmcache.inprocess.v1.event_manager import EventStatus, EventType
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from tests.inprocess.integration.vllm.test_retrieve_pin_ownership import CHUNK_SIZE
+import lmcache.inprocess.v1.cache_engine as cache_engine_module
 
 pytest_plugins = ["tests.inprocess.integration.vllm.test_retrieve_pin_ownership"]
 
 
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("missing", [False, True])
-def test_s3_repeat_engine_over_local_http(cache_case, monkeypatch, split, missing):
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_s3_repeat_engine_over_local_http(
+    cache_case, monkeypatch, split, missing, layerwise
+):
+    keys = (
+        [layer for key in cache_case.keys[:2] for layer in key.split_layers(2)]
+        if layerwise
+        else cache_case.keys[:2]
+    )
     payloads = [
-        bytes([61 + i]) * len(obj.byte_array)
-        for i, obj in enumerate(cache_case.memory_objs[:2])
+        bytes([61 + i]) * len(cache_case.memory_objs[0].byte_array)
+        for i in range(len(keys))
     ]
+    # In layerwise mode remove only the last layer of the second chunk.
+    available = keys[:-1] if missing else keys
     paths = {
         "/" + key.to_string().replace("/", "_"): payload
-        for key, payload in zip(
-            cache_case.keys[: 1 if missing else 2], payloads, strict=False
-        )
+        for key, payload in zip(available, payloads, strict=False)
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -81,6 +90,7 @@ def test_s3_repeat_engine_over_local_http(cache_case, monkeypatch, split, missin
     original = cache_case.engine
     config = copy.copy(original.config)
     config.enable_async_loading = True
+    config.use_layerwise = layerwise
     config.split_metadata_lookup = split
     config.remote_url = f"s3://127.0.0.1:{server.server_port}"
     config.extra_config = {
@@ -106,6 +116,11 @@ def test_s3_repeat_engine_over_local_http(cache_case, monkeypatch, split, missin
             MagicMock(),
             MagicMock(),
         )
+        if layerwise:
+            engine.num_layers = 2
+            monkeypatch.setattr(
+                cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+            )
         engine.post_init(async_lookup_server=MagicMock())
         assert engine._repeat_retrieval_leases is not None
         manager = engine.storage_manager
@@ -120,11 +135,22 @@ def test_s3_repeat_engine_over_local_http(cache_case, monkeypatch, split, missin
 
         monkeypatch.setattr(manager.local_cpu_backend, "allocate", record)
         copies = []
-        cache_case.connector.batched_to_gpu.side_effect = (
-            lambda objs, *_a, **_kw: copies.append(
-                [bytes(obj.byte_array) for obj in objs]
+        if layerwise:
+
+            def consumer(*_args, **_kwargs):
+                for _ in range(2):
+                    objs = yield
+                    copies.append([bytes(obj.byte_array) for obj in objs])
+                yield
+                yield
+
+            cache_case.connector.batched_to_gpu.side_effect = consumer
+        else:
+            cache_case.connector.batched_to_gpu.side_effect = (
+                lambda objs, *_a, **_kw: copies.append(
+                    [bytes(obj.byte_array) for obj in objs]
+                )
             )
-        )
         epoch = 9 if split else 0
         engine.async_lookup_and_prefetch(
             "A",
@@ -146,15 +172,32 @@ def test_s3_repeat_engine_over_local_http(cache_case, monkeypatch, split, missin
         )
         hits = 1 if missing else 2
         for _ in range(2):
-            mask = engine.retrieve(
-                cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
-            )
+            if layerwise:
+                mask = list(
+                    engine.retrieve_layer(
+                        cache_case.tokens[: 2 * CHUNK_SIZE],
+                        req_id="A",
+                        lookup_epoch=epoch,
+                    )
+                )[-1]
+            else:
+                mask = engine.retrieve(
+                    cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+                )
             assert mask.tolist() == [True] * (hits * CHUNK_SIZE) + [False] * (
                 (2 - hits) * CHUNK_SIZE
             )
-        assert copies == [payloads[:hits], payloads[:hits]]
+        expected = (
+            [
+                [payloads[layer + 2 * chunk] for chunk in range(hits)]
+                for layer in range(2)
+            ]
+            if layerwise
+            else [payloads[:hits]]
+        )
+        assert copies == expected * 2
         engine.lookup_unpin("A", epoch=epoch)
-        assert len(allocated) == hits
+        assert len(allocated) == hits * (2 if layerwise else 1)
         assert all(
             obj.get_ref_count() == 0 and obj.metadata.pin_count == 0
             for obj in allocated
@@ -165,3 +208,39 @@ def test_s3_repeat_engine_over_local_http(cache_case, monkeypatch, split, missin
         server.shutdown()
         server.server_close()
         thread.join(5)
+
+
+@pytest.mark.parametrize(
+    "url,p2p,supported",
+    [
+        ("s3://bucket", False, True),
+        ("s3://bucket", True, False),
+        ("redis://127.0.0.1:6379", False, False),
+        (None, True, False),
+        (42, False, False),
+    ],
+)
+@pytest.mark.parametrize("selection", ["default", "explicit_true", "explicit_false"])
+def test_layerwise_remote_repeat_configuration(
+    cache_case, url, p2p, supported, selection
+):
+    # First Party
+    from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
+
+    config = copy.copy(cache_case.engine.config)
+    config.enable_async_loading = True
+    config.use_layerwise = True
+    config.enable_p2p = p2p
+    config.remote_url = url
+    config.extra_config = (
+        {}
+        if selection == "default"
+        else {"experimental_repeat_retrieval": selection == "explicit_true"}
+    )
+    if selection == "explicit_true" and not supported:
+        with pytest.raises(ValueError, match="experimental_repeat_retrieval"):
+            validate_repeat_retrieval_config(config)
+    else:
+        assert validate_repeat_retrieval_config(config) is (
+            supported and selection != "explicit_false"
+        )

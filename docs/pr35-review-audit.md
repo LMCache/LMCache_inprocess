@@ -24,7 +24,7 @@
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理、代次和状态指标已实现；worker/scheduler 生命周期、取消上限及响应竞态测试共 57 项通过。并发异常和长期运行边界仍需核查，见 [计划](pr35-scheduler-metrics-plan.md) |
 | 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
-| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询覆盖 pending/queued/timeout/ready/miss，核对结果相同及清理消息不重复；异步 CPU/磁盘、本机 Redis、受控 P2P 和回环 HTTP 上真实 S3 客户端的重复读取已测试。GPU 复制为替身；本地 CPU/磁盘逐层异步预取重复读取已支持；逐层远程/P2P、blending、其他远程后端、云 S3 和真实 P2P 网络未完成，显式关闭重复读取时仍为单次消费 |
+| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询覆盖 pending/queued/timeout/ready/miss，核对结果相同及清理消息不重复；异步 CPU/磁盘、本机 Redis、受控 P2P 和回环 HTTP 上真实 S3 客户端的重复读取已测试。GPU 复制为替身；本地 CPU/磁盘和 S3 逐层异步预取重复读取已支持；逐层 Redis/P2P、blending、其他远程后端、云 S3 和真实 P2P 网络未完成，显式关闭重复读取时仍为单次消费 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | `test_pr35_store_rollback.py` 对普通与逐层保存注入部分分配后失败，核对所有对象引用归零、真实 CPU 分配器空闲槽恢复、未执行 GPU 复制或提交、原有事件保留；含保存准入回退的相关回归 72 项通过。GPU 复制采用替身，真实设备未验证 |
 | 19 | minor | Other in-flight containers need the same safeguard | `LocalDiskWorker.prefetch_tasks` 是基线已有字段，项目内仅初始化、没有读写调用；旧协议未知/完成后的迟到响应已过滤并跟踪部分发送。同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，外部使用该字段不能排除 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。部分启动失败时 CPU 预取引用释放失败也进入重试队列；不能据此声称全部代码中的异常都已逐处核查 |
@@ -58,7 +58,7 @@
 - 相对已合入的上游 `5ce4eeb`，当前变更涉及 210 个文件（截至代码提交 `217ea07`）；用户决定暂不拆分，维护者尚未批准。
 - CI 固定版本的 Ruff、isort、codespell、Buildkite 静态检查和 wheel 内容检查在本地通过；安装后冒烟测试 6 项、指定 CPU 测试 137 项通过，但 GitHub 当前未报告检查结果，不能称为远端 CI 通过。
 - 旧协议同 ID 重用时无法辨别极迟响应；取消记录超过 TTL/容量后无法保证拦截；持续释放失败可能积压。后台关闭的极端交错仍需检查。
-- P2P 的真实传输尚未验证；其他远程后端、逐层远程/P2P 异步预取及 blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
+- P2P 的真实传输尚未验证；其他远程后端、逐层 Redis/P2P 异步预取及 blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
 - 编号 1–44 均需在最终差异上逐条核实，现有测试和链接不代表全部问题已经解决。没有代用户发送新的维护者回复。
 
 
