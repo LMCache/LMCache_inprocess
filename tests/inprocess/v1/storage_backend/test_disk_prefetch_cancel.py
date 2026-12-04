@@ -53,8 +53,9 @@ def test_cancelled_disk_read_retains_buffers_until_completion(outcome):
                     assert await asyncio.to_thread(reading.wait, 3)
                 if outcome != "success":
                     task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
+                    await asyncio.sleep(0)
+                    assert not task.done()
+                    task.cancel()
                     assert memory.get_ref_count() == 2
                     assert memory.metadata.pin_count == 2
                     assert meta.pin_count == 2
@@ -65,10 +66,8 @@ def test_cancelled_disk_read_retains_buffers_until_completion(outcome):
                     memory.unpin()
                     memory.ref_count_down()
                 else:
-                    for _ in range(100):
-                        if memory.get_ref_count() == 1:
-                            break
-                        await asyncio.sleep(0.01)
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 3)
             assert memory.get_ref_count() == 1
             assert memory.metadata.pin_count == 1
             assert meta.pin_count == 1

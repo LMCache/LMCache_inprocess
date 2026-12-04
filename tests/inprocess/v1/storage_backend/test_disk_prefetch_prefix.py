@@ -31,6 +31,10 @@ def _meta(path):
 def _backend(metas, allocations):
     backend = LocalDiskBackend.__new__(LocalDiskBackend)
     backend.disk_lock = threading.Lock()
+    backend._lifecycle_condition = threading.Condition()
+    backend._close_started = False
+    backend._active_prefetches = 0
+    backend._prefetch_worker_context = threading.local()
     backend.dict = metas
     backend.cache_policy = MagicMock()
     backend.keys_in_request = []

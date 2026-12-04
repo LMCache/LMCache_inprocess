@@ -236,6 +236,8 @@ class LocalDiskBackend(StorageBackendInterface):
         self.disk_lock = threading.Lock()
         self._lifecycle_condition = threading.Condition()
         self._active_put_submissions = 0
+        self._active_prefetches = 0
+        self._prefetch_worker_context = threading.local()
         self._put_submission_threads: dict[int, int] = {}
         self._close_started = False
         self._closing = False
@@ -756,6 +758,14 @@ class LocalDiskBackend(StorageBackendInterface):
             if isinstance(transfer_spec, dict)
             else None
         )
+        with self._lifecycle_condition:
+            rejected = self._close_started
+            if not rejected:
+                self._active_prefetches += 1
+        if rejected:
+            if leases is not None:
+                self.release_lookup_pin_lease(leases)
+            raise RuntimeError("Disk backend is closing")
 
         async def owned_read():
             try:
@@ -764,27 +774,50 @@ class LocalDiskBackend(StorageBackendInterface):
                 if leases is not None:
                     self.release_lookup_pin_lease(leases)
 
-        task = asyncio.create_task(owned_read())
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-
-            def reclaim(done):
+            coro = owned_read()
+            try:
+                task = asyncio.create_task(coro)
+            except BaseException:
+                coro.close()
+                if leases is not None:
+                    self.release_lookup_pin_lease(leases)
+                raise
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Keep shutdown ownership until the protected read and its
+                # cancellation cleanup have both finished.
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
                 try:
-                    objects = done.result()
+                    objects = task.result()
                 except (Exception, asyncio.CancelledError):
-                    return
+                    objects = []
                 for obj in objects:
                     try:
                         obj.unpin()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release abandoned disk pin", exc_info=True
+                        )
+                        continue
+                    try:
                         obj.ref_count_down()
                     except Exception:
                         logger.warning(
                             "Failed to release abandoned disk buffer", exc_info=True
                         )
-
-            task.add_done_callback(reclaim)
-            raise
+                raise
+        finally:
+            with self._lifecycle_condition:
+                self._active_prefetches -= 1
+                self._lifecycle_condition.notify_all()
 
     async def _prepare_and_read(
         self,
@@ -863,14 +896,17 @@ class LocalDiskBackend(StorageBackendInterface):
 
         def execute_read(**kwargs):
             started.set()
+            self._prefetch_worker_context.active = True
             try:
-                return self.batched_async_load_bytes_from_disk(**kwargs)
-            except Exception:
-                raise
-            except BaseException as exc:
-                # The priority executor forwards Exception to its awaiter, but
-                # a BaseException would otherwise terminate its worker task.
-                raise RuntimeError("Disk prefetch worker terminated") from exc
+                try:
+                    return self.batched_async_load_bytes_from_disk(**kwargs)
+                except Exception:
+                    raise
+                except BaseException as exc:
+                    # The priority executor forwards Exception to its awaiter.
+                    raise RuntimeError("Disk prefetch worker terminated") from exc
+            finally:
+                self._prefetch_worker_context.active = False
 
         try:
             return await self.disk_worker.submit_task(
@@ -1206,6 +1242,9 @@ class LocalDiskBackend(StorageBackendInterface):
         return self.local_cpu_backend
 
     def close(self) -> None:
+        context = getattr(self, "_prefetch_worker_context", None)
+        if context is not None and getattr(context, "active", False):
+            raise RuntimeError("Cannot close disk backend from its prefetch thread")
         is_put_thread = getattr(self.disk_worker, "is_put_thread", None)
         if callable(is_put_thread) and is_put_thread() is True:
             raise RuntimeError("Cannot close disk backend from its put thread")
@@ -1224,7 +1263,10 @@ class LocalDiskBackend(StorageBackendInterface):
             self._close_started = True
             self._closing = True
             self._lifecycle_condition.wait_for(
-                lambda: self._active_put_submissions == 0
+                lambda: (
+                    self._active_put_submissions == 0
+                    and getattr(self, "_active_prefetches", 0) == 0
+                )
             )
         try:
             self._read_thread_pool.shutdown(wait=True)

@@ -4,6 +4,7 @@
 import asyncio
 import threading
 
+import pytest
 import torch
 
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
@@ -17,7 +18,8 @@ from tests.inprocess.v1.storage_backend.test_local_disk_backend import (
 )
 
 
-def test_close_waits_for_real_write_and_prefetch(tmp_path):
+@pytest.mark.parametrize("cancel", [False, True])
+def test_close_waits_for_real_write_and_prefetch(tmp_path, cancel):
     async def run():
         config = create_test_config(str(tmp_path))
         cpu = LocalCPUBackend(
@@ -56,21 +58,44 @@ def test_close_waits_for_real_write_and_prefetch(tmp_path):
             return real_write(buffer, path)
 
         disk.read_file, disk.write_file = read, write
+        allocated = []
+        original_allocate = cpu.allocate
+
+        def allocate(*args, **kwargs):
+            obj = original_allocate(*args, **kwargs)
+            if obj is not None:
+                allocated.append(obj)
+            return obj
+
+        cpu.allocate = allocate
         prefetch = asyncio.create_task(disk.batched_get_non_blocking("r", [read_key]))
         close = None
         try:
             disk.submit_put_task(write_key, write_obj)
             assert await asyncio.to_thread(read_entered.wait, 5)
             assert await asyncio.to_thread(write_entered.wait, 5)
+            if cancel:
+                prefetch.cancel()
+                await asyncio.sleep(0)
+                prefetch.cancel()
+                await asyncio.sleep(0)
+                assert not prefetch.done()
             close = asyncio.create_task(asyncio.to_thread(disk.close))
             await asyncio.sleep(0.05)
             assert not close.done()
             release.set()
-            objects = await asyncio.wait_for(prefetch, 5)
-            assert [bytes(obj.byte_array) for obj in objects] == [read_payload]
-            for obj in objects:
-                obj.unpin()
-                obj.ref_count_down()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(prefetch, 5)
+                assert len(allocated) == 1
+                assert allocated[0].get_ref_count() == 0
+                assert allocated[0].metadata.pin_count == 0
+            else:
+                objects = await asyncio.wait_for(prefetch, 5)
+                assert [bytes(obj.byte_array) for obj in objects] == [read_payload]
+                for obj in objects:
+                    obj.unpin()
+                    obj.ref_count_down()
             await asyncio.wait_for(close, 5)
             with open(disk._key_to_path(write_key), "rb") as stream:
                 assert stream.read() == bytes([29]) * len(write_obj.byte_array)
@@ -85,6 +110,123 @@ def test_close_waits_for_real_write_and_prefetch(tmp_path):
                 await asyncio.to_thread(disk.close)
             while write_obj.get_ref_count():
                 write_obj.ref_count_down()
+            cpu.close()
+
+    asyncio.run(run())
+
+
+def test_close_waits_for_accepted_prefetch_before_worker_submission(tmp_path):
+    async def run():
+        config = create_test_config(str(tmp_path))
+        cpu = LocalCPUBackend(
+            config, memory_allocator=AdHocMemoryAllocator(device="cpu")
+        )
+        disk = LocalDiskBackend(
+            config, asyncio.get_running_loop(), cpu, dst_device="cpu"
+        )
+        key = create_test_key(903)
+        shape = torch.Size([2, 4, 1, 1])
+        payload = bytes([11]) * (shape.numel() * torch.bfloat16.itemsize)
+        with open(disk._key_to_path(key), "wb") as stream:
+            stream.write(payload)
+        disk.insert_key(
+            key,
+            size=len(payload),
+            shape=shape,
+            dtype=torch.bfloat16,
+            fmt=MemoryFormat.KV_T2D,
+        )
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        original = disk._prepare_and_read
+
+        async def delayed(*args):
+            entered.set()
+            await proceed.wait()
+            return await original(*args)
+
+        disk._prepare_and_read = delayed
+        count, leases = await disk.batched_async_contains_with_pin_lease("late", [key])
+        assert count == 1 and disk.dict[key].pin_count == 1
+        task = asyncio.create_task(disk.batched_get_non_blocking("first", [key]))
+        close = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            close = asyncio.create_task(asyncio.to_thread(disk.close))
+            for _ in range(100):
+                with disk._lifecycle_condition:
+                    started = disk._close_started
+                if started:
+                    break
+                await asyncio.sleep(0.01)
+            assert started and not close.done()
+            with pytest.raises(RuntimeError, match="closing"):
+                await disk.batched_get_non_blocking(
+                    "late", [key], {"lookup_pin_lease": leases}
+                )
+            assert not leases[0].active and disk.dict[key].pin_count == 0
+            proceed.set()
+            result = await asyncio.wait_for(task, 5)
+            assert [bytes(obj.byte_array) for obj in result] == [payload]
+            for obj in result:
+                obj.unpin()
+                obj.ref_count_down()
+            await asyncio.wait_for(close, 5)
+            assert disk.dict[key].pin_count == 0
+        finally:
+            proceed.set()
+            await asyncio.gather(task, return_exceptions=True)
+            if close is not None:
+                await asyncio.gather(close, return_exceptions=True)
+            else:
+                await asyncio.to_thread(disk.close)
+            cpu.close()
+
+    asyncio.run(run())
+
+
+def test_prefetch_worker_cannot_close_its_own_backend(tmp_path):
+    async def run():
+        config = create_test_config(str(tmp_path))
+        cpu = LocalCPUBackend(
+            config, memory_allocator=AdHocMemoryAllocator(device="cpu")
+        )
+        disk = LocalDiskBackend(
+            config, asyncio.get_running_loop(), cpu, dst_device="cpu"
+        )
+        key = create_test_key(904)
+        shape = torch.Size([2, 4, 1, 1])
+        payload = bytes([12]) * (shape.numel() * torch.bfloat16.itemsize)
+        with open(disk._key_to_path(key), "wb") as stream:
+            stream.write(payload)
+        disk.insert_key(
+            key,
+            size=len(payload),
+            shape=shape,
+            dtype=torch.bfloat16,
+            fmt=MemoryFormat.KV_T2D,
+        )
+        original = disk.read_file
+        rejected = []
+
+        def read(*args):
+            try:
+                disk.close()
+            except RuntimeError as exc:
+                rejected.append(str(exc))
+            return original(*args)
+
+        disk.read_file = read
+        try:
+            result = await asyncio.wait_for(
+                disk.batched_get_non_blocking("r", [key]), 5
+            )
+            assert [bytes(obj.byte_array) for obj in result] == [payload]
+            assert rejected == ["Cannot close disk backend from its prefetch thread"]
+            for obj in result:
+                obj.unpin()
+                obj.ref_count_down()
+        finally:
+            await asyncio.to_thread(disk.close)
             cpu.close()
 
     asyncio.run(run())
