@@ -1,44 +1,5 @@
 # LMCache InProcess
 
-## Local disk write candidate
-
-This local candidate isolates the disk-write thread pool from PR #35. Disk
-writes use a pool sized by `disk_io_threads`; failed submission or writes
-roll back their reservation, in-flight marker, reference and cache-policy
-entry. The plan and validation scope are in
-[`docs/pr35-disk-put-plan.md`](docs/pr35-disk-put-plan.md). It has not been
-pushed or submitted as a PR; current upstream compatibility and real disk
-performance need separate verification. Concurrent success/failure accounting
-is protected by the disk lock and covered by a controlled worker test.
-Preparation failures roll back reservations and references. If metadata
-publication fails before a key becomes visible, the candidate removes the
-written file and rolls back accounting; a visible key and its file are kept.
-Writes use a unique temporary file and a non-overwriting hard link to publish
-the final path. Existing destinations are preserved, and failed staging or
-metadata insertion is cleaned up when possible. Filesystems without hard-link
-support reject the put; cleanup failure may leave debris. Crash recovery,
-external concurrent replacement remain unverified. A page-aligned O_DIRECT
-write through staging and publication was verified on the WSL temporary
-filesystem with both mmap and a real CPU allocator object; short writes fail
-and descriptors close on error. Worker shutdown checks that the storage event loop is running and rejects
-shutdown from that loop thread; the loop stopping after the check is unverified.
-If acquiring the put reference fails before changing its count, the admission
-reservation is rolled back and a later put can retry.
-An ADMIT notification failure is logged after the local entry is published;
-the notification is not retried by this candidate.
-Four writes through the actual pool were also checked against files in a WSL
-temporary directory using buffered I/O and stand-in memory objects.
-Backend close blocks new puts, waits for put submissions and disk workers, then
-closes the notification sender. Controlled concurrency tests cover simultaneous
-close, submission, and callback reentry. Once shutdown starts, failed close
-attempts remain closed to new puts and can be retried. Worker shutdown tracks
-completed stages when the asynchronous executor fails before shutdown; read
-shutdown races remain unverified. A write callback attempting to close its own
-backend or worker receives an error instead of waiting for its own thread; the
-same guard applies to an active put submission.
-The latest WSL disk and storage-manager regression passed 81 tests with RuntimeWarning treated as
-an error; Python compilation and source/wheel package checks passed.
-
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
 the main [LMCache](https://github.com/LMCache/LMCache) distribution. It keeps the
 existing Python import path, `lmcache.inprocess`, so current vLLM, TensorRT-LLM,
@@ -124,6 +85,16 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 `dev`. GPU end-to-end validation is available through the manual workflow in
 `.github/workflows/gpu-e2e.yml` on a repository runner labeled
 `self-hosted`, `linux`, `x64`, `gpu`, and `h200`.
+
+## Local disk write candidate
+
+Completed locally: disk writes use a dedicated thread pool, with admission,
+publication, failure rollback and shutdown checks covered by local tests.
+
+Not yet verified: crash recovery, other filesystems, actual GPU deployments
+and all shutdown races. A failed ADMIT notification is logged but not retried.
+This candidate has not been submitted. The [plan](docs/pr35-disk-put-plan.md)
+records the changes, validation and remaining limitations.
 
 ## Repository layout
 
