@@ -1525,7 +1525,6 @@ class StorageManager:
                 for index, key in enumerate(tier.keys)
             },
         )
-        self._register_prefetch_event(lookup_id, all_done)
 
         def finish_tier(future):
             try:
@@ -1542,6 +1541,14 @@ class StorageManager:
                     tracker.finish_background()
 
         all_done.add_done_callback(finish_tier)
+        try:
+            self._register_prefetch_event(lookup_id, all_done)
+        except BaseException:
+            self.event_manager.abandon_if_ongoing(
+                EventType.LOADING, lookup_id, all_done
+            )
+            self.tier_queue.finish(lookup_id)
+            raise
 
     @_locked_tier_state
     def release_waiting_tier_loads_for_close(self) -> None:
