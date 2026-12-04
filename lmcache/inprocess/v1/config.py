@@ -695,7 +695,7 @@ def validate_repeat_retrieval_config(config) -> bool:
         raise ValueError("experimental_repeat_retrieval must be a boolean")
     remote_url = getattr(config, "remote_url", None)
     supported_remote = remote_url is None or (
-        isinstance(remote_url, str) and remote_url.startswith("redis://")
+        isinstance(remote_url, str) and remote_url.startswith(("redis://", "s3://"))
     )
     supported = (
         getattr(config, "enable_async_loading", False)
@@ -713,7 +713,7 @@ def validate_repeat_retrieval_config(config) -> bool:
     if requested is True and not supported:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
-            "storage with optional local disk, P2P or Redis, "
+            "storage with optional local disk, P2P, Redis or S3, "
             "without layerwise or blending"
         )
     if requested is False:

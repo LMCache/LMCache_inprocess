@@ -319,7 +319,7 @@ def test_real_redis_config_repeats_engine_retrieval(
         ("redis://127.0.0.1:1", True),
         ("rediss://127.0.0.1:1", False),
         ("redis-sentinel://127.0.0.1:1", False),
-        ("s3://bucket", False),
+        ("s3://bucket", True),
     ],
 )
 @pytest.mark.parametrize("selection", ["default", "explicit_true", "explicit_false"])

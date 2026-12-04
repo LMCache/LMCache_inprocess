@@ -3116,7 +3116,7 @@ def test_configured_repeat_retrieval_uses_engine_constructor(cache_case, monkeyp
         ("gds_path", ""),
         ("maru_path", "/tmp/maru"),
         ("maru_path", ""),
-        ("remote_url", "s3://bucket"),
+        ("remote_url", "rediss://unsupported"),
         ("remote_url", ""),
         ("storage_plugins", ["plugin"]),
         ("remote_storage_plugins", ["plugin"]),
@@ -3572,7 +3572,7 @@ def test_dynamic_backends_reject_incompatible_repeat_mode(
     factory = MagicMock(return_value=OrderedDict())
     monkeypatch.setattr(storage_manager_module, "CreateStorageBackends", factory)
     if change == "remote":
-        config.remote_url = "s3://bucket"
+        config.remote_url = "rediss://unsupported"
     elif change == "disable":
         config.extra_config = {"experimental_repeat_retrieval": False}
     elif change == "enable":
@@ -3695,7 +3695,7 @@ def test_local_async_repeat_default_and_explicit_opt_out(cache_case, selection):
         ("gds_path", ""),
         ("maru_path", "/tmp/maru"),
         ("maru_path", ""),
-        ("remote_url", "s3://bucket"),
+        ("remote_url", "rediss://unsupported"),
         ("remote_url", ""),
     ],
 )
