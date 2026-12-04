@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 import threading
+import asyncio
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
+from lmcache.inprocess.v1.event_manager import (
+    EventManager,
+    EventStatus,
+    EventType,
+    LOADING_EPOCH_ATTR,
+)
 from tests.inprocess.utils import create_test_memory_obj
 
 
@@ -131,3 +138,92 @@ def test_concurrent_retirement_releases_once():
     assert sorted(results) == [False, True]
     obj.unpin.assert_called_once()
     obj.ref_count_down.assert_called_once()
+
+
+def _done_event(manager, obj, epoch):
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("k", obj)]])
+        setattr(future, LOADING_EPOCH_ATTR, epoch)
+        assert manager.add_event(EventType.LOADING, "r", future)[0]
+        manager.update_event_status(EventType.LOADING, "r", EventStatus.DONE)
+        return future
+    finally:
+        loop.close()
+
+
+def test_real_event_claim_repeat_and_cleanup():
+    obj = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    obj.pin()
+    manager = EventManager()
+    _done_event(manager, obj, 1)
+    leases = RetrievalLeases()
+    first = leases.take_or_borrow(manager, "r", 1)
+    second = leases.take_or_borrow(manager, "r", 1)
+    assert first == second == (("k", obj),)
+    assert obj.get_ref_count() == 3
+    assert leases.retire_or_abandon(manager, "r", 1) is None
+    assert obj.metadata.pin_count == 0
+    assert obj.get_ref_count() == 2
+    first[0][1].ref_count_down()
+    second[0][1].ref_count_down()
+
+
+def test_real_event_cleanup_before_claim_returns_future():
+    obj = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    manager = EventManager()
+    future = _done_event(manager, obj, 1)
+    leases = RetrievalLeases()
+    assert leases.retire_or_abandon(manager, "r", 1) is future
+    assert leases.take_or_borrow(manager, "r", 1) is None
+    obj.ref_count_down()
+
+
+def test_old_lease_retirement_does_not_take_new_event():
+    old = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    new = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    old.pin()
+    manager = EventManager()
+    _done_event(manager, old, 1)
+    leases = RetrievalLeases()
+    borrowed = leases.take_or_borrow(manager, "r", 1)
+    new_future = _done_event(manager, new, 2)
+    assert leases.retire_or_abandon(manager, "r", 1) is None
+    assert manager.get_event_future(EventType.LOADING, "r") is new_future
+    borrowed[0][1].ref_count_down()
+    assert leases.retire_or_abandon(manager, "r", 2) is new_future
+    new.ref_count_down()
+
+
+def test_real_event_claim_races_cleanup_without_double_ownership():
+    obj = create_test_memory_obj(shape=torch.Size([2, 4, 1, 1]))
+    obj.pin()
+    manager = EventManager()
+    future = _done_event(manager, obj, 1)
+    leases = RetrievalLeases()
+    barrier = threading.Barrier(2)
+    result = {}
+
+    def claim():
+        barrier.wait(timeout=5)
+        result["borrowed"] = leases.take_or_borrow(manager, "r", 1)
+
+    def cleanup():
+        barrier.wait(timeout=5)
+        result["future"] = leases.retire_or_abandon(manager, "r", 1)
+
+    threads = [threading.Thread(target=claim), threading.Thread(target=cleanup)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    if result["borrowed"] is None:
+        assert result["future"] is future
+        obj.unpin()
+        obj.ref_count_down()
+    else:
+        assert result["future"] is None
+        assert obj.metadata.pin_count == 0
+        result["borrowed"][0][1].ref_count_down()

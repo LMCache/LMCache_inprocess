@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental ownership for repeatable reads; not wired into the engine."""
 
-from threading import Lock
+from threading import RLock
 from typing import Any
+
+from lmcache.inprocess.v1.event_manager import EventType, prefetch_owns_pin
 
 
 class RetrievalLeases:
@@ -15,7 +17,7 @@ class RetrievalLeases:
     """
 
     def __init__(self) -> None:
-        self._lock = Lock()
+        self._lock = RLock()
         self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, bool], ...]] = {}
         self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
 
@@ -45,6 +47,37 @@ class RetrievalLeases:
                     obj.ref_count_down()
                 raise
             return tuple((key, obj) for key, obj, _ in entries)
+
+    def take_or_borrow(self, event_manager, req_id: str, epoch: int):
+        """Take a completed event once, then lend its retained results."""
+        with self._lock:
+            key = (req_id, epoch)
+            if key in self._retiring:
+                return None
+            if key not in self._entries:
+                future = event_manager.pop_event_if_done(
+                    EventType.LOADING, req_id, epoch=epoch or None
+                )
+                if future is None:
+                    return None
+                tiers = future.result()
+                self._entries[key] = tuple(
+                    (item_key, obj, prefetch_owns_pin(future, item_key))
+                    for tier in tiers
+                    for item_key, obj in tier
+                )
+            return self.borrow(req_id, epoch)
+
+    def retire_or_abandon(self, event_manager, req_id: str, epoch: int):
+        """Retire owned results or return a done event for caller cleanup."""
+        with self._lock:
+            key = (req_id, epoch)
+            if key in self._entries or key in self._retiring:
+                self.retire(req_id, epoch)
+                return None
+            return event_manager.abandon_or_take_done(
+                EventType.LOADING, req_id, epoch=epoch or None
+            )
 
     def retire(self, req_id: str, epoch: int) -> bool:
         """Retire this generation; retry failed releases on a later call."""
