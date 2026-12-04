@@ -173,7 +173,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._cleanup_finished_aborted_lookups()
 
         with self.lock:
-            if lookup_id in getattr(self, "_legacy_retiring", ()):
+            if (
+                lookup_id in getattr(self, "_legacy_retiring", ())
+                or lookup_id in self.aborted_lookups
+            ):
                 return None
             if (req_status := self.reqs_status.get(lookup_id, -1)) == -1:
                 self.reqs_status[lookup_id] = None
@@ -195,7 +198,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         lookup_id,
                         self.config.lookup_timeout_ms // 1000,
                     )
-                    self.cancel_lookup(lookup_id)
+                    self.aborted_lookups.add(lookup_id)
                     self.first_lookup_time.pop(lookup_id, None)
                     return 0
 
@@ -335,8 +338,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         # can use the minimum value as the number of
                         # hit tokens.
                         self.reqs_status[lookup_id] = min(all_res)
+                if getattr(self, "_push_dispatcher", None) is not None:
+                    self._cleanup_finished_aborted_lookups(nonblocking=True)
 
             except zmq.Again:
+                if getattr(self, "_push_dispatcher", None) is not None:
+                    self._cleanup_finished_aborted_lookups(nonblocking=True)
                 continue
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
@@ -392,7 +399,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         if self.tier_admission is None:
             self._cleanup_finished_aborted_lookups()
 
-    def retire_completed_legacy_lookup(self, lookup_id: str) -> bool:
+    def retire_completed_legacy_lookup(
+        self, lookup_id: str, *, nonblocking: bool = False
+    ) -> bool:
         """Retire a completed legacy lookup on the caller's socket thread."""
         if self.tier_admission is not None:
             return False
@@ -404,10 +413,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 return False
             self._legacy_retiring.add(lookup_id)
         try:
-            self._send_cleanup_message(lookup_id)
+            if nonblocking:
+                self._send_cleanup_message(lookup_id, flags=zmq.NOBLOCK)
+            else:
+                self._send_cleanup_message(lookup_id)
         except Exception:
             logger.warning("Failed to send completed legacy cleanup", exc_info=True)
             with self.lock:
+                self.aborted_lookups.add(lookup_id)
                 self._legacy_retiring.discard(lookup_id)
             return False
         with self.lock:
@@ -457,9 +470,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 }
             self._send_cleanup_message(lookup_id, epoch)
             return
-        self.aborted_lookups.add(lookup_id)
+        with self.lock:
+            self.aborted_lookups.add(lookup_id)
 
-    def _cleanup_finished_aborted_lookups(self) -> None:
+    def _cleanup_finished_aborted_lookups(self, *, nonblocking: bool = False) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""
         # Reserve each completed id through the same path as prefix bypass,
         # so concurrent callers cannot send duplicate cleanups.
@@ -470,15 +484,17 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 if self.reqs_status.get(lookup_id) is not None
             ]
         for lookup_id in finished_lookups:
-            self.retire_completed_legacy_lookup(lookup_id)
+            self.retire_completed_legacy_lookup(lookup_id, nonblocking=nonblocking)
 
-    def _send_cleanup_message(self, lookup_id: str, epoch: int = 0) -> None:
+    def _send_cleanup_message(
+        self, lookup_id: str, epoch: int = 0, *, flags: int = 0
+    ) -> None:
         """Send cleanup message to workers to release memory objects."""
         msg = LookupCleanupMsg(lookup_id=lookup_id, epoch=int(epoch))
         msg_buf = msgspec.msgpack.encode(msg)
 
         for i in range(self.world_size):
-            self.push_sockets[i].send(msg_buf, copy=False)
+            self.push_sockets[i].send(msg_buf, flags=flags, copy=False)
         logger.debug("Sent cleanup message for lookup_id=%s", lookup_id)
 
     def supports_producer_reuse(self) -> bool:

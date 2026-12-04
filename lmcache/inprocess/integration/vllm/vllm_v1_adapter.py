@@ -1722,8 +1722,9 @@ class LMCacheConnectorV1Impl:
                     abandon = getattr(
                         self.lookup_client, "abandon_pending_legacy_lookup", None
                     )
-                    if callable(abandon):
-                        abandon(req_id)
+                    if callable(abandon) and not abandon(req_id):
+                        # The response may have arrived between the two checks.
+                        retire_completed(req_id)
             return 0
 
         lookup_epoch = 0

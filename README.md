@@ -116,6 +116,18 @@ Install this distribution for that preset. The `lmcache-mp` adapter remains
 owned by LMCache. When upgrading across the extraction, upgrade LMCache first
 and then install or reinstall this distribution so the shim remains installed.
 
+## Experimental legacy lookup cleanup
+
+Completed locally: late legacy lookup responses trigger cleanup through the
+same worker socket dispatcher used by queries; request IDs remain reserved
+while cleanup sends are pending or retrying. CPU tests include a real client
+and a separate local ZeroMQ worker process with a stub storage engine.
+
+Not yet validated: actual vLLM and GPU execution, delivery after disconnect,
+blocking and shutdown under network failures, mixed protocol versions and
+filesystem or multi-host behavior. Enqueueing a cleanup does not prove the
+worker executed it. This remains an experimental local candidate.
+
 ## Development and validation
 
 ```bash

@@ -160,7 +160,7 @@ def test_legacy_skip_retries_failed_completed_cleanup():
     client.aborted_lookups = set()
     client._legacy_retiring = set()
     client._send_cleanup_message = MagicMock(
-        side_effect=[RuntimeError("offline"), None]
+        side_effect=[RuntimeError("offline"), RuntimeError("offline"), None]
     )
     impl = make_impl(client)
     impl.config.split_metadata_lookup = False
@@ -170,7 +170,7 @@ def test_legacy_skip_retries_failed_completed_cleanup():
     assert client.reqs_status["skip"] == 8
     assert impl.get_num_new_matched_tokens(req, 0) == 0
     assert "skip" not in client.reqs_status
-    assert client._send_cleanup_message.call_count == 2
+    assert client._send_cleanup_message.call_count == 3
 
 
 @pytest.mark.parametrize("complete_before_finish", [False, True])
@@ -310,3 +310,23 @@ def test_immediate_ready_response_does_not_wait_an_extra_turn():
     impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
     assert impl.get_num_new_matched_tokens(request("ready"), 0) == 8
     assert client.cancelled == []
+
+
+def test_legacy_failed_cleanup_keeps_id_reserved_until_retry():
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.tier_admission = None
+    client.lock = threading.Lock()
+    client.reqs_status = {"skip": 8}
+    client.first_lookup_time = {"skip": 1.0}
+    client.aborted_lookups = {"skip"}
+    client._legacy_retiring = set()
+    client._send_cleanup_message = MagicMock(
+        side_effect=[RuntimeError("offline"), RuntimeError("offline"), None]
+    )
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert client.reqs_status["skip"] == 8
+    assert client.lookup_cache("skip") is None
+    assert client.reqs_status["skip"] == 8
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert "skip" not in client.reqs_status
+    assert "skip" not in client.aborted_lookups

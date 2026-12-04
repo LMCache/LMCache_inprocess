@@ -219,3 +219,107 @@ def test_real_client_dispatcher_with_worker_process(tmp_path):
         if process.stderr:
             process.stderr.close()
     assert process.returncode == 0
+
+
+LEGACY_WORKER = r"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import lmcache
+lmcache.__path__.insert(0, os.path.abspath('lmcache'))
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupServer,
+)
+engine_id, directory = sys.argv[1:]
+directory = Path(directory)
+class Engine:
+    def async_lookup_and_prefetch(
+        self, lookup_id, hashes, offsets, pin, request_configs, epoch
+    ):
+        with (directory / 'events').open('a') as f:
+            f.write('query\n')
+        while not (directory / 'release').exists():
+            time.sleep(0.01)
+        self.server.send_response_to_scheduler(lookup_id, 8, epoch=epoch)
+    def cleanup_memory_objs(self, lookup_id, epoch=0):
+        with (directory / 'events').open('a') as f:
+            f.write('cleanup\n')
+engine = Engine()
+metadata = SimpleNamespace(
+    kv_connector_extra_config={}, engine_id=engine_id, worker_id=0
+)
+server = LMCacheAsyncLookupServer(engine, metadata)
+engine.server = server
+(directory / 'ready').write_text('ready')
+sys.stdin.read(1)
+server.close()
+"""
+
+
+def test_legacy_late_response_cleanup_precedes_id_reuse(tmp_path):
+    engine_id = "pr35_legacy_" + uuid.uuid4().hex[:12]
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", LEGACY_WORKER, engine_id, str(tmp_path)],
+        cwd=Path.cwd(),
+        env=os.environ.copy(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    client = None
+    try:
+        wait_for_file(tmp_path / "ready", process)
+        config = LMCacheEngineConfig.from_defaults(
+            chunk_size=4, enable_async_loading=True, split_metadata_lookup=False
+        )
+        metadata = LMCacheMetadata(
+            model_name="test_model",
+            world_size=1,
+            local_world_size=1,
+            worker_id=0,
+            local_worker_id=0,
+            kv_dtype=torch.bfloat16,
+            kv_shape=(1, 2, 4, 1, 1),
+            chunk_size=4,
+            engine_id=engine_id,
+        )
+        client = LMCacheAsyncLookupClient(config, metadata)
+        assert client.lookup_cache("request") == -1
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        wait_for_file(tmp_path / "events", process)
+        assert client.abandon_pending_legacy_lookup("request")
+        client.clear_lookup_status("request")
+        (tmp_path / "release").write_text("ready")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with client.lock:
+                retired = "request" not in client.reqs_status
+            if retired:
+                break
+            time.sleep(0.01)
+        assert retired, "late response did not trigger automatic cleanup"
+        assert client.lookup_cache("request") == -1
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            events = (tmp_path / "events").read_text().splitlines()
+            if len(events) >= 3:
+                break
+            time.sleep(0.01)
+        assert events[:3] == ["query", "cleanup", "query"]
+    finally:
+        if client is not None:
+            client.close()
+        if process.stdin and process.poll() is None:
+            process.stdin.write(b"\n")
+            process.stdin.flush()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        if process.stdin:
+            process.stdin.close()
+        if process.stderr:
+            process.stderr.close()
+    assert process.returncode == 0
