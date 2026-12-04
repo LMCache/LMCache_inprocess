@@ -108,6 +108,16 @@ regressions passed 172 tests. Ruff, Python compilation, source/wheel builds and
 package checks passed. Cancellation while waiting, real disk throughput and
 device faults remain unverified. This change is local and not pushed.
 
+### Partial disk prefetch
+
+A disk key disappearing before GET now ends the hit prefix instead of raising
+after earlier buffers have been allocated. Preparation failures roll back the
+confirmed I/O pins and buffer references acquired by that attempt. Tests use
+real CPU objects and disk metadata, including independent pins; related
+regressions passed 190 tests. Ruff, Python compilation, source/wheel builds and
+package checks passed. Cancellation after submission, metadata replacement,
+cleanup failures and actual devices remain unverified. Local only; not pushed.
+
 ### Scheduler bridge isolation
 
 The existing scheduler bridge now dispatches only to implementations whose

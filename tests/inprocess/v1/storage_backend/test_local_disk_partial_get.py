@@ -18,6 +18,7 @@ from lmcache.inprocess.v1.storage_backend.local_disk_backend import (
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.v1.distributed.utils import DiskCacheMetadata
 from lmcache.v1.memory_management import MemoryFormat
+from tests.inprocess.utils import create_test_memory_obj
 
 
 def _key(chunk_hash: int) -> CacheEngineKey:
@@ -181,14 +182,72 @@ def test_async_load_reads_on_the_pool_and_keeps_order() -> None:
     assert all(meta.pin_count == 0 for meta in metas.values())
 
 
-def test_missing_key_still_raises_and_releases_the_lock() -> None:
+@pytest.mark.parametrize("missing_first", [False, True])
+def test_missing_key_returns_prepared_prefix(missing_first) -> None:
     first, second = _key(1), _key(2)
-    metas = {first: _meta("a")}
-    backend, worker = _backend(metas, [_Mem()])
+    metas = {} if missing_first else {first: _meta("a")}
+    memory = create_test_memory_obj()
+    memory.ref_count_up()
+    backend, worker = _backend(metas, [memory])
+    try:
+        result = asyncio.run(
+            backend.batched_get_non_blocking("lookup", [first, second])
+        )
+        assert result == ([] if missing_first else [memory])
+        assert len(worker.calls) == (0 if missing_first else 1)
+        if not missing_first:
+            assert metas[first].pin_count == 0
+            assert memory.metadata.pin_count == 1
+            memory.unpin()
+            memory.ref_count_down()
+        assert memory.get_ref_count() == (2 if missing_first else 1)
+        assert _lock_is_free(backend.disk_lock)
+    finally:
+        backend._read_thread_pool.shutdown(wait=True)
+        while memory.is_pinned:
+            memory.unpin()
+        while memory.get_ref_count():
+            memory.ref_count_down()
 
-    with pytest.raises(AssertionError):
-        asyncio.run(backend.batched_get_non_blocking("lookup", [first, second]))
 
-    assert worker.calls == []
-    assert _lock_is_free(backend.disk_lock)
-    backend._read_thread_pool.shutdown(wait=True)
+@pytest.mark.parametrize("failure", ["allocate", "policy"])
+def test_preparation_failure_releases_owned_buffers_and_io_pins(failure):
+    first, second = _key(1), _key(2)
+    metas = {first: _meta("a"), second: _meta("b")}
+    metas[first].pin()  # A separate lookup owner.
+    memory = create_test_memory_obj()
+    memory.ref_count_up()
+    memory.pin()  # A separate holder's pin must survive rollback.
+    backend, worker = _backend(metas, [memory])
+    try:
+        if failure == "allocate":
+            original = backend.local_cpu_backend.allocate
+            calls = 0
+
+            def allocate(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("injected preparation failure")
+                return original(*args, **kwargs)
+
+            backend.local_cpu_backend.allocate = allocate
+        else:
+
+            def fail_policy(*_args):
+                raise RuntimeError("injected preparation failure")
+
+            backend.cache_policy.update_on_hit = fail_policy
+        with pytest.raises(RuntimeError, match="injected preparation failure"):
+            asyncio.run(backend.batched_get_non_blocking("lookup", [first, second]))
+        assert worker.calls == []
+        assert memory.get_ref_count() == 1 and memory.metadata.pin_count == 1
+        assert metas[first].pin_count == 1
+        assert _lock_is_free(backend.disk_lock)
+    finally:
+        backend._read_thread_pool.shutdown(wait=True)
+        metas[first].unpin()
+        while memory.is_pinned:
+            memory.unpin()
+        while memory.get_ref_count():
+            memory.ref_count_down()

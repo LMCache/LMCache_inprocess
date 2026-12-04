@@ -653,52 +653,62 @@ class LocalDiskBackend(StorageBackendInterface):
             "lookup_id: %s; Prefetching %s keys from disk.", lookup_id, len(keys)
         )
         async with self._disk_prefetch_slots:
-            for key in keys:
-                memory_obj = None
-                with self.disk_lock:
-                    # A missing key means the index changed between lookup and
-                    # GET. That fails the read. An allocation miss is only a
-                    # shorter prefix, and the lock must not stay held.
-                    assert key in self.dict, (
-                        f"Key {key} not found in disk cache after pinning"
-                    )
-                    meta = self.dict[key]
-                    path = meta.path
-                    dtype = meta.dtype
-                    shape = meta.shape
-                    fmt = meta.fmt
-                    assert dtype is not None
-                    assert shape is not None
-
-                    # busy_loop=False prevents spinning on the event loop thread;
-                    # if staging memory is exhausted the caller will get a logged
-                    # error rather than a silent deadlock.
-                    memory_obj = self.local_cpu_backend.allocate(
-                        shape,
-                        dtype,
-                        fmt,
-                        busy_loop=False,
-                        purpose="preload",
-                    )
-                    if memory_obj is None:
-                        logger.error(
-                            "Memory allocation failed during async disk load for "
-                            "key %s. Preload pool has no contiguous chunk. "
-                            "Returning partial results.",
-                            key,
+            pinned_metas = []
+            pinned_buffers = []
+            try:
+                for key in keys:
+                    memory_obj = None
+                    with self.disk_lock:
+                        meta = self.dict.get(key)
+                        if meta is None:
+                            logger.warning("Key %s disappeared before prefetch", key)
+                            break
+                        path = meta.path
+                        dtype = meta.dtype
+                        shape = meta.shape
+                        fmt = meta.fmt
+                        assert dtype is not None
+                        assert shape is not None
+                        memory_obj = self.local_cpu_backend.allocate(
+                            shape, dtype, fmt, busy_loop=False, purpose="preload"
                         )
-                    else:
-                        meta.pin()
-                        # NOTE(Jiayi): Currently, we consider prefetch as cache hit.
-                        # Update cache recency
-                        self.cache_policy.update_on_hit(key, self.dict)
-                if memory_obj is None:
-                    break
-                logger.debug("Prefetching %s from disk.", key)
-                memory_obj.pin()
-                mem_objs.append(memory_obj)
-                paths.append(path)
-                prefix_keys.append(key)
+                        if memory_obj is None:
+                            logger.error(
+                                "Memory allocation failed during async disk load for "
+                                "key %s. Returning partial results.", key
+                            )
+                        else:
+                            mem_objs.append(memory_obj)
+                            meta.pin()
+                            pinned_metas.append(meta)
+                            self.cache_policy.update_on_hit(key, self.dict)
+                    if memory_obj is None:
+                        break
+                    logger.debug("Prefetching %s from disk.", key)
+                    memory_obj.pin()
+                    pinned_buffers.append(memory_obj)
+                    paths.append(path)
+                    prefix_keys.append(key)
+            except BaseException:
+                with self.disk_lock:
+                    for meta in pinned_metas:
+                        try:
+                            meta.unpin()
+                        except Exception:
+                            logger.warning(
+                                "Failed to release disk I/O pin", exc_info=True
+                            )
+                for memory_obj in pinned_buffers:
+                    try:
+                        memory_obj.unpin()
+                    except Exception:
+                        logger.warning("Failed to unpin disk buffer", exc_info=True)
+                for memory_obj in mem_objs:
+                    try:
+                        memory_obj.ref_count_down()
+                    except Exception:
+                        logger.warning("Failed to release disk buffer", exc_info=True)
+                raise
 
             if not mem_objs:
                 return []
