@@ -1536,6 +1536,14 @@ class PrometheusLogger:
                 multiprocess_mode="sum",
             )
 
+        for state in ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts"):
+            self._create_dynamic_gauge(
+                name=f"lmcache:tier_{state}_count",
+                documentation=f"The number of tier {state.replace('_', ' ')}",
+                labelnames=labelnames,
+                multiprocess_mode="sum",
+            )
+
         # Chunk statistics metrics (dynamic)
         self._create_dynamic_gauge(
             name="lmcache:chunk_statistics_enabled",

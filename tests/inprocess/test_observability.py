@@ -464,3 +464,30 @@ def test_prometheus_logger_reset_reinitializes_all_label_views(
         )
         == 0
     )
+
+
+def test_tier_state_gauges_publish_worker_counts(
+    _cleanup_prometheus_logger, monkeypatch
+):
+    from lmcache.inprocess.v1.event_manager import EventManager
+    from lmcache.inprocess.v1.storage_backend import storage_manager as module
+    from tests.inprocess.v1.test_pr35_cancelled_epoch_bounds import manager_with_limits
+
+    meta = _make_metadata()
+    prom = PrometheusLogger(meta)
+    manager = manager_with_limits()
+    manager.metadata = meta
+    manager.config = _make_config()
+    manager.event_manager = EventManager()
+    monkeypatch.setattr(
+        module.PrometheusLogger, "GetOrCreate", lambda *_args, **_kwargs: prom
+    )
+    manager._remember_cancelled_epoch("r", 1)
+    manager._tier_open.add("active")
+    manager._tier_epoch_inflight["active"] = 2
+    manager._tier_abort["active"] = 2
+    manager._setup_metrics()
+    for name in ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts"):
+        gauge = getattr(prom, f"tier_{name}_count")
+        samples = list(gauge.collect())[0].samples
+        assert any(sample.value == 1 for sample in samples)

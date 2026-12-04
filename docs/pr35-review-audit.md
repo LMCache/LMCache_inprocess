@@ -15,7 +15,7 @@
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
 | 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计及命中率限制包装见 [统计计划](pr35-split-statistics-plan.md) 和 [限额计划](pr35-split-hit-limit-plan.md)，bypass 与外部客户端仍待处理 |
 | 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | epoch 0 清理已完成预取计划 |
-| 8 | major | Per-request tier dictionaries grow without bound | 分层请求代次记录回收计划；worker 查询进行中代次的完成回收计划 |
+| 8 | major | Per-request tier dictionaries grow without bound | 分层代次回收计划；未匹配取消的保留上限及指标见 [计划](pr35-cancelled-epochs-plan.md)，超时/超限后迟到消息不再保证拦截 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |
 | 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 磁盘部分读取前缀与准备失败回滚计划 |
 | 11 | major | Split-pool eviction ignores the configured cache policy | 分池淘汰遵循缓存策略计划 |

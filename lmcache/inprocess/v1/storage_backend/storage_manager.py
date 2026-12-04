@@ -18,6 +18,7 @@ from typing import (
 import asyncio
 import functools
 import threading
+import time
 
 # Third Party
 import torch
@@ -76,6 +77,9 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_DEFAULT_CANCELLED_EPOCH_LIMIT = 8192
+_DEFAULT_CANCELLED_EPOCH_TTL_SECONDS = 300
 
 
 def _locked_tier_state(method):
@@ -265,6 +269,19 @@ class StorageManager:
     ):
         self.config = config
         self._repeat_retrieval_enabled = validate_repeat_retrieval_config(config)
+        extra = config.extra_config or {}
+        self._cancelled_epoch_limit = extra.get(
+            "tier_cancelled_epoch_limit", _DEFAULT_CANCELLED_EPOCH_LIMIT
+        )
+        self._cancelled_epoch_ttl_seconds = extra.get(
+            "tier_cancelled_epoch_ttl_seconds", _DEFAULT_CANCELLED_EPOCH_TTL_SECONDS
+        )
+        for name, value in (
+            ("tier_cancelled_epoch_limit", self._cancelled_epoch_limit),
+            ("tier_cancelled_epoch_ttl_seconds", self._cancelled_epoch_ttl_seconds),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
         self.metadata = metadata
         self.loop = asyncio.new_event_loop()
 
@@ -309,6 +326,9 @@ class StorageManager:
         self._tier_state_lock = threading.RLock()
         self._tier_abort: dict[str, int] = {}
         self._tier_cancelled: dict[str, set[int]] = {}
+        self._tier_unmatched_cancellations: OrderedDict[tuple[str, int], float] = (
+            OrderedDict()
+        )
         self._tier_open: set[str] = set()
         self._tier_epoch_inflight: dict[str, int] = {}
         self._tier_active_epochs: dict[str, set[int]] = {}
@@ -359,6 +379,10 @@ class StorageManager:
                     EventType.LOADING, s
                 )
             )
+
+        for state in ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts"):
+            metric = getattr(prometheus_logger, f"tier_{state}_count")
+            metric.set_function(lambda name=state: self.tier_state_counts()[name])
 
     def _get_allocator_backend(
         self, config: LMCacheEngineConfig
@@ -1729,35 +1753,78 @@ class StorageManager:
         self._remember_cancelled_epoch(lookup_id, epoch)
         return False
 
+    def _prune_unmatched_cancellations(self, now: float) -> None:
+        order = getattr(self, "_tier_unmatched_cancellations", None)
+        if order is None:
+            order = self._tier_unmatched_cancellations = OrderedDict()
+        ttl = getattr(
+            self, "_cancelled_epoch_ttl_seconds", _DEFAULT_CANCELLED_EPOCH_TTL_SECONDS
+        )
+        limit = getattr(self, "_cancelled_epoch_limit", _DEFAULT_CANCELLED_EPOCH_LIMIT)
+        removed = 0
+        while order:
+            (lookup_id, epoch), recorded = next(iter(order.items()))
+            if now - recorded < ttl and len(order) <= limit:
+                break
+            order.popitem(last=False)
+            bucket = self._tier_cancelled.get(lookup_id)
+            if bucket is not None:
+                bucket.discard(epoch)
+                if not bucket:
+                    self._tier_cancelled.pop(lookup_id, None)
+            removed += 1
+        if removed:
+            logger.warning(
+                "Dropped %d expired or excess unmatched tier cancellations", removed
+            )
+
     @_locked_tier_state
     def _remember_cancelled_epoch(self, lookup_id: str, epoch: int) -> None:
         cancelled = getattr(self, "_tier_cancelled", None)
         if not isinstance(cancelled, dict):
-            cancelled = {}
-            self._tier_cancelled = cancelled
-        bucket = cancelled.get(lookup_id)
-        if bucket is None:
-            bucket = set()
-            cancelled[lookup_id] = bucket
-        bucket.add(int(epoch))
+            cancelled = self._tier_cancelled = {}
+        epoch = int(epoch)
+        cancelled.setdefault(lookup_id, set()).add(epoch)
+        order = getattr(self, "_tier_unmatched_cancellations", None)
+        if order is None:
+            order = self._tier_unmatched_cancellations = OrderedDict()
+        key = (lookup_id, epoch)
+        active = getattr(self, "_tier_active_epochs", {}).get(lookup_id, set())
+        if epoch in active:
+            order.pop(key, None)
+        else:
+            order[key] = time.monotonic()
+            order.move_to_end(key)
+        self._prune_unmatched_cancellations(time.monotonic())
 
     @_locked_tier_state
     def _cancelled_epoch(self, lookup_id: str, epoch: int) -> bool:
-        cancelled = getattr(self, "_tier_cancelled", None)
-        if not isinstance(cancelled, dict):
-            return False
-        bucket = cancelled.get(lookup_id)
+        self._prune_unmatched_cancellations(time.monotonic())
+        bucket = getattr(self, "_tier_cancelled", {}).get(lookup_id)
         return bool(bucket) and int(epoch) in bucket
 
     @_locked_tier_state
     def _consume_cancelled_epoch(self, lookup_id: str, epoch: int) -> bool:
         if not self._cancelled_epoch(lookup_id, epoch):
             return False
+        epoch = int(epoch)
         bucket = self._tier_cancelled[lookup_id]
-        bucket.discard(int(epoch))
+        bucket.discard(epoch)
         if not bucket:
             self._tier_cancelled.pop(lookup_id, None)
+        self._tier_unmatched_cancellations.pop((lookup_id, epoch), None)
         return True
+
+    @_locked_tier_state
+    def tier_state_counts(self) -> dict[str, int]:
+        """Return worker lookup state sizes after pruning expired cancellations."""
+        self._prune_unmatched_cancellations(time.monotonic())
+        return {
+            "cancelled_epochs": sum(len(v) for v in self._tier_cancelled.values()),
+            "open_lookups": len(self._tier_open),
+            "inflight_lookups": len(self._tier_epoch_inflight),
+            "aborts": len(self._tier_abort),
+        }
 
     @_locked_tier_state
     def _track_tier_lookup(self, lookup_id: str, epoch: int) -> None:

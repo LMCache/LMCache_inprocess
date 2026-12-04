@@ -137,6 +137,13 @@ Controlled adapter tests cover admission fallback for PD and CPU configurations.
 Split lookup supports chunk-statistics and hit-limiting wrappers, including
 both together. Scheduler bypass and external lookup clients remain unsupported
 with split lookup.
+Unmatched cancelled split-lookup epochs are retained for at most 300 seconds
+and 8192 entries by default. Positive integer `extra_config` values
+`tier_cancelled_epoch_ttl_seconds` and `tier_cancelled_epoch_limit` adjust the
+bounds. A cancelled lookup arriving after eviction may run; in-flight
+cancellations are retained until completion. Prometheus exposes tier cancellation,
+open, in-flight and abort counts.
+
 P2P deferred lookups carry attempt-specific peer information for cleanup;
 cancelled GETs retain buffers until the controlled transfer completes, and
 pre-send allocation and index failures release acquired buffers. Not yet verified: real vLLM/GPU and multi-process operation, all backend
