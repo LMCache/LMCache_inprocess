@@ -904,3 +904,52 @@ def test_retry_thread_start_failure_preserves_ownership(monkeypatch):
     obj.ref_count_down.assert_not_called()
     assert queue.retry()
     obj.ref_count_down.assert_called_once_with()
+
+
+@pytest.mark.parametrize("operation", ["close", "recreate"])
+def test_dynamic_backend_close_failure_keeps_backend_for_retry(operation, monkeypatch):
+    # Standard
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    # First Party
+    from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+    import lmcache.inprocess.v1.storage_backend.storage_manager as storage_module
+
+    manager = StorageManager.__new__(StorageManager)
+    backend = MagicMock()
+    backend.close.side_effect = [RuntimeError("pending releases"), None]
+    manager.storage_backends = OrderedDict(LocalCPUBackend=backend)
+    manager.local_cpu_backend = backend
+    manager.non_allocator_backends = ["LocalCPUBackend"]
+    manager.manager_lock = threading.Lock()
+    manager.config = SimpleNamespace(local_cpu=True, extra_config={})
+    manager.metadata = SimpleNamespace()
+    manager.loop = MagicMock()
+    manager.lmcache_worker = None
+    replacement = MagicMock()
+    factory = MagicMock(return_value=OrderedDict(LocalCPUBackend=replacement))
+    monkeypatch.setattr(storage_module, "CreateStorageBackends", factory)
+    monkeypatch.setattr(storage_module, "is_cuda_worker", lambda _metadata: False)
+
+    def invoke():
+        if operation == "close":
+            return manager.close_backend("LocalCPUBackend")
+        return manager.recreate_backend("LocalCPUBackend")
+
+    with pytest.raises(RuntimeError, match="pending releases"):
+        invoke()
+    assert manager.storage_backends["LocalCPUBackend"] is backend
+    assert manager.local_cpu_backend is backend
+    assert manager.non_allocator_backends == ["LocalCPUBackend"]
+    factory.assert_not_called()
+    invoke()
+    assert backend.close.call_count == 2
+    if operation == "close":
+        assert "LocalCPUBackend" not in manager.storage_backends
+        assert manager.local_cpu_backend is None
+        factory.assert_not_called()
+    else:
+        assert manager.storage_backends["LocalCPUBackend"] is replacement
+        assert manager.local_cpu_backend is replacement
+        factory.assert_called_once()

@@ -1810,6 +1810,7 @@ def test_cancelled_disk_get_waits_for_internal_read_and_reclaims_buffer(
     cache_case, monkeypatch, cancel_count
 ):
     backend = object.__new__(LocalDiskBackend)
+    backend.local_cpu_backend = cache_case.backend
     backend._lifecycle_condition = threading.Condition()
     backend._active_prefetches = 0
     backend._close_started = False

@@ -2551,6 +2551,9 @@ class StorageManager:
         Returns:
             True if the backend was found and closed, False
             otherwise.
+
+        Raises:
+            Exception: If the backend could not be closed; it remains registered.
         """
         with self.manager_lock:
             backend = self.storage_backends.get(backend_name)
@@ -2566,6 +2569,7 @@ class StorageManager:
                 backend.close()
             except Exception:
                 logger.exception("Error closing backend %s", backend_name)
+                raise
 
             del self.storage_backends[backend_name]
 
@@ -2648,6 +2652,7 @@ class StorageManager:
 
         Raises:
             KeyError: If *backend_name* does not exist.
+            Exception: If the existing backend could not be closed.
         """
         with self.manager_lock:
             self._validate_repeat_backend_config()
@@ -2661,6 +2666,7 @@ class StorageManager:
                 backend.close()
             except Exception:
                 logger.exception("Error closing backend %s", backend_name)
+                raise
             del self.storage_backends[backend_name]
 
             # --- create ---
