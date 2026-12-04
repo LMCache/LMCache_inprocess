@@ -134,6 +134,8 @@ sustained network failure and concurrent shutdown, mixed protocol versions and
 filesystem or multi-host behavior. Enqueueing a cleanup does not prove the
 worker executed it. This remains an experimental local candidate.
 
+The local review checklist is in the [PR #35 review audit](docs/pr35-review-audit.md).
+
 ## Development and validation
 
 ```bash
