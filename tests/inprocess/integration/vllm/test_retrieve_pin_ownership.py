@@ -1843,7 +1843,10 @@ def test_cancelled_disk_get_waits_for_internal_read_and_reclaims_buffer(
     assert obj.metadata.pin_count == 0 and obj.get_ref_count() == 0
 
 
-def test_split_start_failure_reclaims_completed_cpu_result(cache_case, monkeypatch):
+@pytest.mark.parametrize("fail_reference_release", [False, True])
+def test_split_start_failure_reclaims_completed_cpu_result(
+    cache_case, monkeypatch, fail_reference_release
+):
     backend, manager = cache_case.backend, cache_case.engine.storage_manager
     tracker = RetrievalLeases()
     manager.config = SimpleNamespace(
@@ -1890,6 +1893,18 @@ def test_split_start_failure_reclaims_completed_cpu_result(cache_case, monkeypat
 
     monkeypatch.setattr(manager, "_schedule_prefetch_get", schedule)
 
+    original_release = obj.ref_count_down
+    release_attempts = 0
+
+    def release_once_fails():
+        nonlocal release_attempts
+        release_attempts += 1
+        if fail_reference_release and release_attempts == 1:
+            raise RuntimeError("injected reference release failure")
+        return original_release()
+
+    monkeypatch.setattr(obj, "ref_count_down", release_once_fails)
+
     async def run():
         with pytest.raises(RuntimeError, match="second tier startup failed"):
             manager._launch_tier_get("A", load)
@@ -1900,6 +1915,11 @@ def test_split_start_failure_reclaims_completed_cpu_result(cache_case, monkeypat
         assert tracker._background == 0
 
     asyncio.run(run())
+    if fail_reference_release:
+        assert manager._prefetch_release_queue.pending_count() == 1
+        assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
+        assert manager.retry_prefetch_releases()
+    assert release_attempts == (2 if fail_reference_release else 1)
     assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
     assert not pins[0].active
     assert backend.unpin(key)

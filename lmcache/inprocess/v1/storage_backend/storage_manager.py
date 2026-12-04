@@ -1736,14 +1736,20 @@ class StorageManager:
                     isinstance(tier.backend, LocalCPUBackend)
                     and load.retain_cpu_pin_leases
                 ):
-                    for obj in result:
-                        try:
-                            obj.ref_count_down()
-                        except Exception:
-                            logger.warning(
-                                "Failed to release CPU prefetch reference",
-                                exc_info=True,
-                            )
+                    self._release_prefetch_result(
+                        [
+                            [
+                                PrefetchEntry(
+                                    tier.keys[index]
+                                    if index < len(tier.keys)
+                                    else None,
+                                    obj,
+                                    False,
+                                )
+                                for index, obj in enumerate(result)
+                            ]
+                        ]
+                    )
                 else:
                     owners = getattr(done, "lmcache_pin_owners", None)
                     entries = (
