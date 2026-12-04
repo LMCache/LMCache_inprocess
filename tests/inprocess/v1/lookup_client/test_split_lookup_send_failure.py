@@ -115,3 +115,123 @@ def test_failure_of_old_send_does_not_clear_new_generation():
     assert new_epoch[0] > 1 and client._tier_epoch["r"] == new_epoch[0]
     assert client.tier_admission.phase("r") == PHASE_PENDING
     assert seen_cleanup == [1]
+
+
+@pytest.mark.parametrize("failed_rank", [0, 1])
+@pytest.mark.parametrize("early_response", [False, True])
+def test_legacy_partial_timeout_retires_only_successful_workers(
+    failed_rank, early_response
+):
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status = {"r": None}
+    client.res_for_each_worker = {}
+    client.aborted_lookups = set()
+    client._legacy_retiring = set()
+    client._legacy_partial_ranks = {}
+    client.first_lookup_time = {"r": 1.0}
+    client.lookup_backoff_time = 0
+    seen = []
+
+    def send(rank):
+        def inner(payload, **kwargs):
+            message = msgspec.msgpack.decode(payload)
+            seen.append((rank, message["type"]))
+            if message["type"] == "LookupRequestMsg" and rank == failed_rank:
+                if early_response and rank == 1:
+                    with client.lock:
+                        client.res_for_each_worker["r"] = [8]
+                raise zmq.Again()
+
+        return inner
+
+    for rank in range(2):
+        client.push_sockets[rank].send.side_effect = send(rank)
+    assert client.lookup([1, 2, 3, 4], "r") == 0
+    assert "r" in client.aborted_lookups
+    if failed_rank == 1 and not early_response:
+        client.running = True
+        client._push_dispatcher = object()
+
+        def recv(**_kwargs):
+            client.running = False
+            return msgspec.msgpack.encode(LookupResponseMsg("r", 8))
+
+        client.pull_socket = SimpleNamespace(recv=recv)
+        client.process_responses_from_workers()
+    else:
+        client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert "r" not in client.reqs_status
+    assert "r" not in client.aborted_lookups
+    assert "r" not in client._legacy_partial_ranks
+    cleanup_ranks = [rank for rank, typ in seen if typ == "LookupCleanupMsg"]
+    assert cleanup_ranks == list(range(failed_rank))
+
+
+def test_legacy_partial_timeout_keeps_id_until_response_and_cleanup():
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status = {"r": None}
+    client.res_for_each_worker = {}
+    client.aborted_lookups = set()
+    client._legacy_retiring = set()
+    client._legacy_partial_ranks = {}
+    client.first_lookup_time = {"r": 1.0}
+    client.push_sockets[1].send.side_effect = zmq.Again()
+    assert client.lookup([1, 2, 3, 4], "r") == 0
+    client.clear_lookup_status("r")
+    assert client.lookup_cache("r") is None
+    assert client.reqs_status["r"] is None
+    assert client._legacy_partial_ranks["r"] == (0,)
+
+
+def test_legacy_partial_cleanup_failure_retains_id_for_retry():
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status = {"r": 8}
+    client.res_for_each_worker = {}
+    client.aborted_lookups = {"r"}
+    client._legacy_retiring = set()
+    client._legacy_partial_ranks = {"r": (0,)}
+    client.first_lookup_time = {"r": 1.0}
+    client.push_sockets[0].send.side_effect = [zmq.Again(), None]
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert client.reqs_status["r"] == 8
+    assert client.lookup_cache("r") == -1
+    assert "r" not in client.aborted_lookups
+    assert client.push_sockets[0].send.call_count == 2
+    client.push_sockets[1].send.assert_not_called()
+
+
+def test_legacy_preparation_again_is_not_treated_as_send_timeout():
+    client = make_client()
+    client.tier_admission = None
+    client._legacy_partial_ranks = {}
+    client.token_database.process_tokens = MagicMock(side_effect=zmq.Again())
+    with pytest.raises(zmq.Again):
+        client.lookup([1, 2, 3, 4], "r")
+    assert client._legacy_partial_ranks == {}
+
+
+def test_legacy_timeout_still_falls_back_if_cleanup_wins_race():
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status = {"r": None}
+    client.res_for_each_worker = {}
+    client.aborted_lookups = set()
+    client._legacy_retiring = set()
+    client._legacy_partial_ranks = {}
+    client.first_lookup_time = {"r": 1.0}
+    client.push_sockets[0].send.side_effect = zmq.Again()
+    submit = client.submit_lookup
+
+    def submit_with_concurrent_cleanup(*args, **kwargs):
+        try:
+            return submit(*args, **kwargs)
+        except zmq.Again:
+            client._cleanup_finished_aborted_lookups(nonblocking=True)
+            assert "r" not in client._legacy_partial_ranks
+            raise
+
+    client.submit_lookup = submit_with_concurrent_cleanup
+    assert client.lookup([1, 2, 3, 4], "r") == 0

@@ -208,6 +208,8 @@ def test_actual_client_send_timeout_and_close_when_worker_unreachable(
         else:
             with pytest.raises(zmq.Again):
                 client.submit_lookup([1, 2, 3, 4], "req")
+            assert client.lookup_cache("fallback") == -1
+            assert client.lookup([1, 2, 3, 4], "fallback") == 0
         assert time.monotonic() - start < 3
     finally:
         client.close()
