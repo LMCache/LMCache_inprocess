@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import asyncio
 import threading
 from unittest.mock import MagicMock
@@ -318,6 +319,86 @@ def test_parallel_partial_submission_failure_waits_and_reclaims(failed_index):
         assert not thread.is_alive()
         assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
         assert str(errors[0].__cause__) == "injected submission failure"
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert [metas[key].pin_count for key in keys] == [1, 1]
+    finally:
+        release.set()
+        thread.join(3)
+        disk._read_thread_pool.shutdown(wait=True)
+        for meta in metas.values():
+            while meta.pin_count:
+                meta.unpin()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_cancelled_queued_read_reclaims_after_running_read_finishes():
+    keys = [_key(940), _key(941)]
+    metas = {key: _meta(str(i)) for i, key in enumerate(keys)}
+    objects = [create_test_memory_obj() for _ in keys]
+    for key, obj in zip(keys, objects, strict=True):
+        metas[key].pin()
+        metas[key].pin()
+        obj.pin()
+        obj.pin()
+        obj.ref_count_up()
+    disk, _ = _backend(metas, objects)
+    disk._read_thread_pool.shutdown(wait=True)
+    disk._read_thread_pool = ThreadPoolExecutor(max_workers=1)
+    original_submit = disk._read_thread_pool.submit
+    entered, release, cancelled = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    seen, errors = [], []
+
+    def read(key, _buffer, _path):
+        seen.append(key)
+        entered.set()
+        assert release.wait(3)
+
+    def submit(*args, **kwargs):
+        if entered.is_set():
+            future = original_submit(*args, **kwargs)
+            assert future.cancel()
+            cancelled.set()
+            return future
+        future = original_submit(*args, **kwargs)
+        assert entered.wait(3)
+        return future
+
+    disk.read_file = read
+    disk._read_thread_pool.submit = submit
+
+    def run():
+        try:
+            disk.batched_async_load_bytes_from_disk(
+                ["a", "b"],
+                keys,
+                objects,
+                pinned_metas=[metas[key] for key in keys],
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    try:
+        thread.start()
+        assert cancelled.wait(3)
+        assert thread.is_alive() and seen == keys[:1]
+        assert objects[0].get_ref_count() == 2
+        assert objects[0].metadata.pin_count == 2 and metas[keys[0]].pin_count == 2
+        release.set()
+        thread.join(3)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+        assert isinstance(errors[0].__cause__, CancelledError)
+        assert seen == keys[:1]
         assert [obj.get_ref_count() for obj in objects] == [1, 1]
         assert [obj.metadata.pin_count for obj in objects] == [1, 1]
         assert [metas[key].pin_count for key in keys] == [1, 1]

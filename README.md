@@ -122,8 +122,9 @@ Parallel reads wait for all submitted tasks before reclaiming buffers after an
 exception. Successful buffers beyond a failed chunk are released, and a
 non-standard worker exception is reported to the caller with its cause.
 If task submission fails partway through, already-submitted reads are awaited
-and undelivered buffers are reclaimed. Ambiguous partial side effects in
-reference operations, production shutdown and GPU behavior remain unverified.
+and undelivered buffers are reclaimed. A local test also covers cancellation
+of a queued read while another read is active. Ambiguous partial side effects
+in reference operations, production shutdown and GPU behavior remain unverified.
 
 ## Experimental legacy lookup cleanup
 
