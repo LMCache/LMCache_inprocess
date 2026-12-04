@@ -121,15 +121,16 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 Completed locally: split lookup, prefetch ownership, disk write and prefetch
 changes have been combined and tested with CPU objects and local files.
 Repeated retrieval is enabled by default for asynchronous local CPU storage
-with optional local disk or P2P. Set
+with optional local disk, P2P or a standard `redis://` remote. Set
 `extra_config.experimental_repeat_retrieval` to Boolean `false` to retain
-single-use behavior. Layerwise, blending, PD, remote, GDS, Maru, NIXL and plugin
-storage do not auto-enable repeated retrieval; explicitly enabling it in those
+single-use behavior. Layerwise, blending, PD, other remote protocols, GDS,
+Maru, NIXL and plugin storage do not auto-enable repeated retrieval; enabling it in those
 configurations is rejected. Those configurations still
 need repeated-retrieval support and verification. Controlled P2P get tests
 cover engine/storage-manager handoff, sender request handling, data bytes,
 repeat reads and cleanup using a controlled in-process transfer; real network
-and DMA remain unverified.
+and DMA remain unverified. Local Redis end-to-end tests cover repeated reads
+and missing data; cross-host Redis and TLS are unverified.
 
 The scheduler integration uses connector hooks instead of a class-level scheduler
 patch. Host-memory return now uses a public storage-manager notification. CPU

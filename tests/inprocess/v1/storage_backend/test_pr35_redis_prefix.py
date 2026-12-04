@@ -24,6 +24,8 @@ from lmcache.inprocess.v1.storage_backend.connector.redis_connector import (
 from tests.inprocess.utils import create_test_memory_obj
 from tests.inprocess.v1.storage_backend.test_disk_prefetch_prefix import _key
 
+pytest_plugins = ["tests.inprocess.integration.vllm.test_retrieve_pin_ownership"]
+
 
 @pytest.fixture
 def mock_redis():
@@ -180,3 +182,168 @@ def test_cancelled_redis_batch_waits_and_releases():
         for obj in objs:
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_real_redis_config_repeats_engine_retrieval(
+    redis_endpoint, cache_case, monkeypatch, split, missing
+):
+    # Standard
+    from unittest.mock import MagicMock
+    import copy
+    import threading
+
+    # Third Party
+    import torch
+
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from lmcache.inprocess.v1.event_manager import EventStatus, EventType
+    from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
+    from tests.inprocess.integration.vllm.test_retrieve_pin_ownership import CHUNK_SIZE
+    import lmcache.inprocess.v1.protocol as protocol
+
+    monkeypatch.setattr(protocol, "REMOTE_METADATA_FMT", protocol.REMOTE_METADATA_FMT)
+    monkeypatch.setattr(
+        protocol, "REMOTE_METADATA_BYTES", protocol.REMOTE_METADATA_BYTES
+    )
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.split_metadata_lookup = split
+    config.remote_url = redis_endpoint
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    response = SimpleNamespace(send_response_to_scheduler=MagicMock())
+    engine.post_init(async_lookup_server=response)
+    manager = engine.storage_manager
+    remote = manager.storage_backends["RemoteBackend"]
+    redis_connector = remote.connection._connector
+    assert isinstance(redis_connector, RedisConnector)
+    assert engine._repeat_retrieval_leases is not None
+    source = [
+        create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+        for _ in range(2)
+    ]
+    payloads = []
+    copies = []
+    try:
+        for index, (key, obj) in enumerate(
+            zip(cache_case.keys[:2], source, strict=True)
+        ):
+            data = bytes([index + 30]) * len(obj.byte_array)
+            obj.byte_array.cast("B")[:] = data
+            payloads.append(data)
+            asyncio.run_coroutine_threadsafe(
+                redis_connector.put(key, obj), manager.loop
+            ).result(5)
+        if missing:
+            key = cache_case.keys[1].to_string() + "kv_bytes"
+            asyncio.run_coroutine_threadsafe(
+                redis_connector.connection.delete(key), manager.loop
+            ).result(5)
+        cache_case.connector.batched_to_gpu.side_effect = (
+            lambda objs, *_args, **_kwargs: copies.append(
+                [bytes(obj.byte_array) for obj in objs]
+            )
+        )
+        allocated = []
+        cpu = manager.local_cpu_backend
+        allocate = cpu.allocate
+
+        def recording_allocate(*args, **kwargs):
+            obj = allocate(*args, **kwargs)
+            if obj is not None:
+                allocated.append(obj)
+            return obj
+
+        monkeypatch.setattr(cpu, "allocate", recording_allocate)
+        epoch = 9 if split else 0
+        engine.async_lookup_and_prefetch(
+            "A",
+            tokens=cache_case.tokens[: 2 * CHUNK_SIZE],
+            search_range=["RemoteBackend"],
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        hits = 1 if missing else 2
+        for _ in range(2):
+            mask = engine.retrieve(
+                cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+            )
+            assert mask.tolist() == [True] * (hits * CHUNK_SIZE) + [False] * (
+                (2 - hits) * CHUNK_SIZE
+            )
+        assert copies == [payloads[:hits], payloads[:hits]]
+        engine.lookup_unpin("A", epoch=epoch)
+        assert len(allocated) == 2
+        assert [obj.get_ref_count() for obj in allocated] == [0, 0]
+        assert [obj.metadata.pin_count for obj in allocated] == [0, 0]
+    finally:
+        engine.close()
+        for obj in source:
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize(
+    "url,supported",
+    [
+        ("redis://127.0.0.1:1", True),
+        ("rediss://127.0.0.1:1", False),
+        ("redis-sentinel://127.0.0.1:1", False),
+        ("s3://bucket", False),
+    ],
+)
+@pytest.mark.parametrize("selection", ["default", "explicit_true", "explicit_false"])
+def test_repeat_configuration_for_remote_protocols(
+    cache_case, url, supported, selection
+):
+    # Standard
+    import copy
+
+    # First Party
+    from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
+
+    config = copy.copy(cache_case.engine.config)
+    config.enable_async_loading = True
+    config.remote_url = url
+    config.extra_config = (
+        {}
+        if selection == "default"
+        else {"experimental_repeat_retrieval": selection == "explicit_true"}
+    )
+    if not supported and selection == "explicit_true":
+        with pytest.raises(ValueError, match="experimental_repeat_retrieval"):
+            validate_repeat_retrieval_config(config)
+    else:
+        assert validate_repeat_retrieval_config(config) is (
+            supported and selection != "explicit_false"
+        )

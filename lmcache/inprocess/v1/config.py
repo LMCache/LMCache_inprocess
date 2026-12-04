@@ -693,6 +693,10 @@ def validate_repeat_retrieval_config(config) -> bool:
     requested = extra.get("experimental_repeat_retrieval")
     if "experimental_repeat_retrieval" in extra and not isinstance(requested, bool):
         raise ValueError("experimental_repeat_retrieval must be a boolean")
+    remote_url = getattr(config, "remote_url", None)
+    supported_remote = remote_url is None or (
+        isinstance(remote_url, str) and remote_url.startswith("redis://")
+    )
     supported = (
         getattr(config, "enable_async_loading", False)
         and getattr(config, "local_cpu", False)
@@ -701,7 +705,7 @@ def validate_repeat_retrieval_config(config) -> bool:
         and not getattr(config, "enable_pd", False)
         and getattr(config, "gds_path", None) is None
         and getattr(config, "maru_path", None) is None
-        and getattr(config, "remote_url", None) is None
+        and supported_remote
         and not getattr(config, "storage_plugins", None)
         and not getattr(config, "remote_storage_plugins", None)
         and not extra.get("enable_nixl_storage", False)
@@ -709,7 +713,8 @@ def validate_repeat_retrieval_config(config) -> bool:
     if requested is True and not supported:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
-            "storage with optional local disk or P2P, without layerwise or blending"
+            "storage with optional local disk, P2P or Redis, "
+            "without layerwise or blending"
         )
     if requested is False:
         return False
