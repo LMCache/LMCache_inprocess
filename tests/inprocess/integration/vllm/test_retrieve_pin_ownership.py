@@ -1425,6 +1425,39 @@ def test_close_retries_quarantined_repeatable_transfer(cache_case, monkeypatch):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_close_from_storage_event_loop_rejects_without_deadlock(cache_case):
+    engine = cache_case.engine
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    token = leases.begin_lookup("A", 0)
+    assert token is not None
+    loop = asyncio.new_event_loop()
+    engine.storage_manager = MagicMock()
+    engine.storage_manager.loop = loop
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    async def close_on_loop():
+        engine.close()
+
+    try:
+        future = asyncio.run_coroutine_threadsafe(close_on_loop(), loop)
+        with pytest.raises(RuntimeError, match="storage event loop"):
+            future.result(timeout=5)
+        assert not leases._closing
+        with leases.read_operation():
+            pass
+        engine.storage_manager.close.assert_not_called()
+        leases.finish_lookup("A", 0, token)
+        engine.close()
+        engine.storage_manager.close.assert_called_once()
+    finally:
+        leases.finish_lookup("A", 0, token)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
 def test_async_retrieve_only_consumes_matching_lookup_epoch(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     engine.async_loading = True

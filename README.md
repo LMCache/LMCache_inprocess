@@ -32,6 +32,8 @@ For the injected legacy path, a pending lookup token covers cancellation
 before event registration; close waits for its coroutine and prefetch callback.
 Completed unclaimed events are also retired at close. Untracked in-flight
 events and other shutdown paths remain open.
+The experimental close path rejects calls from the storage event-loop thread
+to avoid waiting on work that only that thread can complete.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see

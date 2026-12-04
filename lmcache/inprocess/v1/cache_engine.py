@@ -1950,6 +1950,13 @@ class LMCacheEngine:
 
         leases = getattr(self, "_repeat_retrieval_leases", None)
         if leases is not None:
+            storage_loop = getattr(self.storage_manager, "loop", None)
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is not None and current_loop is storage_loop:
+                raise RuntimeError("Cannot close engine from the storage event loop")
             leases.stop_and_wait()
 
         if not self._reclaim_failed_transfers():
