@@ -21,8 +21,19 @@ when store admission is disabled or capacity is unavailable. A measured zero
 capacity still prevents admission. CPU allocator, storage, tier and adapter
 regressions passed 115 tests with vLLM/device stubs; Ruff, Python compilation,
 source/wheel builds and package checks passed. Real PD, Maru, vLLM and GPU
-paths are not verified. The implicit 20 GiB pool split and other review
-findings remain open. This change is local and has not been pushed.
+paths are not verified. The 20 GiB pool split is addressed below; other
+review findings remain open. This change is local and has not been pushed.
+
+### Explicit preload pool
+
+The CPU allocator now uses a single pool by default, including at 20 GiB.
+Set `preload_pool_size` in GiB to reserve part of the effective CPU capacity
+for preload when local CPU caching, async loading and split metadata lookup
+are enabled. Unsupported allocator modes reject a nonzero value. Config,
+allocator, store and tier regressions passed 129 tests with vLLM/device
+stubs; Ruff, Python compilation, source/wheel builds and package checks passed.
+The pre-eviction batch limit, disk concurrency, real-device behavior and other
+review findings remain open. This change is local and has not been pushed.
 
 ## 2026-11-21 LMCache dev 烟雾测试
 

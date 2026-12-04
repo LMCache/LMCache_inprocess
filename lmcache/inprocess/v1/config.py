@@ -421,6 +421,11 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default": False,
         "env_converter": _to_bool,
     },
+    "preload_pool_size": {
+        "type": float,
+        "default": 0.0,
+        "env_converter": float,
+    },
     "internal_api_server_enabled": {
         "type": bool,
         "default": False,

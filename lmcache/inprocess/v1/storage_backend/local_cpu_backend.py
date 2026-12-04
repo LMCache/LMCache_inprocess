@@ -3,6 +3,7 @@
 from concurrent.futures import Future
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
+import math
 import threading
 import time
 
@@ -47,11 +48,20 @@ logger = init_logger(__name__)
 # This bench is 8192 / 256 = 32. The cap is that step limit, not a new config key.
 STORE_PREEVICT_CHUNK_CAP = 32
 
-# Same integers as surdata_vllm.config.STORE_POOL_DEFAULT / PRELOAD_POOL_DEFAULT.
-# A max_local_cpu_size of exactly 20 uses these two pools. Host MemTotal,
-# MemAvailable, KV HBM, and OOM logs do not change them.
-STORE_POOL_BYTES = 8589934592
-PRELOAD_POOL_BYTES = 12884901888
+def _configured_preload_gib(config: LMCacheEngineConfig) -> float:
+    value = float(config.preload_pool_size)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("preload_pool_size must be finite and non-negative")
+    if value and not (
+        config.local_cpu
+        and config.enable_async_loading
+        and config.split_metadata_lookup
+    ):
+        raise ValueError(
+            "preload_pool_size requires local_cpu, enable_async_loading and "
+            "split_metadata_lookup"
+        )
+    return value
 
 
 def aligned_savable_tokens(
@@ -183,6 +193,11 @@ class LocalCPUBackend(AllocatorBackendInterface):
         lmcache_worker: Optional["LMCacheWorker"] = None,
         memory_allocator: Optional[MemoryAllocatorInterface] = None,
     ):
+        preload_gib = _configured_preload_gib(config)
+        if preload_gib and memory_allocator is not None:
+            raise ValueError(
+                "preload_pool_size is unsupported with an injected allocator"
+            )
         if torch_dev.is_available():
             super().__init__(dst_device)
         else:
@@ -196,7 +211,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # test compatibility
         # TODO: fix the tests to get rid the memory allocator
         assert metadata is not None or memory_allocator is not None
-        # initialize_allocator sets these when the 20GiB default pool is split.
+        # initialize_allocator sets this when an explicit preload pool is used.
         self._split_pools = False
         self.memory_allocator = (
             self.initialize_allocator(config, metadata)  # type: ignore
@@ -513,6 +528,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         config: LMCacheEngineConfig,
         metadata: Optional[LMCacheMetadata] = None,
     ) -> MemoryAllocatorInterface:
+        preload_gib = _configured_preload_gib(config)
         cpu_size = config.max_local_cpu_size
         use_hugepages = config.local_cpu_use_hugepages
 
@@ -546,6 +562,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             )
 
         if config.enable_p2p:
+            if preload_gib:
+                raise ValueError("preload_pool_size is unsupported with P2P")
             if use_hugepages:
                 raise ValueError("Hugepages are not supported with P2P mode")
 
@@ -584,6 +602,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             )
 
             if nixl_cpu_enabled:
+                if preload_gib:
+                    raise ValueError("preload_pool_size is unsupported with CPU NIXL")
                 if metadata is None:
                     raise ValueError("metadata required for NIXL CPU mode")
                 chunk_bytes = _chunk_size_bytes(
@@ -653,6 +673,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             # For io_uring, use paged memory allocator so that fixed buffer support
             # can be enabled
             if use_uring and metadata is not None:
+                if preload_gib:
+                    raise ValueError("preload_pool_size is unsupported with io_uring")
                 shapes = metadata.get_shapes()
                 dtypes = metadata.get_dtypes()
                 # Determine memory format based on layerwise and blending settings
@@ -699,9 +721,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                     **kwargs,
                 )
 
-            # Default: use non-paged allocator. Exactly 20GiB is SurData's
-            # two direct pools (8GiB store, 12GiB preload). P2P, NIXL, and
-            # io_uring returned above and stay a single allocator.
+            # A zero preload size keeps the legacy single allocator.
             pool_kwargs: dict[str, Any] = {
                 "numa_mapping": numa_mapping,
                 "use_hugepages": use_hugepages,
@@ -710,18 +730,24 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 pool_kwargs["align_bytes"] = allocator_align_bytes
             else:
                 pool_kwargs["config"] = config
-            if cpu_size_bytes == STORE_POOL_BYTES + PRELOAD_POOL_BYTES:
+            if preload_gib:
+                preload_bytes = int(preload_gib * 1024**3)
+                if preload_bytes <= 0 or preload_bytes >= cpu_size_bytes:
+                    raise ValueError(
+                        "preload_pool_size must be smaller than max_local_cpu_size"
+                    )
+                store_bytes = cpu_size_bytes - preload_bytes
                 logger.info(
-                    "LocalCPUBackend: 20GiB hot cache split into store %d "
+                    "LocalCPUBackend: hot cache split into store %d "
                     "bytes and preload %d bytes",
-                    STORE_POOL_BYTES,
-                    PRELOAD_POOL_BYTES,
+                    store_bytes,
+                    preload_bytes,
                 )
                 self._split_pools = True
                 self.preload_allocator = MixedMemoryAllocator(
-                    PRELOAD_POOL_BYTES, **pool_kwargs
+                    preload_bytes, **pool_kwargs
                 )
-                return MixedMemoryAllocator(STORE_POOL_BYTES, **pool_kwargs)
+                return MixedMemoryAllocator(store_bytes, **pool_kwargs)
             return MixedMemoryAllocator(cpu_size_bytes, **pool_kwargs)
 
     @staticmethod

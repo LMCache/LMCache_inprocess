@@ -11,8 +11,6 @@ import torch
 from lmcache.inprocess.observability import LMCStatsMonitor
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
-    PRELOAD_POOL_BYTES,
-    STORE_POOL_BYTES,
     STORE_PREEVICT_CHUNK_CAP,
     LocalCPUBackend,
     aligned_free_slot_count,
@@ -271,13 +269,6 @@ def test_disk_budget_counts_preload_slots_not_store_free_bytes():
         store.close()
         preload.close()
         LMCStatsMonitor.DestroyInstance()
-
-
-def test_pool_sizes_match_surdata_direct_pools():
-    """8GiB store and 12GiB preload. These are the fixed SurData sizes."""
-    assert STORE_POOL_BYTES == 8589934592
-    assert PRELOAD_POOL_BYTES == 12884901888
-    assert STORE_POOL_BYTES + PRELOAD_POOL_BYTES == 20 * 1024**3
 
 
 def test_preload_allocate_does_not_shrink_the_store_pool():

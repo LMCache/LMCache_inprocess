@@ -39,6 +39,9 @@ Basic cache settings that control the core functionality of LMCache.
    * - max_local_cpu_size
      - LMCACHE_MAX_LOCAL_CPU_SIZE
      - Maximum CPU cache size in GB. Default: 5.0
+   * - preload_pool_size
+     - LMCACHE_PRELOAD_POOL_SIZE
+     - Preload pool size in GiB within the effective CPU cache capacity. Default: 0 (single pool). A positive value requires local CPU caching, async loading and split metadata lookup; P2P, CPU NIXL and io_uring allocator modes do not support it.
    * - local_cpu_use_hugepages
      - LMCACHE_LOCAL_CPU_USE_HUGEPAGES
      - Whether to use Linux hugepages (2 MB) for CPU-pinned KV cache memory. Not compatible with P2P mode or shared memory (multiprocess). Requires pre-allocated hugepages (``sysctl vm.nr_hugepages``). Values: true/false. Default: false
