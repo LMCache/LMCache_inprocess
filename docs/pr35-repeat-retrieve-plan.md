@@ -244,3 +244,9 @@ PD receiver 使用 `remove_after_retrieve`，其清理路径与普通读取的�
 在已有真实文件、LocalDiskBackend 和 CPU 分配器测试中增加分层协议：实际引擎入口带非零 epoch，实际自动队列 drain 发出 lookup、reading、preloaded 响应；等待完成后连续读取两次并核对实际文件字节、按代次清理后的暂存引用与内存/磁盘 pin。引擎仍先以 CPU-only 实验配置构造，再由测试接入磁盘，StorageManager 部分构造并模拟未知容量；不把通过等同于解除磁盘限制或真实 vLLM/GPU 验证。执行关联回归、Ruff、编译构建，更新 README 与本地提交。
 
 结果：旧协议与分层协议均通过真实临时文件、磁盘后端、CPU 分配器及独立事件循环测试；分层响应均携带指定 epoch，两次读取字节一致，结束后三块暂存对象的引用/pin 和磁盘 metadata pin 均为零。关联回归 204 项通过。引擎仍在 CPU 配置下构造并由测试接入磁盘，StorageManager 部分构造并模拟未知容量；错误路径和真实 vLLM/GPU/多进程仍需验证，磁盘配置限制保持不变。
+
+## 真实磁盘缺失和短读的重复读取验证计划
+
+在真实文件与实际 LocalDiskBackend 的旧协议及分层测试中，保留第二块 metadata 但删除文件或截短文件，验证两次 retrieve 均只返回第一块、复制字节一致，所有暂存对象引用/内存 pin 和磁盘 metadata pin 最终释放；分层 lookup 的 metadata 命中与 preloaded 的实际长度分别核对。使用配置启用租约后手动接入磁盘，GPU 和响应为替身；如失败则修复并回归，不以此解除磁盘配置限制。运行关联测试、Ruff、编译构建、README 更新和本地提交。
+
+结果：真实文件正常、第二块缺失及短读各在旧协议/分层协议下测试；两次读取均返回并复制同一完整前缀，分层 metadata 和 preloaded 长度分别正确，所有暂存对象引用/内存 pin 与磁盘 metadata pin 归零。关联回归 208 项通过。引擎通过测试手动接入磁盘，响应和 GPU 为替身；真实 vLLM/GPU、多进程及其他故障仍待验证，磁盘配置限制保持不变。

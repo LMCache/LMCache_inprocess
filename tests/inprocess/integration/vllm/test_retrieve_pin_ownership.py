@@ -19,6 +19,7 @@ import asyncio
 import copy
 import inspect
 import logging
+import os
 import threading
 
 # Third Party
@@ -3281,8 +3282,9 @@ def test_configured_repeat_retrieval_with_real_split_cpu_prefetch(
 
 
 @pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("fault", [None, "missing", "short"])
 def test_repeat_retrieval_with_real_disk_prefetch(
-    cache_case, monkeypatch, tmp_path, split
+    cache_case, monkeypatch, tmp_path, split, fault
 ):
     original = cache_case.engine
     config = copy.copy(original.config)
@@ -3339,7 +3341,11 @@ def test_repeat_retrieval_with_real_disk_prefetch(
             payloads.append(payload)
             path = disk._key_to_path(key)
             with open(path, "wb") as stream:
-                stream.write(payload)
+                stream.write(
+                    payload[:-1] if index == 1 and fault == "short" else payload
+                )
+            if index == 1 and fault == "missing":
+                os.unlink(path)
             disk.insert_key(
                 key,
                 size=len(payload),
@@ -3347,11 +3353,19 @@ def test_repeat_retrieval_with_real_disk_prefetch(
                 dtype=torch.bfloat16,
                 fmt=MemoryFormat.KV_T2D,
             )
-        copies, staged = [], []
+        copies, allocated = [], []
+        original_allocate = cache_case.backend.allocate
+
+        def allocate(*args, **kwargs):
+            obj = original_allocate(*args, **kwargs)
+            if obj is not None:
+                allocated.append(obj)
+            return obj
+
+        monkeypatch.setattr(cache_case.backend, "allocate", allocate)
 
         def record_copy(objects, *_args, **_kwargs):
             copies.append([bytes(obj.byte_array) for obj in objects])
-            staged[:] = objects
 
         cache_case.connector.batched_to_gpu.side_effect = record_copy
         epoch = 9 if split else 0
@@ -3367,14 +3381,18 @@ def test_repeat_retrieval_with_real_disk_prefetch(
         assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
             EventStatus.DONE
         )
+        expected_chunks = 3 if fault is None else 1
+        expected_tokens = expected_chunks * CHUNK_SIZE
         for _ in range(2):
-            assert engine.retrieve(
-                cache_case.tokens, req_id="A", lookup_epoch=epoch
-            ).all()
-        assert copies == [payloads, payloads]
+            mask = engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=epoch)
+            assert mask.tolist() == [True] * expected_tokens + [False] * (
+                len(cache_case.tokens) - expected_tokens
+            )
+        assert copies == [payloads[:expected_chunks]] * 2
         engine.lookup_unpin("A", epoch=epoch)
-        assert [obj.get_ref_count() for obj in staged] == [0, 0, 0]
-        assert [obj.metadata.pin_count for obj in staged] == [0, 0, 0]
+        assert len(allocated) == 3
+        assert [obj.get_ref_count() for obj in allocated] == [0, 0, 0]
+        assert [obj.metadata.pin_count for obj in allocated] == [0, 0, 0]
         assert [disk.dict[key].pin_count for key in cache_case.keys] == [0, 0, 0]
         engine.close()
         responses = (
@@ -3384,10 +3402,10 @@ def test_repeat_retrieval_with_real_disk_prefetch(
             assert responses == [
                 call("A", len(cache_case.tokens), "lookup", epoch),
                 call("A", 0, "reading", epoch),
-                call("A", len(cache_case.tokens), "preloaded", epoch),
+                call("A", expected_tokens, "preloaded", epoch),
             ]
         else:
-            assert responses == [call("A", len(cache_case.tokens), epoch=epoch)]
+            assert responses == [call("A", expected_tokens, epoch=epoch)]
     finally:
         if disk is not None:
             disk.close()

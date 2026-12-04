@@ -30,8 +30,8 @@ and prefetch on a separate event-loop thread before two reads and cleanup. A
 split-lookup test also exercises automatic queue draining and epoch-tagged
 responses. The storage manager is partially constructed, and capacity, GPU and
 response delivery are mocked. Separate legacy and split tests attach a real local disk backend after engine
-construction and verify bytes across two reads; the experimental configuration
-still rejects disk storage.
+construction and verify bytes across two reads, including missing and truncated
+files; the experimental configuration still rejects disk storage.
 The lease-enabled path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
 A controlled two-tier test also covers one key backed by two CPU objects,
