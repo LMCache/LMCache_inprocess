@@ -13,8 +13,10 @@ is protected by the disk lock and covered by a controlled worker test.
 Preparation failures roll back reservations and references. If metadata
 publication fails before a key becomes visible, the candidate removes the
 written file and rolls back accounting; a visible key and its file are kept.
-A partial write is removed before same-key retry when no key was published.
-File-removal failure and concurrent replacement need further work.
+A partial write is removed before same-key retry when no key was published and
+the destination did not exist before the write. Existing destinations are not
+removed on failure, but can still be overwritten; atomic publication and
+concurrent replacement need further work. File-removal failure may leave debris.
 If acquiring the put reference fails before changing its count, the admission
 reservation is rolled back and a later put can retry.
 An ADMIT notification failure is logged after the local entry is published;
@@ -29,7 +31,7 @@ completed stages when the asynchronous executor fails before shutdown; read
 shutdown races remain unverified. A write callback attempting to close its own
 backend or worker receives an error instead of waiting for its own thread; the
 same guard applies to an active put submission.
-The latest WSL disk and storage-manager regression passed 70 tests with RuntimeWarning treated as
+The latest WSL disk and storage-manager regression passed 71 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from

@@ -802,6 +802,7 @@ class LocalDiskBackend(StorageBackendInterface):
         size = 0
         usage_counted = False
         write_started = False
+        path_existed = False
         path = None
         try:
             kv_chunk = memory_obj.tensor
@@ -814,13 +815,20 @@ class LocalDiskBackend(StorageBackendInterface):
                 usage_counted = True
                 self.stats_monitor.update_local_storage_usage(self.usage)
 
+            # Preserve a file that existed before this attempt if opening fails.
+            path_existed = os.path.exists(path)
             # TODO(Jiayi): need to add ref count in disk memory object
             write_started = True
             self.write_file(buffer, path)
         except Exception:
             logger.exception("Disk put failed for key %s", key)
             with self.disk_lock:
-                if write_started and path is not None and key not in self.dict:
+                if (
+                    write_started
+                    and path is not None
+                    and not path_existed
+                    and key not in self.dict
+                ):
                     try:
                         os.remove(path)
                     except FileNotFoundError:
@@ -854,14 +862,15 @@ class LocalDiskBackend(StorageBackendInterface):
             logger.exception("Failed to publish disk put for key %s", key)
             with self.disk_lock:
                 if key not in self.dict:
-                    try:
-                        os.remove(path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        logger.exception(
-                            "Failed to remove unpublished disk file %s", path
-                        )
+                    if not path_existed:
+                        try:
+                            os.remove(path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            logger.exception(
+                                "Failed to remove unpublished disk file %s", path
+                            )
                     if usage_counted:
                         self.usage -= len(buffer)
                         try:

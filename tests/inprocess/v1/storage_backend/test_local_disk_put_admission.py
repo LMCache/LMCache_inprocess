@@ -411,6 +411,37 @@ def test_thread_pool_puts_write_real_files(tmp_path) -> None:
     assert backend.usage == 4 * 4096
 
 
+def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(508)
+    path = Path(backend._key_to_path(key))
+    path.write_bytes(b"preexisting")
+    obj = _save_memory_obj(4096)
+
+    def fail_before_open(_buffer, _path):
+        raise OSError("injected failure before file open")
+
+    backend.write_file = fail_before_open
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert path.read_bytes() == b"preexisting"
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
 def test_partial_disk_write_is_removed_and_same_key_can_retry(tmp_path) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
