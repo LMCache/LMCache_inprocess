@@ -322,3 +322,51 @@ def test_direct_legacy_preparation_failure_removes_registration():
         client.submit_lookup([1], "r")
     assert "r" not in client.reqs_status
     assert "r" not in client.first_lookup_time
+
+
+@pytest.mark.parametrize("failed_rank", [0, 1])
+@pytest.mark.parametrize("early_response", [False, True])
+def test_legacy_non_timeout_send_error_retires_successful_workers(
+    failed_rank, early_response
+):
+    client = make_client()
+    client.tier_admission = None
+    client._legacy_partial_ranks = {}
+    client._legacy_retiring = set()
+    sent = []
+
+    def send(rank):
+        def inner(payload, **_kwargs):
+            message = msgspec.msgpack.decode(payload)
+            sent.append((rank, message["type"]))
+            if message["type"] == "LookupRequestMsg" and rank == failed_rank:
+                if early_response and rank == 1:
+                    with client.lock:
+                        client.res_for_each_worker["r"] = [8]
+                raise ValueError("injected send error")
+
+        return inner
+
+    for rank in range(2):
+        client.push_sockets[rank].send.side_effect = send(rank)
+    with pytest.raises(ValueError, match="injected send error"):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    assert "r" in client.aborted_lookups
+    if failed_rank == 1 and not early_response:
+        client.running = True
+        client._push_dispatcher = object()
+
+        def recv(**_kwargs):
+            client.running = False
+            return msgspec.msgpack.encode(LookupResponseMsg("r", 8))
+
+        client.pull_socket = SimpleNamespace(recv=recv)
+        client.process_responses_from_workers()
+    else:
+        client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert "r" not in client.reqs_status
+    assert "r" not in client.aborted_lookups
+    assert "r" not in client._legacy_partial_ranks
+    assert [rank for rank, typ in sent if typ == "LookupCleanupMsg"] == list(
+        range(failed_rank)
+    )

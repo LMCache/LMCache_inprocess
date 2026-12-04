@@ -299,11 +299,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     self.reqs_status.pop(lookup_id, None)
                     self.first_lookup_time.pop(lookup_id, None)
                     self.res_for_each_worker.pop(lookup_id, None)
-            if (
-                self.tier_admission is None
-                and attempted_send
-                and isinstance(exc, zmq.Again)
-            ):
+            if self.tier_admission is None and attempted_send:
                 with self.lock:
                     if not hasattr(self, "_legacy_partial_ranks"):
                         self._legacy_partial_ranks = {}
@@ -314,7 +310,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     if len(replies) >= len(sent_ranks):
                         self.res_for_each_worker.pop(lookup_id, None)
                         self.reqs_status[lookup_id] = min(replies) if replies else 0
-                raise LegacyLookupSendTimeout() from exc
+                if isinstance(exc, zmq.Again):
+                    raise LegacyLookupSendTimeout() from exc
+                raise
             if self.tier_admission is not None:
                 with self.lock:
                     if self._tier_epoch.get(lookup_id) == epoch:
