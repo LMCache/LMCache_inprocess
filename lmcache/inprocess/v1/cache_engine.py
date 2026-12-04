@@ -39,13 +39,11 @@ from lmcache.inprocess.v1.config import (
 )
 from lmcache.inprocess.v1.event_manager import (
     LOADING_EPOCH_ATTR,
-    PREFETCH_PIN_OWNERSHIP_ATTR,
     EventManager,
     EventStatus,
     EventType,
     PrefetchReleaseQueue,
     prefetch_entry_owner,
-    prefetch_owns_pin,
 )
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
 from lmcache.inprocess.v1.gpu_connector.utils import assert_layerwise_gpu_connector
@@ -2238,26 +2236,28 @@ class LMCacheEngine:
                     return [], 0
                 keyed_memory_objs = [borrowed]
             memory_obj_map: dict[CacheEngineKey, MemoryObj] = {}
+            owner_by_key: dict[CacheEngineKey, Any] = {}
+            superseded = []
+            for backend_results in keyed_memory_objs:
+                for entry in backend_results:
+                    key, memory_obj = entry
+                    owner = (
+                        False
+                        if leases is not None
+                        else prefetch_entry_owner(future, entry)
+                    )
+                    if key in memory_obj_map:
+                        superseded.append((key, memory_obj_map[key], owner_by_key[key]))
+                    memory_obj_map[key] = memory_obj
+                    owner_by_key[key] = owner
+            if superseded:
+                self._fallback_queue().add(superseded)
             pin_ownership_out = kwargs.get("pin_ownership_out")
             if isinstance(pin_ownership_out, dict):
-                if leases is None:
-                    pin_ownership_out.update(
-                        getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
-                    )
-                else:
-                    pin_ownership_out.update({key: False for key, _ in borrowed})
+                pin_ownership_out.update(owner_by_key)
         except Exception as e:
             logger.error("Error popping event for request %s: %s", kwargs["req_id"], e)
             return [], 0
-
-        for backend_results in keyed_memory_objs:
-            for key, memory_obj in backend_results:
-                if leases is not None and key in memory_obj_map:
-                    memory_obj_map[key].ref_count_down()
-                memory_obj_map[key] = memory_obj
-        if leases is not None:
-            # Each retained entry owns exactly one borrowed reference.
-            keyed_memory_objs = [list(memory_obj_map.items())]
 
         # TODO(Jiayi): hashing inside `process_tokens` can be skipped.
         used_keys: set[CacheEngineKey] = set()
@@ -2276,52 +2276,29 @@ class LMCacheEngine:
                     break
                 if leases is not None and key in used_keys:
                     memory_obj.ref_count_up()
-                    extra_refs.append(memory_obj)
+                    extra_refs.append((key, memory_obj, False))
                 chunks.append((key, memory_obj, start, end))
                 tot_kv_size += memory_obj.get_size()
                 ret_mask[start:end] = True
                 used_keys.add(key)
         except BaseException:
-            # The event has already been taken and no GPU copy has begun.
-            # Return every result, including chunks not yet visited.
-            for mem_obj in extra_refs:
-                try:
-                    mem_obj.ref_count_down()
-                except Exception:
-                    logger.warning("Failed to release extra reference", exc_info=True)
-            for tier in keyed_memory_objs:
-                for key, mem_obj in tier:
-                    try:
-                        if (
-                            leases is None
-                            and prefetch_owns_pin(future, key)
-                            and mem_obj.is_pinned
-                        ):
-                            mem_obj.unpin()
-                    except Exception:
-                        logger.warning("Failed to release prefetch pin", exc_info=True)
-                    try:
-                        mem_obj.ref_count_down()
-                    except Exception:
-                        logger.warning(
-                            "Failed to release prefetch reference", exc_info=True
-                        )
+            # No GPU copy has begun. Retain every unreleased ownership step.
+            self._fallback_queue().add(
+                extra_refs
+                + [(key, obj, owner_by_key[key]) for key, obj in memory_obj_map.items()]
+            )
             try:
                 self._drain_after_host_return()
             except Exception:
                 logger.warning("Failed to resume prefetch drain", exc_info=True)
             raise
 
-        # NOTE: free the memory objects that are not hit.
-        for key, mem_obj in memory_obj_map.items():
-            if key not in used_keys:
-                if (
-                    leases is None
-                    and prefetch_owns_pin(future, key)
-                    and mem_obj.is_pinned
-                ):
-                    mem_obj.unpin()
-                mem_obj.ref_count_down()
+        # Free unused objects while preserving each entry's pin ownership.
+        self._fallback_queue().add(
+            (key, obj, owner_by_key[key])
+            for key, obj in memory_obj_map.items()
+            if key not in used_keys
+        )
 
         return chunks, tot_kv_size
 

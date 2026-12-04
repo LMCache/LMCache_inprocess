@@ -4188,3 +4188,187 @@ def test_transfer_release_retry_waits_for_device_sync(cache_case, patch_review_m
         failing["value"] = False
         for key in cache_case.keys:
             backend.unpin(key)
+
+
+@pytest.mark.parametrize("failure", ["pin", "reference"])
+def test_token_processing_failure_retries_unfinished_release(
+    cache_case, patch_review_method, failure
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+        assert backend.pin(key)
+    objects = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objects, strict=True)))
+    first = objects[0]
+    original_unpin = type(first).unpin
+    original_down = type(first).ref_count_down
+    failing = {"value": True}
+
+    def unpin(obj):
+        if obj is first and failing["value"] and failure == "pin":
+            raise RuntimeError("injected pin failure")
+        return original_unpin(obj)
+
+    def down(obj):
+        if obj is first and failing["value"] and failure == "reference":
+            raise RuntimeError("injected reference failure")
+        return original_down(obj)
+
+    def fail_processing(**_kwargs):
+        raise RuntimeError("injected token failure")
+        yield  # Make this a generator, like the real token database.
+
+    patch_review_method(type(first), "unpin", unpin)
+    patch_review_method(type(first), "ref_count_down", down)
+    patch_review_method(engine.token_database, "process_tokens", fail_processing)
+    try:
+        with pytest.raises(RuntimeError, match="injected token failure"):
+            engine.retrieve(cache_case.tokens, req_id="A")
+        assert engine._fallback_release_queue.pending_count() == 1
+        assert first.get_ref_count() == 2
+        assert first.metadata.pin_count == (2 if failure == "pin" else 1)
+        _assert_counts(objects[1:], [1, 1])
+        failing["value"] = False
+        assert engine._fallback_release_queue.retry()
+        _assert_counts(objects, [1, 1, 1])
+    finally:
+        failing["value"] = False
+        for key in cache_case.keys:
+            backend.unpin(key)
+
+
+def test_superseded_prefetch_respects_per_entry_pin_ownership(
+    cache_case, patch_review_method
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    key = cache_case.keys[0]
+    selected = cache_case.memory_objs[0]
+    assert backend.pin(key)  # Independent owner; selected entry has no pin.
+    selected.ref_count_up()
+    discarded = create_test_memory_obj(shape=selected.get_shape())
+    discarded.pin()  # The discarded entry owns this pin and its reference.
+    entries = [PrefetchEntry(key, discarded, True), PrefetchEntry(key, selected, False)]
+    _complete_prefetch(engine, entries)
+    original_chunks = list(
+        engine.token_database.process_tokens(tokens=cache_case.tokens)
+    )
+    patch_review_method(
+        engine.token_database,
+        "process_tokens",
+        lambda **_kwargs: iter(original_chunks[:1]),
+    )
+    try:
+        assert int(engine.retrieve(cache_case.tokens, req_id="A").sum()) == CHUNK_SIZE
+        assert discarded.metadata.pin_count == 0
+        assert discarded.get_ref_count() == 0
+        assert selected.metadata.pin_count == 1
+        assert selected.get_ref_count() == 1
+    finally:
+        while discarded.is_pinned:
+            discarded.unpin()
+        while discarded.get_ref_count():
+            discarded.ref_count_down()
+        backend.unpin(key)
+
+
+@pytest.mark.parametrize("failure", ["pin", "reference"])
+def test_unused_prefetch_release_failure_is_retried(
+    cache_case, patch_review_method, failure
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+        assert backend.pin(key)
+    objects = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objects, strict=True)))
+    selected = objects[1]
+    original_unpin = type(selected).unpin
+    original_down = type(selected).ref_count_down
+    failing = {"value": True}
+
+    def unpin(obj):
+        if obj is selected and failing["value"] and failure == "pin":
+            raise RuntimeError("injected pin failure")
+        return original_unpin(obj)
+
+    def down(obj):
+        if obj is selected and failing["value"] and failure == "reference":
+            raise RuntimeError("injected reference failure")
+        return original_down(obj)
+
+    original_chunks = list(
+        engine.token_database.process_tokens(tokens=cache_case.tokens)
+    )
+    patch_review_method(type(selected), "unpin", unpin)
+    patch_review_method(type(selected), "ref_count_down", down)
+    patch_review_method(
+        engine.token_database,
+        "process_tokens",
+        lambda **_kwargs: iter(original_chunks[:1]),
+    )
+    try:
+        assert int(engine.retrieve(cache_case.tokens, req_id="A").sum()) == CHUNK_SIZE
+        assert engine._fallback_release_queue.pending_count() == 1
+        assert selected.get_ref_count() == 2
+        assert selected.metadata.pin_count == (2 if failure == "pin" else 1)
+        assert objects[2].get_ref_count() == 1 and objects[2].metadata.pin_count == 1
+        failing["value"] = False
+        assert engine._fallback_release_queue.retry()
+        _assert_counts(objects, [1, 1, 1])
+    finally:
+        failing["value"] = False
+        for key in cache_case.keys:
+            backend.unpin(key)
+
+
+def test_repeated_borrowed_reference_failure_is_retained(
+    cache_case, patch_review_method
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)  # The lease or another owner retains this pin.
+    obj.ref_count_up()  # Borrowed reference returned by the lease.
+    engine._repeat_retrieval_leases = SimpleNamespace(
+        take_or_borrow=MagicMock(return_value=[(key, obj)])
+    )
+    original_chunk = list(
+        engine.token_database.process_tokens(tokens=cache_case.tokens)
+    )[0]
+    original_down = type(obj).ref_count_down
+    failing = {"value": True}
+
+    def down(value):
+        if value is obj and failing["value"]:
+            raise RuntimeError("injected reference failure")
+        return original_down(value)
+
+    def chunks(**_kwargs):
+        yield original_chunk
+        yield original_chunk
+        raise RuntimeError("injected token failure")
+
+    patch_review_method(type(obj), "ref_count_down", down)
+    patch_review_method(engine.token_database, "process_tokens", chunks)
+    try:
+        with pytest.raises(RuntimeError, match="injected token failure"):
+            engine._async_process_tokens_internal(
+                cache_case.tokens,
+                None,
+                torch.zeros(len(cache_case.tokens), dtype=torch.bool),
+                req_id="A",
+            )
+        assert obj.get_ref_count() == 3
+        assert obj.metadata.pin_count == 1
+        assert engine._fallback_release_queue.pending_count() == 2
+        failing["value"] = False
+        assert engine._fallback_release_queue.retry()
+        assert obj.get_ref_count() == 1
+        assert obj.metadata.pin_count == 1
+    finally:
+        failing["value"] = False
+        engine._repeat_retrieval_leases = None
+        backend.unpin(key)
