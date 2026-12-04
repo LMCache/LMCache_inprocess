@@ -205,7 +205,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   tier pipeline groups its public classes before module functions.
   Finished requests clear their preemption state directly and idempotently;
   the focused regression passed 68 tests and installed-wheel smoke passed 6.
-  Remote prefetch
+  S3 batch cancellation waits for started downloads before releasing buffers;
+  failed releases remain queued for retry. Remote prefetch
   cleanup preserves pins owned by other holders. Redis prefetch returns a
   contiguous prefix and retries release of discarded buffers. A backend
   that fails to close remains registered for retry instead of being replaced.

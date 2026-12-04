@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import asyncio
@@ -90,3 +91,74 @@ def test_cpu_backend_close_retries_shared_s3_suffix():
     backend.close()
     assert bad.ref_count_down.call_count == 3
     backend.memory_allocator.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", ["metadata", "download", "launch"])
+@pytest.mark.parametrize("fail_release", [False, True])
+def test_s3_interrupted_batch_waits_for_download_and_releases(failure, fail_release):
+    connector = make_connector()
+    connector.connection_disabled = False
+    connector.object_size_cache = {}
+    connector.meta_shapes = connector.meta_dtypes = connector.meta_fmt = None
+    objects = [MagicMock(), MagicMock()]
+    for obj in objects:
+        obj.get_size.return_value = 4
+    if fail_release:
+        objects[0].ref_count_down.side_effect = [RuntimeError("release failed"), None]
+    connector.local_cpu_backend.allocate = MagicMock(side_effect=objects)
+    connector.local_cpu_backend.prefetch_release_queue._RETRY_INTERVAL = 60
+    keys = [MagicMock(), MagicMock()]
+    for index, key in enumerate(keys):
+        key.to_string.return_value = str(index)
+    native = Future()
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def get_size(key):
+        if key == "1" and failure == "metadata":
+            entered.set()
+            await proceed.wait()
+        return 4
+
+    connector._get_object_size_async = get_size
+
+    def download(key_str, mem_obj):
+        if key_str == "1" and failure == "launch":
+            raise RuntimeError("injected launch failure")
+        entered.set()
+        return SimpleNamespace(finished_future=native)
+
+    connector._s3_download = download
+
+    async def run():
+        task = asyncio.create_task(connector.batched_get(keys))
+        await asyncio.wait_for(entered.wait(), 3)
+        if failure == "metadata":
+            while connector.local_cpu_backend.allocate.call_count < 1:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        if failure != "launch":
+            task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        objects[0].ref_count_down.assert_not_called()
+        if failure != "launch":
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        native.set_result(None)
+        with pytest.raises(
+            RuntimeError if failure == "launch" else asyncio.CancelledError
+        ):
+            await task
+        objects[0].ref_count_down.assert_called_once_with()
+        if fail_release:
+            assert (
+                connector.local_cpu_backend.prefetch_release_queue.pending_count() == 1
+            )
+            assert connector.local_cpu_backend.prefetch_release_queue.retry()
+            assert objects[0].ref_count_down.call_count == 2
+        if failure == "launch":
+            objects[1].ref_count_down.assert_called_once_with()
+
+    asyncio.run(run())

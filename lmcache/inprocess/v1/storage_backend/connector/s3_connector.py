@@ -425,55 +425,71 @@ class S3Connector(RemoteConnector):
         futures = []
         future_to_memobj_idx = []
 
-        for idx, key in enumerate(keys):
-            key_str = key.to_string()
+        downloads = None
+        try:
+            for idx, key in enumerate(keys):
+                key_str = key.to_string()
 
-            obj_size = self.object_size_cache.get(key_str, None)
+                obj_size = self.object_size_cache.get(key_str, None)
 
-            if obj_size is None:
-                obj_size = await self._get_object_size_async(key_str)
-                if obj_size <= 0:
-                    self.object_size_cache[key_str] = 0
+                if obj_size is None:
+                    obj_size = await self._get_object_size_async(key_str)
+                    if obj_size <= 0:
+                        self.object_size_cache[key_str] = 0
+                        memory_objs.append(None)
+                        continue
+                    self.object_size_cache[key_str] = obj_size
+
+                memory_obj = self.local_cpu_backend.allocate(
+                    self.meta_shapes,
+                    self.meta_dtypes,
+                    self.meta_fmt,
+                )
+
+                if not memory_obj:
                     memory_objs.append(None)
                     continue
-                self.object_size_cache[key_str] = obj_size
 
-            memory_obj = self.local_cpu_backend.allocate(
-                self.meta_shapes,
-                self.meta_dtypes,
-                self.meta_fmt,
-            )
+                # Check if stored size matches expected size
+                if obj_size != memory_obj.get_size():
+                    logger.error(
+                        "Size mismatch for %s: S3 has %s bytes, "
+                        "but current config expects %s bytes. "
+                        "Skipping this key.",
+                        key_str,
+                        obj_size,
+                        memory_obj.get_size(),
+                    )
+                    memory_obj.ref_count_down()
+                    memory_objs.append(None)
+                    continue
 
-            if not memory_obj:
-                memory_objs.append(None)
-                continue
+                memory_objs.append(memory_obj)
 
-            # Check if stored size matches expected size
-            if obj_size != memory_obj.get_size():
-                logger.error(
-                    "Size mismatch for %s: S3 has %s bytes, "
-                    "but current config expects %s bytes. "
-                    "Skipping this key.",
-                    key_str,
-                    obj_size,
-                    memory_obj.get_size(),
+                s3_req = self._s3_download(
+                    key_str=key_str,
+                    mem_obj=memory_obj,
                 )
-                memory_obj.ref_count_down()
-                memory_objs.append(None)
-                continue
+                fut = asyncio.wrap_future(s3_req.finished_future)
+                futures.append(fut)
+                future_to_memobj_idx.append(len(memory_objs) - 1)
 
-            memory_objs.append(memory_obj)
+            # Use return_exceptions to prevent one failure from stopping all downloads
+            downloads = asyncio.gather(*futures, return_exceptions=True)
+            results = await asyncio.shield(downloads)
 
-            s3_req = self._s3_download(
-                key_str=key_str,
-                mem_obj=memory_obj,
+        except BaseException:
+            if downloads is None:
+                downloads = asyncio.gather(*futures, return_exceptions=True)
+            while not downloads.done():
+                try:
+                    await asyncio.shield(downloads)
+                except asyncio.CancelledError:
+                    continue
+            self.local_cpu_backend.prefetch_release_queue.add(
+                (None, obj, False) for obj in memory_objs if obj is not None
             )
-            fut = asyncio.wrap_future(s3_req.finished_future)
-            futures.append(fut)
-            future_to_memobj_idx.append(len(memory_objs) - 1)
-
-        # Use return_exceptions to prevent one failure from stopping all downloads
-        results = await asyncio.gather(*futures, return_exceptions=True)
+            raise
 
         had_success = False
 

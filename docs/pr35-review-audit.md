@@ -9,7 +9,7 @@
 | 序号 | 邮件级别 | 原评审主题 | 线索与下一步 |
 | --- | --- | --- | --- |
 | 1 | blocker | Unconditional pre-evict/drop drops every store when pre_evict_for_save returns 0 (PD, Maru, local_cpu off, hidden free list) | 保存准入不可用时的回退计划；适配器与实际引擎准入方法的受控组合测试见 [验证计划](pr35-save-fallback-integration-plan.md)，真实 PD/GPU 未验证 |
-| 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | `test_pr35_unused_prefetch.py` 覆盖无法读取、逐层、blending、正在进行及缺失注意力元数据；普通引擎关闭的未消费结果和失败重试见 [计划](pr35-close-unconsumed-prefetch-plan.md)。远程预取的独立 pin 保护已通过受控普通/分层清理测试；真实 GPU/vLLM、远程服务与全部并发交错尚未验证 |
+| 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | `test_pr35_unused_prefetch.py` 覆盖无法读取、逐层、blending、正在进行及缺失注意力元数据；普通引擎关闭的未消费结果和失败重试见 [计划](pr35-close-unconsumed-prefetch-plan.md)。远程预取独立 pin 保护已通过受控测试；S3 批量获取取消或启动失败时等待已启动下载再回收，失败释放可重试。真实 GPU/vLLM、S3 服务与全部并发交错尚未验证 |
 | 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | 上游 `5ce4eeb` 已合入当前分支；安装后分别使用 LMCache 0.5.9 和 dev `b9e597f` 的 CPU 构建，冒烟测试均为 6 项通过，dev 的两个命令入口帮助正常。vLLM 为替身，其他 Python 版本及 GitHub CI 仍未验证 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | 工作端取消与完成交接共用状态锁；新增 DONE 发布时并发取消测试，核对引用和 pin 各释放一次并保留另一持有者的 pin |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
