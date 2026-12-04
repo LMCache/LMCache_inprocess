@@ -423,3 +423,9 @@ vLLM v0.33.0 的 `KVConnectorBase_V1.bind_kv_cache_manager` 会由调度器调�
 使用独立 Python worker 进程、真实异步 lookup server/client 方法、ZMQ IPC 和 msgspec 消息，配合受控 worker 引擎和候选逐请求 hook，验证 pending→ready、epoch、重复查询及取消消息；安全退出进程和 socket。运行专项及关联回归、Ruff、编译构建并本地提交；真实 vLLM、实际存储与 GPU、性能和公平性另行验证。
 
 结果：实际异步 server 在独立 worker 中接收真实 ZMQ/msgpack 查询与取消，调度侧用实际 client 的提交和聚合方法验证相同 epoch、pending→ready 和重复 hook 只发送一次，worker 正常退出。worker 引擎与 token database 为替身，client 通过 `__new__` 手动配置并驱动聚合；关联回归 177 项通过，Ruff、Python 编译、源码包/wheel 和包检查通过。真实 vLLM、实际存储、GPU、负载性能和公平性仍未验证。
+
+## 公开 hook 首次查询时序计划
+
+修正逐请求 hook 刚发送查询就因 HBM 空闲立刻取消的问题：实际发送后本次若仍等待或排队，返回 None，下一次调度再应用现有准入；若结果已完成则直接消费。无发送或后续调用保留 miss、超时及窗口语义。验证快速命中、慢查询下一次回退、抢占和真实 IPC，运行关联回归、编译构建并候选 main 提交。一次调度间隔不是实际延迟或性能保证，真实 vLLM/GPU 仍需验证。
+
+结果：三项专项及实际 ZMQ 跨进程场景验证 HBM 有空时的首次等待、快速命中和下一次慢查询回退；关联回归 181 项通过，Ruff、Python 编译、源码包/wheel 构建和包检查通过。vLLM、实际存储及设备仍为替身，一次调度间隔的真实时长、性能和公平性尚未验证。
