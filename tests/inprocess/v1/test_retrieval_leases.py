@@ -85,3 +85,49 @@ def test_partial_borrow_failure_releases_acquired_references():
     assert leases.retire("r", 1)
     assert first.ref_count_down.call_count == 2
     second.ref_count_down.assert_called_once()
+
+
+@pytest.mark.parametrize("operation", ["unpin", "ref_count_down"])
+def test_retirement_failure_preserves_only_unfinished_work(operation):
+    first, second = MagicMock(), MagicMock()
+    getattr(first, operation).side_effect = [RuntimeError("injected"), None]
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("a", first, True), ("b", second, True)])
+    with pytest.raises(RuntimeError, match="Failed to retire"):
+        leases.retire("r", 1)
+    assert leases.borrow("r", 1) is None
+    assert not leases.publish("r", 1, [])
+    second.unpin.assert_called_once()
+    second.ref_count_down.assert_called_once()
+    if operation == "unpin":
+        first.ref_count_down.assert_not_called()
+    else:
+        first.unpin.assert_called_once()
+    assert leases.retire("r", 1)
+    assert not leases.retire("r", 1)
+    assert first.unpin.call_count == (2 if operation == "unpin" else 1)
+    assert first.ref_count_down.call_count == (1 if operation == "unpin" else 2)
+    second.unpin.assert_called_once()
+    second.ref_count_down.assert_called_once()
+
+
+def test_concurrent_retirement_releases_once():
+    obj = MagicMock()
+    leases = RetrievalLeases()
+    assert leases.publish("r", 1, [("a", obj, True)])
+    barrier = threading.Barrier(2)
+    results = []
+
+    def retire():
+        barrier.wait(timeout=5)
+        results.append(leases.retire("r", 1))
+
+    threads = [threading.Thread(target=retire) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert sorted(results) == [False, True]
+    obj.unpin.assert_called_once()
+    obj.ref_count_down.assert_called_once()

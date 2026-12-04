@@ -17,13 +17,14 @@ class RetrievalLeases:
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: dict[tuple[str, int], tuple[tuple[Any, Any, bool], ...]] = {}
+        self._retiring: dict[tuple[str, int], list[list[Any]]] = {}
 
     def publish(self, req_id: str, epoch: int, entries) -> bool:
         """Transfer entries only on success; duplicates stay with the caller."""
         key = (req_id, epoch)
         owned = tuple(entries)
         with self._lock:
-            if key in self._entries:
+            if key in self._entries or key in self._retiring:
                 return False
             self._entries[key] = owned
             return True
@@ -46,13 +47,34 @@ class RetrievalLeases:
             return tuple((key, obj) for key, obj, _ in entries)
 
     def retire(self, req_id: str, epoch: int) -> bool:
-        """Remove exactly this generation and release its owned resources."""
+        """Retire this generation; retry failed releases on a later call."""
+        key = (req_id, epoch)
+        failures = []
         with self._lock:
-            entries = self._entries.pop((req_id, epoch), None)
-        if entries is None:
-            return False
-        for _, obj, owns_pin in entries:
-            if owns_pin:
-                obj.unpin()
-            obj.ref_count_down()
+            pending = self._retiring.get(key)
+            if pending is None:
+                entries = self._entries.pop(key, None)
+                if entries is None:
+                    return False
+                pending = [[obj, owns_pin, True] for _, obj, owns_pin in entries]
+                self._retiring[key] = pending
+            for item in pending:
+                obj, owns_pin, owns_ref = item
+                if owns_pin:
+                    try:
+                        obj.unpin()
+                        item[1] = False
+                    except Exception as exc:
+                        failures.append(exc)
+                        continue
+                if owns_ref:
+                    try:
+                        obj.ref_count_down()
+                        item[2] = False
+                    except Exception as exc:
+                        failures.append(exc)
+            if not failures:
+                del self._retiring[key]
+        if failures:
+            raise RuntimeError("Failed to retire retrieval lease") from failures[0]
         return True

@@ -19,9 +19,10 @@ the accelerator pipelines install and test against.
 
 This separate candidate adds an experimental request-generation retrieval
 lease, tested with CPU objects. It is not connected to the retrieval or
-cleanup paths and does not yet make repeated retrieval work. Retirement
-failure handling, stale publication prevention, GPU synchronization and
-bounded cleanup remain open; see `docs/pr35-repeat-retrieve-plan.md`.
+cleanup paths and does not yet make repeated retrieval work. Failed retirement
+can be retried if a failed release did not change its count. Stale publication
+prevention, GPU synchronization and bounded cleanup remain open; see
+`docs/pr35-repeat-retrieve-plan.md`.
 
 Completed in the local integration branch: compatibility with the upstream
 module layout; opt-in preload pool configuration; store admission fallback and
