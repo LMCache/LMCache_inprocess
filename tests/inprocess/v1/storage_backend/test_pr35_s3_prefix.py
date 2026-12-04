@@ -162,3 +162,42 @@ def test_s3_interrupted_batch_waits_for_download_and_releases(failure, fail_rele
             objects[1].ref_count_down.assert_called_once_with()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["size", "download", "cancelled"])
+def test_s3_failed_chunk_release_is_retried_and_other_result_survives(failure):
+    connector = make_connector()
+    connector.connection_disabled = False
+    connector.object_size_cache = {"0": 4, "1": 4}
+    connector.meta_shapes = connector.meta_dtypes = connector.meta_fmt = None
+    connector._update_connection_failures = MagicMock(return_value=False)
+    connector._reset_connection_failures = MagicMock()
+    queue = connector.local_cpu_backend.prefetch_release_queue
+    queue._RETRY_INTERVAL = 60
+    bad, good = MagicMock(), MagicMock()
+    bad.get_size.return_value = 3 if failure == "size" else 4
+    good.get_size.return_value = 4
+    bad.ref_count_down.side_effect = [RuntimeError("injected release failure"), None]
+    connector.local_cpu_backend.allocate = MagicMock(side_effect=[bad, good])
+    keys = [MagicMock(), MagicMock()]
+    keys[0].to_string.return_value = "0"
+    keys[1].to_string.return_value = "1"
+    bad_future, good_future = Future(), Future()
+    good_future.set_result(None)
+    if failure == "download":
+        bad_future.set_exception(OSError("injected download failure"))
+    elif failure == "cancelled":
+        bad_future.cancel()
+    connector._s3_download = MagicMock(
+        side_effect=lambda key_str, mem_obj: SimpleNamespace(
+            finished_future=bad_future if key_str == "0" else good_future
+        )
+    )
+    result = asyncio.run(connector.batched_get(keys))
+    assert result == [None, good]
+    bad.ref_count_down.assert_called_once_with()
+    good.ref_count_down.assert_not_called()
+    assert queue.pending_count() == 1
+    assert queue.retry()
+    assert bad.ref_count_down.call_count == 2
+    good.ref_count_down.assert_not_called()

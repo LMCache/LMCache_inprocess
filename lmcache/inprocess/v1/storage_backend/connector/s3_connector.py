@@ -450,6 +450,7 @@ class S3Connector(RemoteConnector):
                     memory_objs.append(None)
                     continue
 
+                memory_objs.append(memory_obj)
                 # Check if stored size matches expected size
                 if obj_size != memory_obj.get_size():
                     logger.error(
@@ -460,11 +461,11 @@ class S3Connector(RemoteConnector):
                         obj_size,
                         memory_obj.get_size(),
                     )
-                    memory_obj.ref_count_down()
-                    memory_objs.append(None)
+                    memory_objs[-1] = None
+                    self.local_cpu_backend.prefetch_release_queue.add(
+                        [(key, memory_obj, False)]
+                    )
                     continue
-
-                memory_objs.append(memory_obj)
 
                 s3_req = self._s3_download(
                     key_str=key_str,
@@ -496,7 +497,7 @@ class S3Connector(RemoteConnector):
         for future_idx, result in enumerate(results):
             memobj_idx = future_to_memobj_idx[future_idx]
 
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 error_msg = str(result)
 
                 is_connection_error = self._update_connection_failures(error_msg)
@@ -511,8 +512,10 @@ class S3Connector(RemoteConnector):
                 # Release the memory object for failed download
                 memobj = memory_objs[memobj_idx]
                 if memobj is not None:
-                    memobj.ref_count_down()
                     memory_objs[memobj_idx] = None
+                    self.local_cpu_backend.prefetch_release_queue.add(
+                        [(keys[memobj_idx], memobj, False)]
+                    )
             else:
                 had_success = True
 
