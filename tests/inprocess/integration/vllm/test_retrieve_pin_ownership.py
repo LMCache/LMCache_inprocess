@@ -4046,3 +4046,145 @@ def test_repeat_p2p_through_engine_and_storage_manager(
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("copy_fails", [False, True])
+@pytest.mark.parametrize("release_failure", ["pin", "reference"])
+def test_transfer_release_failure_is_retained_for_retry(
+    cache_case, patch_review_method, copy_fails, release_failure
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)  # Independent request's pin.
+        assert backend.pin(key)  # This prefetch's pin.
+    objects = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objects, strict=True)))
+    first = objects[0]
+    original_unpin = type(first).unpin
+    original_down = type(first).ref_count_down
+    failing = {"value": True}
+
+    def unpin(obj):
+        if obj is first and failing["value"] and release_failure == "pin":
+            raise RuntimeError("injected pin failure")
+        return original_unpin(obj)
+
+    def down(obj):
+        if obj is first and failing["value"] and release_failure == "reference":
+            raise RuntimeError("injected reference failure")
+        return original_down(obj)
+
+    patch_review_method(type(first), "unpin", unpin)
+    patch_review_method(type(first), "ref_count_down", down)
+    sync = MagicMock()
+    patch_review_method(engine, "_synchronize_failed_transfer", sync)
+    if copy_fails:
+        cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+    try:
+        if copy_fails:
+            with pytest.raises(RuntimeError, match="copy failed"):
+                engine.retrieve(cache_case.tokens, req_id="A")
+            sync.assert_called_once()
+        else:
+            assert int(engine.retrieve(cache_case.tokens, req_id="A").sum()) > 0
+        assert engine._fallback_release_queue.pending_count() == 1
+        assert first.get_ref_count() == 2
+        assert first.metadata.pin_count == (2 if release_failure == "pin" else 1)
+        assert [obj.metadata.pin_count for obj in objects[1:]] == [1, 1]
+        assert [obj.get_ref_count() for obj in objects[1:]] == [1, 1]
+        failing["value"] = False
+        engine.lookup_unpin("A")
+        assert not engine._fallback_release_queue.pending_count()
+        _assert_counts(objects, [1, 1, 1])
+        if copy_fails:
+            sync.assert_called_once()  # Release retry does not repeat device sync.
+    finally:
+        failing["value"] = False
+        for key in cache_case.keys:
+            backend.unpin(key)
+
+
+@pytest.mark.parametrize("copy_fails", [False, True])
+def test_transfer_release_uses_exact_cpu_pin_lease(cache_case, copy_fails):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = None
+    for key in cache_case.keys:
+        assert backend.pin(key)  # Independent request.
+
+    async def prepare():
+        count, pins = await backend.batched_async_contains_with_pin_lease(
+            "A", cache_case.keys
+        )
+        assert count == len(cache_case.keys)
+        objects = await backend.batched_get_non_blocking(
+            "A",
+            cache_case.keys,
+            {"lookup_pin_lease": pins, "retain_lookup_pin_lease": True},
+        )
+        return pins, objects
+
+    pins, objects = asyncio.run(prepare())
+    _complete_prefetch(engine, list(zip(cache_case.keys, objects, strict=True)))
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(
+        future,
+        PREFETCH_PIN_OWNERSHIP_ATTR,
+        dict(zip(cache_case.keys, pins, strict=True)),
+    )
+    if copy_fails:
+        cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+    try:
+        if copy_fails:
+            with pytest.raises(RuntimeError, match="copy failed"):
+                engine.retrieve(cache_case.tokens, req_id="A")
+        else:
+            assert int(engine.retrieve(cache_case.tokens, req_id="A").sum()) > 0
+        assert not any(pin.active for pin in pins)
+        _assert_counts(objects, [1, 1, 1])
+    finally:
+        for key in cache_case.keys:
+            backend.unpin(key)
+
+
+def test_transfer_release_retry_waits_for_device_sync(cache_case, patch_review_method):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+        assert backend.pin(key)
+    objects = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, objects, strict=True)))
+    sync = MagicMock(side_effect=[RuntimeError("busy"), None])
+    patch_review_method(engine, "_synchronize_failed_transfer", sync)
+    first = objects[0]
+    original = type(first).unpin
+    failing = {"value": True}
+
+    def unpin(obj):
+        if obj is first and failing["value"]:
+            raise RuntimeError("injected pin failure")
+        return original(obj)
+
+    patch_review_method(type(first), "unpin", unpin)
+    cache_case.connector.batched_to_gpu.side_effect = RuntimeError("copy failed")
+    try:
+        with pytest.raises(RuntimeError, match="copy failed"):
+            engine.retrieve(cache_case.tokens, req_id="A")
+        assert len(engine._failed_transfers) == 1
+        assert engine._fallback_release_queue.pending_count() == 0
+        _assert_counts(objects, [2, 2, 2], refs=2)
+        engine.lookup_unpin("A")
+        assert not engine._failed_transfers
+        assert engine._fallback_release_queue.pending_count() == 1
+        assert first.metadata.pin_count == 2 and first.get_ref_count() == 2
+        failing["value"] = False
+        engine.lookup_unpin("A")
+        assert engine._fallback_release_queue.pending_count() == 0
+        _assert_counts(objects, [1, 1, 1])
+        assert sync.call_count == 2
+    finally:
+        failing["value"] = False
+        for key in cache_case.keys:
+            backend.unpin(key)

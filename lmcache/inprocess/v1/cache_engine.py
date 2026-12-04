@@ -994,7 +994,7 @@ class LMCacheEngine:
         ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
 
         reordered_chunks: List[ProcessedChunk] = []
-        async_pin_ownership: dict[CacheEngineKey, bool] = {}
+        async_pin_ownership: dict[CacheEngineKey, Any] = {}
         if not self._is_passive():
             with retrieve_stats.profile_process_tokens():
                 if self.async_loading:
@@ -1089,7 +1089,7 @@ class LMCacheEngine:
                 self._failed_transfer_lock = threading.Lock()
                 self._failed_transfers = []
             ownership = {
-                key: bool(self.async_loading and async_pin_ownership.get(key, True))
+                key: async_pin_ownership.get(key, True) if self.async_loading else False
                 for key, _obj, _start, _end in reordered_chunks
             }
             with self._failed_transfer_lock:
@@ -1106,32 +1106,34 @@ class LMCacheEngine:
             self._reclaim_failed_transfers()
             raise
 
-        # TODO(Jiayi): Remove the following for loop with batched operations
-        # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
-        for key, memory_obj, _, _ in reordered_chunks:
-            if self.remove_after_retrieve and not self._is_passive():
-                if (
-                    self.async_loading
-                    and getattr(self, "_repeat_retrieval_leases", None) is not None
-                ):
-                    memory_obj.ref_count_down()
-                    continue
-                assert self.storage_manager is not None
-                self.storage_manager.remove(key, self.retrieve_locations)
-                # Sync PDBackend.remove() does NOT call ref_count_down() internally
-                # (unlike async PD and other backends), so we must call it manually.
-                # See pd_backend.py line 605 TODO comment.
-                if self._is_sync_pd_backend():
-                    memory_obj.ref_count_down()
-            else:
-                # Blocking gets acquire references, not ownership of lookup pins.
-                # The lookup owner releases those pins through lookup_unpin().
-                owns_pin = self._is_passive() or (
-                    self.async_loading and async_pin_ownership.get(key, True)
-                )
-                if owns_pin and memory_obj.is_pinned:
-                    memory_obj.unpin()
-                memory_obj.ref_count_down()
+        # Keep this call's references and pin owners until every release succeeds.
+        release_entries = []
+        try:
+            for key, memory_obj, _, _ in reordered_chunks:
+                if self.remove_after_retrieve and not self._is_passive():
+                    if (
+                        self.async_loading
+                        and getattr(self, "_repeat_retrieval_leases", None) is not None
+                    ):
+                        release_entries.append((key, memory_obj, False))
+                        continue
+                    assert self.storage_manager is not None
+                    self.storage_manager.remove(key, self.retrieve_locations)
+                    # Sync PD removal leaves its get reference to the caller.
+                    if self._is_sync_pd_backend():
+                        release_entries.append((key, memory_obj, False))
+                else:
+                    owner = (
+                        True
+                        if self._is_passive()
+                        else async_pin_ownership.get(key, True)
+                        if self.async_loading
+                        else False
+                    )
+                    release_entries.append((key, memory_obj, owner))
+        finally:
+            if release_entries:
+                self._fallback_queue().add(release_entries)
 
         self._drain_after_host_return()
 
@@ -1712,6 +1714,9 @@ class LMCacheEngine:
     def _reclaim_failed_transfers(self) -> bool:
         """Release quarantined transfers only after device synchronization."""
         if not getattr(self, "_failed_transfers", None):
+            queue = getattr(self, "_fallback_release_queue", None)
+            if queue is not None:
+                queue.retry()
             return True
         with self._failed_transfer_lock:
             if not self._failed_transfers:
@@ -1729,21 +1734,12 @@ class LMCacheEngine:
                 logger.warning("Cannot yet synchronize failed retrieval", exc_info=True)
                 return False
             pending = self._failed_transfers
-            for chunks, ownership, passive, _keepalive, _devices in pending:
-                for key, obj, _, _ in chunks:
-                    try:
-                        if (passive or ownership.get(key, False)) and obj.is_pinned:
-                            obj.unpin()
-                    except Exception:
-                        logger.warning(
-                            "Failed to unpin failed retrieval", exc_info=True
-                        )
-                    try:
-                        obj.ref_count_down()
-                    except Exception:
-                        logger.warning(
-                            "Failed to release failed retrieval", exc_info=True
-                        )
+            entries = [
+                (key, obj, True if passive else ownership.get(key, False))
+                for chunks, ownership, passive, _keepalive, _devices in pending
+                for key, obj, _, _ in chunks
+            ]
+            self._fallback_queue().add(entries)
             self._failed_transfers = []
         try:
             self._drain_after_host_return()
@@ -1766,14 +1762,17 @@ class LMCacheEngine:
         if storage is not None:
             storage.notify_host_memory_returned()
 
-    def _release_cleanup_fallback(self, tiers, future) -> None:
-        """Retain failed releases when storage has no release queue interface."""
+    def _fallback_queue(self) -> PrefetchReleaseQueue:
         queue = getattr(self, "_fallback_release_queue", None)
         if queue is None:
             queue = self.__dict__.setdefault(
                 "_fallback_release_queue", PrefetchReleaseQueue()
             )
-        queue.add(
+        return queue
+
+    def _release_cleanup_fallback(self, tiers, future) -> None:
+        """Retain failed releases when storage has no release queue interface."""
+        self._fallback_queue().add(
             (entry[0], entry[1], prefetch_entry_owner(future, entry))
             for tier in tiers
             for entry in tier
