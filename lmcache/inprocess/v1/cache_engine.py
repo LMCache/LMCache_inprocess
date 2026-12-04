@@ -1223,6 +1223,12 @@ class LMCacheEngine:
             last iteration, it moves the memory objects of the last layer to
             the GPU.
         """
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if self.async_loading and leases is not None:
+            with leases.read_operation():
+                yield from self._retrieve_layer_prefetched(tokens, mask, **kwargs)
+            return
+
         # Health check: block operation if LMCache is unhealthy
         if not self.is_healthy():
             logger.warning("LMCache is unhealthy, skipping retrieve_layer operation")
@@ -1370,6 +1376,74 @@ class LMCacheEngine:
                 len(tokens),
             )
 
+        yield ret_mask
+
+    def _retrieve_layer_prefetched(self, tokens, mask, **kwargs):
+        """Borrow a completed prefetch through the device synchronization point."""
+        if not self.is_healthy():
+            yield torch.zeros(len(tokens), dtype=torch.bool)
+            return
+        lookup_epoch = int(kwargs.pop("lookup_epoch", 0) or 0)
+        req_id = self._get_req_id(kwargs)
+        ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
+        num_required = int(torch.sum(mask).item()) if mask is not None else len(tokens)
+        monitor_req_id = self.stats_monitor.on_retrieve_request(num_required)
+        leases = self._repeat_retrieval_leases
+        borrowed = leases.take_or_borrow(
+            self.event_manager,
+            req_id,
+            lookup_epoch,
+            pin_binder=getattr(self.storage_manager, "bind_cpu_prefetch_pin", None),
+        )
+        owned = [] if borrowed is None else [(key, obj, False) for key, obj in borrowed]
+        submitted = False
+        synced = False
+        try:
+            by_key = {key: obj for key, obj in borrowed or ()}
+            starts, ends, chunks = [], [], []
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens, mask=mask, request_configs=kwargs.get("request_configs")
+            ):
+                layer_keys = key.split_layers(self.num_layers)
+                if any(layer_key not in by_key for layer_key in layer_keys):
+                    break
+                starts.append(start)
+                ends.append(end)
+                chunks.append(layer_keys)
+                ret_mask[start:end] = True
+            if chunks:
+                assert_layerwise_gpu_connector(self.gpu_connector)
+                consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
+                next(consumer)
+                for layer in range(self.num_layers):
+                    yield None
+                    submitted = True
+                    consumer.send([by_key[chunk[layer]] for chunk in chunks])
+                yield None
+                next(consumer)
+                synced = True
+            else:
+                for _ in range(self.num_layers + 1):
+                    yield None
+        finally:
+            if owned:
+                if submitted and not synced:
+                    chunks = [(key, obj, 0, 0) for key, obj, _ in owned]
+                    with self._failed_transfer_lock:
+                        self._failed_transfers.append(
+                            (
+                                chunks,
+                                {},
+                                False,
+                                [],
+                                self._capture_failed_transfer_devices(),
+                            )
+                        )
+                    self._reclaim_failed_transfers()
+                else:
+                    self._fallback_queue().add(owned)
+        self._drain_after_host_return()
+        self.stats_monitor.on_retrieve_finished(monitor_req_id, torch.sum(ret_mask))
         yield ret_mask
 
     @_lmcache_nvtx_annotate

@@ -123,8 +123,9 @@ changes have been combined and tested with CPU objects and local files.
 Repeated retrieval is enabled by default for asynchronous local CPU storage
 with optional local disk, P2P, a standard `redis://` or `s3://` remote. Set
 `extra_config.experimental_repeat_retrieval` to Boolean `false` to retain
-single-use behavior. Layerwise, blending, PD, other remote protocols, GDS,
-Maru, NIXL and plugin storage do not auto-enable repeated retrieval; enabling it in those
+single-use behavior. Layerwise async repeated retrieval is supported for local
+CPU and disk. Layerwise remote or P2P, blending, PD, other remote protocols,
+GDS, Maru, NIXL and plugin storage do not auto-enable repeated retrieval; enabling it in those
 configurations is rejected. Those configurations still
 need repeated-retrieval support and verification. Controlled P2P get tests
 cover engine/storage-manager handoff, sender request handling, data bytes,
@@ -202,7 +203,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   lookups return an empty mask without starting a device transfer. Layerwise
   reads retain references through device synchronization and preserve pins
   owned by other requests; abandoned reads hand their results to cleanup.
-  Consecutive direct layerwise reads are tested with local CPU and disk.
+  Consecutive direct and async-prefetched layerwise reads are tested with local
+  CPU and disk, including cancellation and device synchronization failures.
   Lookup phase APIs document all six states and their return semantics. The
   tier pipeline groups its public classes before module functions.
   Finished requests clear their preemption state directly and idempotently;

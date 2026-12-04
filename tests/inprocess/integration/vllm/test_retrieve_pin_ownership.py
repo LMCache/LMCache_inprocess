@@ -3109,7 +3109,6 @@ def test_configured_repeat_retrieval_uses_engine_constructor(cache_case, monkeyp
     [
         ("enable_async_loading", False),
         ("local_cpu", False),
-        ("use_layerwise", True),
         ("enable_blending", True),
         ("enable_pd", True),
         ("gds_path", "/tmp/gds"),
@@ -3688,7 +3687,6 @@ def test_local_async_repeat_default_and_explicit_opt_out(cache_case, selection):
     "field,value",
     [
         ("local_cpu", False),
-        ("use_layerwise", True),
         ("enable_blending", True),
         ("enable_pd", True),
         ("gds_path", "/tmp/gds"),
@@ -5318,7 +5316,7 @@ def test_layerwise_disk_repeats_actual_reads_and_reclaims_buffers(
     config.use_layerwise = True
     config.local_disk = str(tmp_path)
     config.max_local_disk_size = 1.0
-    config.extra_config = {}
+    config.extra_config = {"experimental_repeat_retrieval": False}
     monkeypatch.setattr(
         LocalCPUBackend,
         "initialize_allocator",
@@ -5388,3 +5386,383 @@ def test_layerwise_disk_repeats_actual_reads_and_reclaims_buffers(
             if key in disk.dict and disk.dict[key].pin_count:
                 disk.unpin(key)
         engine.close()
+
+
+@pytest.mark.parametrize("disk", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_layerwise_async_prefetch_repeated_without_backend_read(
+    cache_case, monkeypatch, tmp_path, disk, split
+):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.use_layerwise = True
+    config.split_metadata_lookup = split
+    config.local_disk = str(tmp_path) if disk else None
+    config.max_local_disk_size = 1.0 if disk else 0
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    engine.num_layers = 2
+    engine.post_init(
+        async_lookup_server=SimpleNamespace(send_response_to_scheduler=MagicMock())
+    )
+    manager = engine.storage_manager
+    keys = cache_case.keys[0].split_layers(2)
+    shape = torch.Size([2, CHUNK_SIZE, 1, 1])
+    payloads, copied = [], []
+    try:
+        for index, key in enumerate(keys):
+            data = bytes([90 + index]) * (shape.numel() * torch.bfloat16.itemsize)
+            payloads.append(data)
+            if disk:
+                backend = manager.storage_backends["LocalDiskBackend"]
+                with open(backend._key_to_path(key), "wb") as stream:
+                    stream.write(data)
+                backend.insert_key(
+                    key, len(data), shape, torch.bfloat16, MemoryFormat.KV_T2D
+                )
+            else:
+                backend = manager.local_cpu_backend
+                obj = create_test_memory_obj(shape=shape)
+                obj.byte_array.cast("B")[:] = data
+                backend.submit_put_task(key, obj)
+                obj.ref_count_down()
+
+        def consumer(*_args, **_kwargs):
+            layers = []
+            copied.append(layers)
+            for _ in keys:
+                objects = yield
+                layers.append([bytes(obj.byte_array) for obj in objects])
+            yield
+            yield
+
+        cache_case.connector.batched_to_gpu.side_effect = consumer
+        epoch = 7 if split else 0
+        engine.async_lookup_and_prefetch(
+            "A",
+            tokens=cache_case.tokens[:CHUNK_SIZE],
+            search_range=["LocalDiskBackend" if disk else "LocalCPUBackend"],
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        monkeypatch.setattr(
+            manager,
+            "contains",
+            MagicMock(side_effect=AssertionError("unexpected backend lookup")),
+        )
+        monkeypatch.setattr(
+            manager,
+            "layerwise_batched_get",
+            MagicMock(side_effect=AssertionError("unexpected backend read")),
+        )
+        for _ in range(2):
+            steps = list(
+                engine.retrieve_layer(
+                    cache_case.tokens[:CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+                )
+            )
+            assert steps[-1].tolist() == [True] * CHUNK_SIZE
+        assert copied == [[[payloads[0]], [payloads[1]]]] * 2
+        engine.lookup_unpin("A", epoch=epoch)
+        assert not engine._repeat_retrieval_leases._entries
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    "case", ["missing_layer", "close_after_send", "sync_failure", "cancel_during_read"]
+)
+def test_layerwise_prefetch_reclaims_on_incomplete_or_failed_transfer(
+    cache_case, monkeypatch, case
+):
+    engine = cache_case.engine
+    engine.num_layers = 2
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    monkeypatch.setattr(engine, "_capture_failed_transfer_devices", lambda: ())
+    safe = {"value": False}
+
+    def synchronize(_devices):
+        if not safe["value"]:
+            raise RuntimeError("device busy")
+
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", synchronize)
+    keys = cache_case.keys[0].split_layers(2)
+    objects = [create_test_memory_obj() for _ in keys]
+    count = 1 if case == "missing_layer" else 2
+    for obj in objects[:count]:
+        obj.pin()
+        obj.pin()  # Another holder owns this pin.
+        obj.ref_count_up()  # The prefetch owns this reference.
+    _complete_prefetch(engine, list(zip(keys[:count], objects[:count], strict=True)))
+
+    def consumer(*_args, **_kwargs):
+        for _ in keys:
+            yield
+        yield
+        if case == "sync_failure":
+            raise RuntimeError("device synchronization failed")
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        generator = engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A")
+        if case == "missing_layer":
+            steps = list(generator)
+            assert steps[-1].tolist() == [False] * CHUNK_SIZE
+            cache_case.connector.batched_to_gpu.assert_not_called()
+        elif case == "cancel_during_read":
+            next(generator)
+            engine.lookup_unpin("A")
+            assert all(
+                obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
+                for obj in objects
+            )
+            steps = list(generator)
+            assert steps[-1].tolist() == [True] * CHUNK_SIZE
+            assert all(
+                obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+                for obj in objects
+            )
+        elif case == "close_after_send":
+            next(generator)
+            next(generator)
+            generator.close()
+            assert len(engine._failed_transfers) == 1
+            assert [obj.get_ref_count() for obj in objects] == [3, 3]
+        else:
+            with pytest.raises(RuntimeError, match="device synchronization failed"):
+                list(generator)
+            assert len(engine._failed_transfers) == 1
+            assert [obj.get_ref_count() for obj in objects] == [3, 3]
+        if case in ("close_after_send", "sync_failure"):
+            safe["value"] = True
+            assert engine._reclaim_failed_transfers()
+            assert [obj.get_ref_count() for obj in objects] == [2, 2]
+        engine.lookup_unpin("A")
+        assert all(
+            obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+            for obj in objects[:count]
+        )
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_layerwise_prefetch_mask_retains_only_requested_token_range(
+    cache_case, monkeypatch
+):
+    engine = cache_case.engine
+    engine.num_layers = 2
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    keys = [layer for key in cache_case.keys[:2] for layer in key.split_layers(2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.pin()
+        obj.ref_count_up()
+    _complete_prefetch(engine, list(zip(keys, objects, strict=True)))
+    copied = []
+
+    def consumer(starts, ends, **_kwargs):
+        assert starts == [CHUNK_SIZE] and ends == [2 * CHUNK_SIZE]
+        for _ in range(2):
+            copied.append((yield))
+        yield
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        mask = torch.tensor([False] * CHUNK_SIZE + [True] * CHUNK_SIZE)
+        for _ in range(2):
+            result = list(
+                engine.retrieve_layer(
+                    cache_case.tokens[: 2 * CHUNK_SIZE], mask=mask, req_id="A"
+                )
+            )
+            assert result[-1].tolist() == mask.tolist()
+        assert copied == [[objects[2]], [objects[3]], [objects[2]], [objects[3]]]
+        engine.lookup_unpin("A")
+        assert all(obj.get_ref_count() == 1 and not obj.is_pinned for obj in objects)
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_layerwise_prefetch_failed_borrow_release_is_retried(cache_case, monkeypatch):
+    engine = cache_case.engine
+    engine.num_layers = 1
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    key = cache_case.keys[0].split_layers(1)[0]
+    _complete_prefetch(engine, [(key, obj)])
+    original = obj.ref_count_down
+    attempts = 0
+
+    def release():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("injected borrowed release failure")
+        return original()
+
+    monkeypatch.setattr(obj, "ref_count_down", release)
+
+    def consumer(*_args, **_kwargs):
+        yield
+        yield
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        assert list(engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A"))[
+            -1
+        ].all()
+        queue = engine._fallback_queue()
+        assert queue.pending_count() == 1 and obj.get_ref_count() == 3
+        assert queue.retry() and obj.get_ref_count() == 2
+        engine.lookup_unpin("A")
+        assert obj.get_ref_count() == 1 and not obj.is_pinned
+    finally:
+        monkeypatch.setattr(obj, "ref_count_down", original)
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_layerwise_prefetch_repeated_chunk_key_reuses_borrowed_objects(
+    cache_case, monkeypatch
+):
+    engine = cache_case.engine
+    engine.num_layers = 2
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    key = cache_case.keys[0]
+    monkeypatch.setattr(
+        engine.token_database,
+        "process_tokens",
+        lambda **_kwargs: iter([(0, 4, key), (4, 8, key)]),
+    )
+    keys = key.split_layers(2)
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.pin()
+        obj.ref_count_up()
+    _complete_prefetch(engine, list(zip(keys, objects, strict=True)))
+    copied = []
+
+    def consumer(*_args, **_kwargs):
+        for _ in keys:
+            copied.append((yield))
+        yield
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        assert list(engine.retrieve_layer(cache_case.tokens[:8], req_id="A"))[-1].all()
+        assert copied == [[objects[0], objects[0]], [objects[1], objects[1]]]
+        engine.lookup_unpin("A")
+        assert all(obj.get_ref_count() == 1 and not obj.is_pinned for obj in objects)
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_layerwise_prefetch_generator_keeps_lease_open_until_closed(
+    cache_case, monkeypatch
+):
+    engine = cache_case.engine
+    engine.num_layers = 1
+    engine.async_loading = True
+    leases = engine._repeat_retrieval_leases = RetrievalLeases()
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    _complete_prefetch(engine, [(cache_case.keys[0].split_layers(1)[0], obj)])
+
+    def consumer(*_args, **_kwargs):
+        yield
+        yield
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    generator = engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A")
+    stopped = threading.Event()
+    thread = threading.Thread(target=lambda: (leases.stop_and_wait(), stopped.set()))
+    try:
+        next(generator)
+        thread.start()
+        assert not stopped.wait(0.2)
+        generator.close()
+        thread.join(3)
+        assert stopped.is_set()
+        engine.lookup_unpin("A")
+        assert obj.get_ref_count() == 1 and not obj.is_pinned
+    finally:
+        generator.close()
+        if thread.ident is not None:
+            thread.join(3)
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()

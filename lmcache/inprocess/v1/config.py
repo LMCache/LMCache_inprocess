@@ -700,7 +700,10 @@ def validate_repeat_retrieval_config(config) -> bool:
     supported = (
         getattr(config, "enable_async_loading", False)
         and getattr(config, "local_cpu", False)
-        and not getattr(config, "use_layerwise", False)
+        and (
+            not getattr(config, "use_layerwise", False)
+            or (remote_url is None and not getattr(config, "enable_p2p", False))
+        )
         and not getattr(config, "enable_blending", False)
         and not getattr(config, "enable_pd", False)
         and getattr(config, "gds_path", None) is None
@@ -714,7 +717,7 @@ def validate_repeat_retrieval_config(config) -> bool:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
             "storage with optional local disk, P2P, Redis or S3, "
-            "without layerwise or blending"
+            "without blending; layerwise supports only local CPU and disk"
         )
     if requested is False:
         return False
