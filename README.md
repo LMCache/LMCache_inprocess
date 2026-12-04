@@ -24,6 +24,8 @@ but production does not enable it. The test path passes the lookup epoch at
 vLLM request cleanup. Event claims and cleanup use one lock.
 The injected path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
+It conservatively synchronizes relevant devices before releasing successful
+transfer borrows; real GPU behavior and the performance cost are unverified.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see

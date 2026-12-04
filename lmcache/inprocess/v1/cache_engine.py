@@ -1015,6 +1015,9 @@ class LMCacheEngine:
                         self.gpu_connector.batched_to_gpu(
                             memory_objs_for_togpu, list(starts), list(ends), **kwargs
                         )
+                        if getattr(self, "_repeat_retrieval_leases", None) is not None:
+                            devices = self._capture_failed_transfer_devices()
+                            self._synchronize_failed_transfer(devices)
                     finally:
                         # Release GPU substitute references so the temporary
                         # buffers can be freed; original memory_objs in

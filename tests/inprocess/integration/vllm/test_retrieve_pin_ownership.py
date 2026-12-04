@@ -1019,6 +1019,53 @@ def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+@pytest.mark.parametrize("sync_fails", [False, True])
+def test_repeatable_lease_holds_borrow_until_device_sync(
+    cache_case, monkeypatch, sync_fails
+):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    monkeypatch.setattr(engine, "_capture_failed_transfer_devices", lambda: ("gpu",))
+    events = []
+
+    def copy(*args, **kwargs):
+        events.append("copy")
+        engine.lookup_unpin("A")
+        _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=2)
+
+    attempts = 0
+
+    def synchronize(devices):
+        nonlocal attempts
+        attempts += 1
+        events.append("sync")
+        assert devices == ("gpu",)
+        _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=2)
+        if sync_fails and attempts <= 2:
+            raise RuntimeError("device busy")
+
+    cache_case.connector.batched_to_gpu.side_effect = copy
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", synchronize)
+    if sync_fails:
+        with pytest.raises(RuntimeError, match="device busy"):
+            engine.retrieve(cache_case.tokens, req_id="A")
+        assert len(engine._failed_transfers) == 1
+        _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=2)
+        assert engine._reclaim_failed_transfers()
+        assert events == ["copy", "sync", "sync", "sync"]
+    else:
+        assert engine.retrieve(cache_case.tokens, req_id="A").all()
+        assert events == ["copy", "sync"]
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
 def test_async_retrieve_only_consumes_matching_lookup_epoch(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     engine.async_loading = True
