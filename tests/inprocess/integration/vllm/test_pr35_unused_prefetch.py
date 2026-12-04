@@ -12,7 +12,12 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
     LMCacheConnectorV1Impl,
 )
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
-from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+from lmcache.inprocess.v1.event_manager import (
+    LOADING_EPOCH_ATTR,
+    EventManager,
+    EventStatus,
+    EventType,
+)
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from tests.inprocess.utils import create_test_memory_obj
 
@@ -137,6 +142,54 @@ def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
             events.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
         )
         assert events.get_event_status(EventType.LOADING, "other") == EventStatus.DONE
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+@pytest.mark.parametrize("path", ["attention", "wait_for_save"])
+def test_unused_old_epoch_does_not_cleanup_new_prefetch(path):
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        setattr(future, LOADING_EPOCH_ATTR, 2)
+        events = EventManager()
+        events.add_event(EventType.LOADING, "req", future)
+        events.update_event_status(EventType.LOADING, "req", EventStatus.DONE)
+        engine = LMCacheEngine.__new__(LMCacheEngine)
+        engine.event_manager = events
+        engine.lookup_pins = {}
+        load = SimpleNamespace(can_load=path == "attention", lookup_epoch=1)
+        metadata = LMCacheConnectorMetadata(
+            requests=[SimpleNamespace(req_id="req", load_spec=load)]
+        )
+        connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+        connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+        connector._manager = SimpleNamespace(lmcache_engine=engine)
+        connector.kv_caches = {"layer": torch.zeros(1)}
+        connector.async_loading = True
+        connector.kv_role = "kv_consumer"
+        connector.use_layerwise = False
+
+        def cleanup():
+            if path == "attention":
+                connector.start_load_kv(SimpleNamespace(attn_metadata=None))
+            else:
+                connector.wait_for_save()
+
+        cleanup()
+        assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
+        assert events.get_event_future(EventType.LOADING, "req") is future
+        load.lookup_epoch = 2
+        cleanup()
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 0
     finally:
         loop.close()
         while obj.is_pinned:

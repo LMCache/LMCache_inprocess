@@ -76,7 +76,14 @@ def test_scheduler_accepts_client_with_all_split_capabilities():
     admission = SimpleNamespace(
         **{
             name: MagicMock()
-            for name in ("inflight", "queued", "phase", "retire", "has_ready")
+            for name in (
+                "inflight",
+                "queued",
+                "phase",
+                "retire",
+                "has_ready",
+                "generation",
+            )
         }
     )
     client = SimpleNamespace(

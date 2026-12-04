@@ -904,6 +904,7 @@ class LMCacheEngine:
         retrieval, the caller must release its pins with ``lookup_unpin(lookup_id)``
         before issuing further blocking retrievals that may need cache space.
         """
+        lookup_epoch = int(kwargs.pop("lookup_epoch", 0) or 0)
         # Health check: block operation if LMCache is unhealthy
         if not self.is_healthy():
             logger.warning("LMCache is unhealthy, skipping retrieve operation")
@@ -945,6 +946,7 @@ class LMCacheEngine:
                         mask,
                         ret_mask,
                         pin_ownership_out=async_pin_ownership,
+                        lookup_epoch=lookup_epoch,
                         **kwargs,
                     )
                 else:
@@ -1805,7 +1807,9 @@ class LMCacheEngine:
         # cleanup that already popped it, must not free these buffers while
         # H2D still uses them. A missing event is an empty hit.
         future = self.event_manager.pop_event_if_done(
-            EventType.LOADING, kwargs["req_id"]
+            EventType.LOADING,
+            kwargs["req_id"],
+            epoch=kwargs.get("lookup_epoch") or None,
         )
         if future is None:
             logger.warning("No completed prefetch for request %s", kwargs["req_id"])

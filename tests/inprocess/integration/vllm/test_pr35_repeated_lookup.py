@@ -31,6 +31,8 @@ def test_repeated_lookup_does_not_repeat_cleanup(state):
     client.tier_admission = admission
     client._tier_epoch = {"request": admission.generation("request")}
     client._tier_parts = {}
+    client.reqs_status = {}
+    client.first_lookup_time = {}
     client.lock = threading.Lock()
     client._send_cleanup_message = MagicMock()
     impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
@@ -65,6 +67,11 @@ def test_repeated_lookup_does_not_repeat_cleanup(state):
         1 if state in ("pending", "queued", "timeout") else 0
     )
     assert admission.phase("other") == "pending"
+    if state == "ready":
+        epoch = admission.generation("request")
+        assert impl.load_specs["request"].lookup_epoch == epoch
+        client.clear_lookup_status("request")
+        assert impl.load_specs["request"].lookup_epoch == epoch
 
 
 @pytest.mark.parametrize("missing", ["zero", "error", "gone"])

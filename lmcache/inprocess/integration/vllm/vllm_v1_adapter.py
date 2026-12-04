@@ -95,6 +95,8 @@ class LoadSpec:
     lmcache_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
+    # Zero retains the legacy unversioned lookup contract.
+    lookup_epoch: int = 0
 
 
 @dataclass
@@ -830,7 +832,13 @@ class LMCacheConnectorV1Impl:
                 for request in metadata.requests:
                     load_spec = request.load_spec
                     if load_spec is not None and load_spec.can_load:
-                        self.lmcache_engine.cleanup_memory_objs(request.req_id)
+                        epoch = getattr(load_spec, "lookup_epoch", 0)
+                        if epoch:
+                            self.lmcache_engine.cleanup_memory_objs(
+                                request.req_id, epoch=epoch
+                            )
+                        else:
+                            self.lmcache_engine.cleanup_memory_objs(request.req_id)
             return
 
         # LMCache failed to initialize and is running in degraded mode; skip the
@@ -909,6 +917,11 @@ class LMCacheConnectorV1Impl:
                     vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
                     request_configs=request.request_configs,
                     req_id=request.req_id,
+                    **(
+                        {"lookup_epoch": request.load_spec.lookup_epoch}
+                        if getattr(request.load_spec, "lookup_epoch", 0)
+                        else {}
+                    ),
                 )
                 if not self.async_loading:
                     # Blocking retrieve releases get references, not lookup pins.
@@ -1303,7 +1316,13 @@ class LMCacheConnectorV1Impl:
             for request in connector_metadata.requests:
                 load_spec = getattr(request, "load_spec", None)
                 if self.use_layerwise or load_spec is None or not load_spec.can_load:
-                    self.lmcache_engine.cleanup_memory_objs(request.req_id)
+                    epoch = getattr(load_spec, "lookup_epoch", 0)
+                    if epoch:
+                        self.lmcache_engine.cleanup_memory_objs(
+                            request.req_id, epoch=epoch
+                        )
+                    else:
+                        self.lmcache_engine.cleanup_memory_objs(request.req_id)
 
         if self.kv_role == "kv_consumer":
             # Don't do save if the role is kv_consumer
@@ -1586,7 +1605,14 @@ class LMCacheConnectorV1Impl:
         admission = getattr(client, "tier_admission", None)
         missing.extend(
             f"tier_admission.{name}"
-            for name in ("inflight", "queued", "phase", "retire", "has_ready")
+            for name in (
+                "inflight",
+                "queued",
+                "phase",
+                "retire",
+                "has_ready",
+                "generation",
+            )
             if not callable(getattr(admission, name, None))
         )
         if missing:
@@ -1715,6 +1741,7 @@ class LMCacheConnectorV1Impl:
         if self.lookup_client is None:
             return 0
 
+        lookup_epoch = 0
         if self._split_metadata_lookup_enabled():
             # Lookup was offered at the start of this schedule pass. The ACK
             # has not arrived yet, so the phase is still pending. A body that
@@ -1753,6 +1780,8 @@ class LMCacheConnectorV1Impl:
             if admitted is None:
                 return None
             num_external_hit_tokens = admitted
+            if admitted > 0:
+                lookup_epoch = int(admission.generation(req_id))
         elif (
             num_external_hit_tokens := self.lookup_client.lookup_cache(lookup_id=req_id)
         ) != -1:
@@ -1877,6 +1906,7 @@ class LMCacheConnectorV1Impl:
             vllm_cached_tokens=num_computed_tokens,
             lmcache_cached_tokens=capped_lmcache_tokens,
             can_load=False,
+            lookup_epoch=lookup_epoch,
         )
 
         if below_min_retrieve or need_to_allocate <= 0:

@@ -29,6 +29,7 @@ from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.event_manager import (
+    LOADING_EPOCH_ATTR,
     PREFETCH_PIN_OWNERSHIP_ATTR,
     EventStatus,
     EventType,
@@ -856,6 +857,25 @@ def test_async_retrieve_twice_consumes_prefetch_only_once(cache_case):
     assert second.tolist() == [False] * len(cache_case.tokens)
     cache_case.connector.batched_to_gpu.assert_called_once()
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_async_retrieve_only_consumes_matching_lookup_epoch(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    future = engine.event_manager.get_event_future(EventType.LOADING, "A")
+    setattr(future, LOADING_EPOCH_ATTR, 2)
+
+    assert not engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=1).any()
+    engine.cleanup_memory_objs("A", epoch=1)
+    assert engine.event_manager.get_event_future(EventType.LOADING, "A") is future
+    _assert_counts(cache_case.memory_objs, [1, 1, 1], refs=2)
+    assert engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=2).all()
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+    assert "lookup_epoch" not in cache_case.connector.batched_to_gpu.call_args.kwargs
 
 
 @pytest.mark.parametrize("owns_pin", [False, True])

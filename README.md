@@ -2,6 +2,17 @@
 
 ## Local PR #35 integration status
 
+### Lookup epoch through retrieval
+
+Split lookup records its generation in the load specification and passes it
+to worker retrieval and cleanup. An older generation cannot consume or clean a
+newer stamped prefetch; unversioned paths keep their existing behavior. Worker
+dispatch, matching and mismatching retrieval, and both unused-cleanup paths
+were tested; 393 combined WSL regressions passed with 23 disk-worker teardown
+warnings. Ruff, Python compilation, source/wheel builds and package checks
+passed. Actual cross-process metadata transport and real vLLM/GPU remain
+unverified; an unversioned cleanup cannot distinguish generations.
+
 ### Duplicate prefetch event registration
 
 For a request with an existing event, a different future with the same epoch
