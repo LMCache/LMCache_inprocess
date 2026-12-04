@@ -670,6 +670,7 @@ class LocalDiskBackend(StorageBackendInterface):
             paths=paths,
             keys=prefix_keys,
             memory_objs=mem_objs,
+            pinned_metas=pinned_metas,
         )
 
     async def batched_async_contains(
@@ -747,26 +748,39 @@ class LocalDiskBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         memory_objs: list[MemoryObj],
         write_back: bool = False,
+        pinned_metas: Optional[list[DiskCacheMetadata]] = None,
     ) -> list[MemoryObj]:
         """
         Async load bytearray from disk.
         """
 
         logger.debug("Executing `async_load_bytes` from disk.")
-        # TODO (Jiayi): handle the case where loading fails.
-        for path, key, mem_obj in zip(paths, keys, memory_objs, strict=False):
-            buffer = mem_obj.byte_array
-            self.read_file(key, buffer, path)
-
-            # TODO(Jiayi): Please recover the metadata in a more
-            # elegant way in the future.
-            cached_positions = self.dict[key].cached_positions
-            mem_obj.metadata.cached_positions = cached_positions
-
+        del write_back
+        if pinned_metas is None:
             with self.disk_lock:
-                self.dict[key].unpin()
-
-        return memory_objs
+                pinned_metas = [self.dict[key] for key in keys]
+        prefix = []
+        for index, (path, key, mem_obj, meta) in enumerate(
+            zip(paths, keys, memory_objs, pinned_metas, strict=True)
+        ):
+            try:
+                self.read_file(key, mem_obj.byte_array, path)
+                with self.disk_lock:
+                    if self.dict.get(key) is not meta:
+                        raise KeyError(f"Disk metadata changed for {key}")
+                    mem_obj.metadata.cached_positions = meta.cached_positions
+                    meta.unpin()
+                prefix.append(mem_obj)
+            except Exception:
+                logger.warning("Disk prefetch failed for %s", key, exc_info=True)
+                with self.disk_lock:
+                    for remaining_meta in pinned_metas[index:]:
+                        remaining_meta.unpin()
+                for remaining_obj in memory_objs[index:]:
+                    remaining_obj.unpin()
+                    remaining_obj.ref_count_down()
+                return prefix
+        return prefix
 
     def load_bytes_from_disk(
         self,
@@ -783,15 +797,19 @@ class LocalDiskBackend(StorageBackendInterface):
         memory_obj = self.local_cpu_backend.allocate(shape, dtype, fmt)
         assert memory_obj is not None, "Memory allocation failed during disk load."
 
-        buffer = memory_obj.byte_array
-        self.read_file(key, buffer, path)
-
-        # TODO(Jiayi): Please recover the metadata in a more
-        # elegant way in the future.
-        cached_positions = self.dict[key].cached_positions
-        memory_obj.metadata.cached_positions = cached_positions
-
-        return memory_obj
+        try:
+            self.read_file(key, memory_obj.byte_array, path)
+            with self.disk_lock:
+                meta = self.dict.get(key)
+                if meta is None or meta.path != path:
+                    memory_obj.ref_count_down()
+                    return None
+                memory_obj.metadata.cached_positions = meta.cached_positions
+            return memory_obj
+        except Exception:
+            logger.warning("Failed to load disk chunk %s", key, exc_info=True)
+            memory_obj.ref_count_down()
+            return None
 
     def write_file(self, buffer, path):
         start_time = time.time()
@@ -824,19 +842,15 @@ class LocalDiskBackend(StorageBackendInterface):
                 "size is not aligned to disk block size."
             )
 
-        try:
-            if not fblock_aligned or not self.use_odirect:
-                with open(path, "rb") as f:
-                    f.readinto(buffer)
-            else:
-                fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
-                with os.fdopen(fd, "rb", buffering=0) as fdo:
-                    fdo.readinto(buffer)
-        except FileNotFoundError:
-            logger.warning("File not found on disk: %s", path)
-            if self.dict.get(key, None):
-                self.dict.pop(key)
-            return
+        if not fblock_aligned or not self.use_odirect:
+            with open(path, "rb") as f:
+                read_bytes = f.readinto(buffer)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+            with os.fdopen(fd, "rb", buffering=0) as fdo:
+                read_bytes = fdo.readinto(buffer)
+        if read_bytes != size:
+            raise EOFError(f"Short disk read for {key}: {read_bytes} of {size} bytes")
 
         disk_read_time = time.time() - start_time
         if disk_read_time > 0:

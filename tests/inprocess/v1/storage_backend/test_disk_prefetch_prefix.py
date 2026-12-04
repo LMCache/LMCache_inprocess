@@ -107,3 +107,73 @@ def test_preparation_exception_rolls_back_prior_pins_and_reference():
             memory.unpin()
         while memory.get_ref_count():
             memory.ref_count_down()
+
+
+@pytest.mark.parametrize("failure_index", [0, 1])
+@pytest.mark.parametrize("failure", ["missing", "short", "replace"])
+def test_read_failure_returns_only_complete_prefix(tmp_path, failure_index, failure):
+    keys = [_key(i) for i in range(3)]
+    objects = [create_test_memory_obj() for _ in keys]
+    paths = [tmp_path / f"chunk-{i}" for i in range(3)]
+    metas = {key: _meta(str(path)) for key, path in zip(keys, paths, strict=True)}
+    for i, (key, obj, path) in enumerate(zip(keys, objects, paths, strict=True)):
+        obj.pin()
+        obj.ref_count_up()
+        metas[key].pin()  # An independent holder.
+        size = len(obj.byte_array)
+        if i != failure_index or failure != "missing":
+            path.write_bytes(
+                bytes([i + 1])
+                * (size - 1 if i == failure_index and failure == "short" else size)
+            )
+    backend = _backend(metas.copy(), objects)
+    backend.os_disk_bs = 4096
+    backend.use_odirect = False
+    real_read = LocalDiskBackend.read_file.__get__(backend)
+    replacement = _meta(str(paths[failure_index]))
+
+    def read(key, buffer, path):
+        real_read(key, buffer, path)
+        if failure == "replace" and key == keys[failure_index]:
+            with backend.disk_lock:
+                backend.dict[key] = replacement
+
+    backend.read_file = read
+    try:
+        result = asyncio.run(backend.batched_get_non_blocking("r", keys))
+        assert result == objects[:failure_index]
+        for index, obj in enumerate(objects):
+            assert obj.get_ref_count() == (2 if index < failure_index else 1)
+            assert obj.metadata.pin_count == (2 if index < failure_index else 1)
+        assert all(meta.pin_count == 1 for meta in metas.values())
+        assert replacement.pin_count == 0
+    finally:
+        for meta in metas.values():
+            meta.unpin()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("failure", ["missing", "short"])
+def test_sync_disk_read_failure_releases_allocated_reference(tmp_path, failure):
+    key = _key(9)
+    obj = create_test_memory_obj()
+    obj.ref_count_up()
+    path = tmp_path / "chunk"
+    if failure == "short":
+        path.write_bytes(bytes(len(obj.byte_array) - 1))
+    meta = _meta(str(path))
+    backend = _backend({key: meta}, [obj])
+    backend.os_disk_bs = 4096
+    backend.use_odirect = False
+    backend.read_file = LocalDiskBackend.read_file.__get__(backend)
+    try:
+        assert backend.get_blocking(key) is None
+        assert obj.get_ref_count() == 1
+        assert backend.dict[key] is meta
+    finally:
+        while obj.get_ref_count():
+            obj.ref_count_down()
