@@ -1489,18 +1489,20 @@ class StorageManager:
                     )
                 )
         except BaseException:
-            for task in loading_tasks:
-                task.cancel()
-            self.tier_queue.finish(lookup_id)
-            self._unpin_tier_load(load)
-            if self._split_metadata_lookup_enabled():
-                self._send_tier_ack(lookup_id, 0, "preloaded", load.epoch)
-            if tracker is not None:
-                if loading_tasks:
-                    group = asyncio.gather(*loading_tasks, return_exceptions=True)
-                    group.add_done_callback(lambda _: tracker.finish_background())
-                else:
-                    tracker.finish_background()
+            try:
+                for task in loading_tasks:
+                    task.cancel()
+                self.tier_queue.finish(lookup_id)
+                self._unpin_tier_load(load)
+                if self._split_metadata_lookup_enabled():
+                    self._send_tier_ack(lookup_id, 0, "preloaded", load.epoch)
+            finally:
+                if tracker is not None:
+                    if loading_tasks:
+                        group = asyncio.gather(*loading_tasks, return_exceptions=True)
+                        group.add_done_callback(lambda _: tracker.finish_background())
+                    else:
+                        tracker.finish_background()
             raise
 
         all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)

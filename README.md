@@ -145,7 +145,8 @@ refuses to close storage when a registered prefetch event is still ongoing;
 it also waits for a split metadata lookup that has not yet queued its GET.
 Queued tier jobs with verifiable pin leases are released before close, with
 failed pin releases retained for retry. Started split GETs in the injected path
-keep storage open through their completion callback.
+keep storage open through their completion callback; startup and error-response
+failure also clear the background tracker.
 **Not yet completed:** duplicate-key ownership, split lookup in-flight shutdown,
 cleanup failure retry in every path, production enablement, real GPU and PD
 network verification. The wheel also

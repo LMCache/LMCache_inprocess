@@ -1561,6 +1561,52 @@ def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_split_get_start_and_ack_failure_finishes_background(cache_case, monkeypatch):
+    backend, manager = cache_case.backend, cache_case.engine.storage_manager
+    tracker = RetrievalLeases()
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=True, enable_async_loading=True
+    )
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager.async_serializer = None
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    count, pins = asyncio.run(backend.batched_async_contains_with_pin_lease("A", [key]))
+    assert count == 1
+    tier = TierRead(
+        backend=backend, keys=[key], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    load = TierLoad(
+        num_chunks=1,
+        tiers=[tier],
+        cum_chunk_lengths_total=[0, CHUNK_SIZE],
+        tier_expected_chunks=[1],
+        keys_per_chunk=1,
+        epoch=1,
+        lookup_pin_leases={backend: pins},
+        retain_cpu_pin_leases=True,
+        shutdown_leases=tracker,
+    )
+    assert manager.tier_queue.note_lookup("A", CHUNK_SIZE, load)[0]
+    assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
+
+    def fail_ack(*_args):
+        raise RuntimeError("injected ack failure")
+
+    monkeypatch.setattr(manager, "_send_tier_ack", fail_ack)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="injected ack failure"):
+            manager._launch_tier_get("A", load)
+
+    asyncio.run(run())
+    assert tracker._background == 0
+    tracker.stop_and_wait(timeout=0)
+    assert not pins[0].active and obj.metadata.pin_count == 0
+    assert not manager.tier_queue.is_reading("A")
+
+
 def test_close_waits_for_split_prefetch_completion_callback(cache_case, monkeypatch):
     engine, backend = cache_case.engine, cache_case.backend
     manager = engine.storage_manager
