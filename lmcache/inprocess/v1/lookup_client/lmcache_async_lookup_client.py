@@ -144,6 +144,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         # map from lookup_id (i.e., req_id) to number of hit tokens for each worker
         self.res_for_each_worker: dict[str, list[int]] = {}
+        self._legacy_worker_responses: dict[str, dict[int, int]] = {}
 
         # The two parts are [lookup_id (i.e., req_id), num_hit_tokens]
         self.num_parts = 2
@@ -338,6 +339,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     self.reqs_status.pop(lookup_id, None)
                     self.first_lookup_time.pop(lookup_id, None)
                     self.res_for_each_worker.pop(lookup_id, None)
+                    getattr(self, "_legacy_worker_responses", {}).pop(lookup_id, None)
                     if lookup_id in self.aborted_lookups:
                         pending = self._legacy_untracked_aborts
                         pending[lookup_id] = time.monotonic()
@@ -350,10 +352,28 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     self._legacy_partial_ranks[lookup_id] = tuple(sent_ranks)
                     self.aborted_lookups.add(lookup_id)
                     self.reqs_status.setdefault(lookup_id, None)
-                    replies = self.res_for_each_worker.get(lookup_id, [])
+                    tagged = getattr(self, "_legacy_worker_responses", {}).get(
+                        lookup_id
+                    )
+                    if tagged is not None:
+                        ranks = getattr(
+                            self, "_tier_worker_ranks", tuple(range(self.world_size))
+                        )
+                        allowed = {ranks[index] for index in sent_ranks}
+                        tagged = {
+                            rank: value
+                            for rank, value in tagged.items()
+                            if rank in allowed
+                        }
+                        self._legacy_worker_responses[lookup_id] = tagged
+                        replies = list(tagged.values())
+                    else:
+                        replies = self.res_for_each_worker.get(lookup_id, [])
                     if len(replies) >= len(sent_ranks):
                         self.res_for_each_worker.pop(lookup_id, None)
                         self.reqs_status[lookup_id] = min(replies) if replies else 0
+                    elif tagged is not None:
+                        self.reqs_status[lookup_id] = None
                 if isinstance(exc, zmq.Again):
                     raise LegacyLookupSendTimeout() from exc
                 raise
@@ -494,9 +514,6 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 if isinstance(msg, LookupCleanupAckMsg):
                     self._collect_cleanup_ack(msg)
                     continue
-                lookup_id = msg.lookup_id
-                res = msg.num_hit_tokens
-
                 # A typed ACK is not the legacy "tokens are already in host"
                 # response. Empty kind keeps the path below unchanged.
                 if msg.kind:
@@ -504,31 +521,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         self._collect_tier_response(msg)
                     continue
 
-                with self.lock:
-                    if (
-                        lookup_id not in self.reqs_status
-                        or self.reqs_status[lookup_id] is not None
-                    ):
-                        logger.debug(
-                            "Ignoring untracked or completed lookup %s", lookup_id
-                        )
-                        continue
-                    if lookup_id not in self.res_for_each_worker:
-                        self.res_for_each_worker[lookup_id] = [res]
-                    else:
-                        self.res_for_each_worker[lookup_id].append(res)
-                    all_res = self.res_for_each_worker[lookup_id]
-
-                    partial = getattr(self, "_legacy_partial_ranks", {}).get(lookup_id)
-                    expected = len(partial) if partial is not None else self.world_size
-                    if len(all_res) >= expected:
-                        self.res_for_each_worker.pop(lookup_id)
-
-                        # NOTE: it is possible that the number of hit
-                        # tokens is different across (TP and PP) ranks, so we
-                        # can use the minimum value as the number of
-                        # hit tokens.
-                        self.reqs_status[lookup_id] = min(all_res)
+                self._collect_legacy_response(msg)
                 if getattr(self, "_push_dispatcher", None) is not None:
                     self._cleanup_finished_aborted_lookups(nonblocking=True)
 
@@ -538,6 +531,51 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 continue
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
+
+    def _collect_legacy_response(self, msg: LookupResponseMsg) -> None:
+        """Deduplicate identified workers; retain compatibility with old peers."""
+        lookup_id = msg.lookup_id
+        with self.lock:
+            if (
+                lookup_id not in self.reqs_status
+                or self.reqs_status[lookup_id] is not None
+            ):
+                return
+            ranks = getattr(self, "_tier_worker_ranks", tuple(range(self.world_size)))
+            partial = getattr(self, "_legacy_partial_ranks", {}).get(lookup_id)
+            expected_ranks = (
+                tuple(ranks[index] for index in partial)
+                if partial is not None
+                else ranks
+            )
+            tagged = getattr(self, "_legacy_worker_responses", None)
+            if tagged is None:
+                tagged = self._legacy_worker_responses = {}
+            if msg.worker_id is not None:
+                if msg.worker_id not in expected_ranks:
+                    logger.warning(
+                        "Ignoring legacy response from unknown worker %s", msg.worker_id
+                    )
+                    return
+                if lookup_id not in tagged:
+                    # Untagged replies cannot be matched to a particular worker.
+                    self.res_for_each_worker.pop(lookup_id, None)
+                    tagged[lookup_id] = {}
+                bucket = tagged[lookup_id]
+                if msg.worker_id in bucket:
+                    return
+                bucket[msg.worker_id] = int(msg.num_hit_tokens)
+                replies = list(bucket.values())
+            else:
+                if lookup_id in tagged:
+                    return
+                replies = self.res_for_each_worker.setdefault(lookup_id, [])
+                replies.append(int(msg.num_hit_tokens))
+            if len(replies) >= len(expected_ranks):
+                self.res_for_each_worker.pop(lookup_id, None)
+                # Keep identified replies until retirement so a concurrent
+                # partial send failure can discard replies from unsent ranks.
+                self.reqs_status[lookup_id] = min(replies) if replies else 0
 
     def _forget_tier_response_state_locked(self, lookup_id: str) -> None:
         self._tier_parts = {
@@ -597,6 +635,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
             getattr(self, "res_for_each_worker", {}).pop(lookup_id, None)
+            getattr(self, "_legacy_worker_responses", {}).pop(lookup_id, None)
             self._forget_tier_response_state_locked(lookup_id)
             if self.tier_admission is not None:
                 self.tier_admission.clear(lookup_id)
@@ -654,6 +693,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
             getattr(self, "res_for_each_worker", {}).pop(lookup_id, None)
+            getattr(self, "_legacy_worker_responses", {}).pop(lookup_id, None)
             self.aborted_lookups.discard(lookup_id)
             self._legacy_retiring.discard(lookup_id)
             getattr(self, "_legacy_partial_ranks", {}).pop(lookup_id, None)

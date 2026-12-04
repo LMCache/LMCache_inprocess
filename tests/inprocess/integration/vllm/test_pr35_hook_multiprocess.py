@@ -593,7 +593,10 @@ server.push_socket = DropFirstAck()
     assert proc.returncode == 0, error
 
 
-def test_split_duplicate_response_does_not_replace_other_worker_over_ipc(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_split_duplicate_response_does_not_replace_other_worker_over_ipc(
+    tmp_path, legacy
+):
     engine_id = "pr35_" + uuid.uuid4().hex[:12]
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
@@ -611,6 +614,15 @@ def test_split_duplicate_response_does_not_replace_other_worker_over_ipc(tmp_pat
         "                time.sleep(0.01)\n"
         "        self.server.send_response_to_scheduler(lookup_id, 8, 'lookup', epoch)",
     )
+    if legacy:
+        worker_code = worker_code.replace(
+            "self.server.send_response_to_scheduler(lookup_id, 8, 'lookup', epoch)",
+            "self.server.send_response_to_scheduler(lookup_id, 8)",
+        ).replace(
+            "        self.server.send_response_to_scheduler("
+            "lookup_id, 8, 'preloaded', epoch)\n",
+            "",
+        )
     try:
         for rank in range(2):
             directory = tmp_path / str(rank)
@@ -640,11 +652,13 @@ def test_split_duplicate_response_does_not_replace_other_worker_over_ipc(tmp_pat
         for rank, proc in enumerate(workers):
             wait_for_file(tmp_path / str(rank) / "ready", proc)
         client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
-        client.tier_admission = TierAdmission()
+        client.tier_admission = None if legacy else TierAdmission()
         client._tier_epoch = {}
         client._tier_parts = {}
         client.reqs_status = {}
         client.first_lookup_time = {}
+        client.res_for_each_worker = {}
+        client.aborted_lookups = set()
         client.lock = threading.Lock()
         client.world_size = 2
         client.push_sockets = pushes
@@ -654,20 +668,28 @@ def test_split_duplicate_response_does_not_replace_other_worker_over_ipc(tmp_pat
         assert client.submit_lookup([1, 2, 3, 4], "request")
         assert pull.poll(5000, zmq.POLLIN)
         first = msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
-        assert first.worker_id == 0 and first.kind == "lookup"
-        client._collect_tier_response(first)
-        client._collect_tier_response(first)
-        assert client.lookup_phase("request") == "pending"
+        assert first.worker_id == 0 and first.kind == ("" if legacy else "lookup")
+        collect = (
+            client._collect_legacy_response if legacy else client._collect_tier_response
+        )
+        collect(first)
+        collect(first)
+        if legacy:
+            assert client.reqs_status["request"] is None
+        else:
+            assert client.lookup_phase("request") == "pending"
         (tmp_path / "allow-rank1").write_text("go")
-        for _ in range(3):
+        for _ in range(1 if legacy else 3):
             assert pull.poll(5000, zmq.POLLIN)
-            client._collect_tier_response(
-                msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
-            )
-        assert client.lookup_phase("request") == "ready"
-        assert client.preloaded_tokens("request") == 8
+            collect(msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg))
+        if legacy:
+            assert client.reqs_status["request"] == 8
+        else:
+            assert client.lookup_phase("request") == "ready"
+            assert client.preloaded_tokens("request") == 8
         client.clear_lookup_status("request")
-        assert not client._tier_parts and not client._tier_completed
+        assert not client._tier_parts and not getattr(client, "_tier_completed", set())
+        assert not getattr(client, "_legacy_worker_responses", {})
     finally:
         for proc in workers:
             if proc.stdin and proc.poll() is None:

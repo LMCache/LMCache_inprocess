@@ -793,3 +793,92 @@ def test_split_responses_require_distinct_configured_workers():
     assert not client._tier_parts
     client.clear_lookup_status("r")
     assert not client._tier_completed
+
+
+def test_legacy_identified_responses_deduplicate_and_reject_unknown_worker():
+    client = make_client()
+    client.tier_admission = None
+    client._tier_worker_ranks = (2, 7)
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    first = LookupResponseMsg("r", 8, worker_id=2)
+    client._collect_legacy_response(first)
+    client._collect_legacy_response(first)
+    client._collect_legacy_response(LookupResponseMsg("r", 1, worker_id=99))
+    assert client.reqs_status["r"] is None
+    client._collect_legacy_response(LookupResponseMsg("r", 4, worker_id=7))
+    assert client.reqs_status["r"] == 4
+    client.clear_lookup_status("r")
+    assert not client._legacy_worker_responses
+    assert "r" not in client.reqs_status
+
+
+def test_legacy_mixed_responses_do_not_count_unidentified_as_a_worker():
+    client = make_client()
+    client.tier_admission = None
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    client._collect_legacy_response(LookupResponseMsg("r", 9))
+    client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=0))
+    client._collect_legacy_response(LookupResponseMsg("r", 9))
+    assert client.reqs_status["r"] is None
+    assert not client.res_for_each_worker
+    client._collect_legacy_response(LookupResponseMsg("r", 4, worker_id=1))
+    assert client.reqs_status["r"] == 4
+    client.clear_lookup_status("r")
+    assert not client._legacy_worker_responses
+
+
+def test_legacy_partial_send_counts_only_successfully_sent_worker():
+    client = make_client()
+    client.tier_admission = None
+    client._tier_worker_ranks = (2, 7)
+    client.push_sockets[1].send.side_effect = zmq.Again()
+    with pytest.raises(zmq.Again):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    assert client._legacy_partial_ranks["r"] == (0,)
+    client._collect_legacy_response(LookupResponseMsg("r", 1, worker_id=7))
+    assert client.reqs_status["r"] is None
+    client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=2))
+    assert client.reqs_status["r"] == 8
+    client.aborted_lookups.clear()
+    client.clear_lookup_status("r")
+    assert not client._legacy_worker_responses
+
+
+def test_legacy_partial_send_discards_early_response_from_unsent_worker():
+    client = make_client()
+    client.tier_admission = None
+    client._tier_worker_ranks = (2, 7)
+
+    def fail(_payload, **_kwargs):
+        client._collect_legacy_response(LookupResponseMsg("r", 1, worker_id=7))
+        raise zmq.Again()
+
+    client.push_sockets[1].send.side_effect = fail
+    with pytest.raises(zmq.Again):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    assert client.reqs_status["r"] is None
+    assert client._legacy_worker_responses["r"] == {}
+    client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=2))
+    assert client.reqs_status["r"] == 8
+
+
+def test_legacy_partial_failure_recalculates_early_complete_response():
+    client = make_client()
+    client.tier_admission = None
+    client._tier_worker_ranks = (2, 7)
+
+    def first(_payload, **_kwargs):
+        client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=2))
+
+    def second(_payload, **_kwargs):
+        client._collect_legacy_response(LookupResponseMsg("r", 1, worker_id=7))
+        assert client.reqs_status["r"] == 1
+        raise zmq.Again()
+
+    client.push_sockets[0].send.side_effect = first
+    client.push_sockets[1].send.side_effect = second
+    with pytest.raises(zmq.Again):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    assert client._legacy_partial_ranks["r"] == (0,)
+    assert client.reqs_status["r"] == 8
+    assert client._legacy_worker_responses["r"] == {2: 8}
