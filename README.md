@@ -1,5 +1,19 @@
 # LMCache InProcess
 
+## Local PR #35 integration status
+
+The original PR head `3239d2c` has been merged locally with upstream main
+`15b228d`. Four import conflicts were resolved while retaining the tiered
+lookup imports, and the two new tests were updated for the current shared
+module layout. The tier, pre-eviction, local disk and storage regression
+suite passed 102 tests with vLLM and device interfaces stubbed. Ruff,
+Python compilation, source/wheel builds and package checks passed.
+
+This merge does not resolve the remaining review findings: store admission
+fallback, prefetch ownership, configuration and scheduling behavior still
+require fixes and verification. Real vLLM/GPU integration and performance
+are unverified. The merge is local and has not been pushed.
+
 ## 2026-11-21 LMCache dev 烟雾测试
 
 上游 `main` 已把 `kv_format` 迁到 `lmcache.v1.common`。`Smoke (3.12, dev)` 在收集 `tests/smoke` 时因旧路径导入失败。`gpu_connectors.py` 与 `musa_connectors.py` 按上游写法在 `ModuleNotFoundError` 时改从 `common.kv_format` / `common.utils` 导入。提交 `b42a998`，已推到 PR #35 分支。
@@ -144,15 +158,26 @@ vLLM's connector imports that canonical path. The implementation remains under
 
 The source snapshot is synchronized through LMCache `dev` commit
 [`05fdc2013b41484f0d834ec2d30b019fd426a56c`](https://github.com/LMCache/LMCache/commit/05fdc2013b41484f0d834ec2d30b019fd426a56c).
-The exact source revision is also recorded in [`UPSTREAM_REVISION`](UPSTREAM_REVISION).
+[`UPSTREAM_REVISION`](UPSTREAM_REVISION) records the LMCache revision that CI and
+the accelerator pipelines install and test against.
 
 ## Install
 
 Install a compatible LMCache build first, then this package:
 
 ```bash
-python -m pip install 'lmcache>=0.5.7rc3'
+python -m pip install 'lmcache>=0.5.9.dev0'
 python -m pip install lmcache_inprocess
+```
+
+To run on the rolling LMCache nightly CUDA 13.0 wheels instead of a release:
+
+```bash
+uv pip install lmcache --pre \
+  --extra-index-url https://download.pytorch.org/whl/cu130 \
+  --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/nightly \
+  --index-strategy unsafe-best-match
+uv pip install lmcache_inprocess
 ```
 
 For development against LMCache `dev`:
@@ -172,14 +197,24 @@ operations; CPU validation uses `NO_GPU_EXT=1`.
 
 - Distribution name: `lmcache_inprocess`
 - Import namespace: `lmcache.inprocess`
-- Base dependency: `lmcache>=0.5.7rc3`
+- Compatibility imports: `lmcache.integration.vllm.vllm_v1_adapter` and
+  `lmcache.integration.tensorrt_llm.tensorrt_adapter`
+- Base dependency: `lmcache>=0.5.9.dev0` (LMCache v0.5.9rc1 or later, or a
+  nightly `0.5.9.devN` wheel; v0.5.8 and earlier use the old shared-module
+  layout and are not supported)
 - Python: 3.10 through 3.14
 - Supported source of shared native extensions: the installed `lmcache` package
 
 Because both distributions contribute files below the top-level `lmcache`
 directory, install and uninstall them with the same environment manager. A
-future LMCache release should stop shipping `lmcache/inprocess` before both
-packages are published as stable releases, avoiding overlapping wheel ownership.
+compatible LMCache release must stop shipping each extracted path, including
+the compatibility imports above, to avoid overlapping wheel ownership.
+
+TensorRT-LLM's `lmcache` connector preset imports the compatibility path above,
+which forwards to `lmcache.inprocess.integration.tensorrt_llm.tensorrt_adapter`.
+Install this distribution for that preset. The `lmcache-mp` adapter remains
+owned by LMCache. When upgrading across the extraction, upgrade LMCache first
+and then install or reinstall this distribution so the shim remains installed.
 
 ## Development and validation
 
@@ -200,6 +235,7 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 ## Repository layout
 
 - `lmcache/inprocess/`: package source
+- `lmcache/integration/`: compatibility shims for inference-engine import paths
 - `tests/inprocess/`: copied unit and integration tests
 - `examples/inprocess/`: in-process examples
 - `benchmarks/inprocess/`: in-process benchmarks

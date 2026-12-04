@@ -20,7 +20,7 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
     chunks_for_save_batch,
     largest_contiguous_slot_count,
 )
-from lmcache.utils import CacheEngineKey
+from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 _SHAPE = torch.Size([2, 16, 8, 128])

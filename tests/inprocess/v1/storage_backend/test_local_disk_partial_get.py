@@ -15,7 +15,8 @@ import torch
 from lmcache.inprocess.v1.storage_backend.local_disk_backend import (
     LocalDiskBackend,
 )
-from lmcache.utils import CacheEngineKey, DiskCacheMetadata
+from lmcache.inprocess.utils import CacheEngineKey
+from lmcache.v1.distributed.utils import DiskCacheMetadata
 from lmcache.v1.memory_management import MemoryFormat
 
 
