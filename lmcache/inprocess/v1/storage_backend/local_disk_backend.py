@@ -801,6 +801,8 @@ class LocalDiskBackend(StorageBackendInterface):
         """
         size = 0
         usage_counted = False
+        write_started = False
+        path = None
         try:
             kv_chunk = memory_obj.tensor
             assert kv_chunk is not None
@@ -813,10 +815,18 @@ class LocalDiskBackend(StorageBackendInterface):
                 self.stats_monitor.update_local_storage_usage(self.usage)
 
             # TODO(Jiayi): need to add ref count in disk memory object
+            write_started = True
             self.write_file(buffer, path)
         except Exception:
             logger.exception("Disk put failed for key %s", key)
             with self.disk_lock:
+                if write_started and path is not None and key not in self.dict:
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.exception("Failed to remove partial disk file %s", path)
                 if usage_counted:
                     self.usage -= size
                     try:
@@ -825,8 +835,10 @@ class LocalDiskBackend(StorageBackendInterface):
                         logger.exception("Failed to update disk usage after put error")
                 self.current_cache_size -= memory_obj.get_physical_size()
                 self.cache_policy.update_on_force_evict(key)
+            try:
+                memory_obj.ref_count_down()
+            finally:
                 self.disk_worker.remove_put_task(key)
-            memory_obj.ref_count_down()
             return
 
         try:

@@ -411,6 +411,48 @@ def test_thread_pool_puts_write_real_files(tmp_path) -> None:
     assert backend.usage == 4 * 4096
 
 
+def test_partial_disk_write_is_removed_and_same_key_can_retry(tmp_path) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(507)
+    obj = _save_memory_obj(4096)
+    attempts = 0
+
+    def write_file(buffer, path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            Path(path).write_bytes(buffer[:64])
+            raise OSError("injected partial write")
+        Path(path).write_bytes(buffer)
+
+    backend.write_file = write_file
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        path = Path(backend._key_to_path(key))
+        assert not path.exists() and key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+        retry = _save_memory_obj(4096)
+        backend.submit_put_task(key, retry)
+        _wait_until(lambda: not worker.put_tasks)
+        assert path.read_bytes() == bytes(4096)
+        assert key in backend.dict
+        assert backend.current_cache_size == 4096 and backend.usage == 4096
+        retry.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
 @pytest.mark.parametrize("after_publish", [False, True])
 def test_disk_publish_failure_preserves_correct_file_and_accounting(
     tmp_path, monkeypatch, after_publish: bool
