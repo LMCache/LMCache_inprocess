@@ -335,6 +335,59 @@ def test_four_puts_overlap_inside_write_file() -> None:
         memory_obj.ref_count_down.assert_called_once_with()
 
 
+def test_concurrent_writes_keep_usage_and_failed_rollback_consistent() -> None:
+    class SlowCounter(int):
+        def __add__(self, value):
+            time.sleep(0.01)
+            return SlowCounter(int(self) + value)
+
+        def __sub__(self, value):
+            time.sleep(0.01)
+            return SlowCounter(int(self) - value)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    worker = LocalDiskWorker(loop, max_workers=4)
+    backend = _save_backend(worker)
+    backend.usage = SlowCounter(0)
+    backend.current_cache_size = 4 * 4096
+    backend.cache_policy = get_cache_policy("LFU")
+    keys = [_create_key(index + 30) for index in range(4)]
+    objects = [_save_memory_obj(4096) for _ in keys]
+    failed = {backend._key_to_path(key) for key in keys[2:]}
+    barrier = threading.Barrier(4)
+
+    def write(_buffer, path):
+        barrier.wait(timeout=5)
+        if path in failed:
+            raise OSError("injected disk failure")
+
+    backend.write_file = write  # type: ignore[method-assign]
+    for key in keys:
+        backend.cache_policy.update_on_put(key)
+        assert worker.try_insert_put_task(key)
+    try:
+        for key, obj in zip(keys, objects, strict=True):
+            worker.submit_put(backend.async_save_bytes_to_disk, key=key, memory_obj=obj)
+        _wait_until(lambda: not worker.put_tasks)
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+    assert backend.usage == 2 * 4096
+    assert backend.current_cache_size == 2 * 4096
+    assert set(backend.dict) == set(keys[:2])
+    assert set(backend.cache_policy.key_to_freq) == set(keys[:2])
+    assert backend.stats_monitor.update_local_storage_usage.call_args.args == (
+        2 * 4096,
+    )
+    for obj in objects:
+        obj.ref_count_down.assert_called_once_with()
+
+
 def test_failed_write_drops_ref_and_put_task() -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
