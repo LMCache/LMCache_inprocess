@@ -2,6 +2,17 @@
 
 ## Local PR #35 integration status
 
+### Asynchronous disk lookup pin ownership
+
+Disk lookup pins now use leases bound to the metadata object pinned by that
+lookup. Both async protocols release their own leases after GET, cancellation,
+or failed startup, and a replaced entry is not read under the old lease.
+Eight targeted cases and 354 combined WSL regression tests passed; the disk
+suite still emitted 23 asyncio worker teardown warnings. Ruff, Python
+compilation, source/wheel builds and package checks passed. Synchronous lookup
+pin ownership, disk task cancellation/submission, stale metadata cleanup and
+real vLLM/GPU behavior remain to be investigated or verified.
+
 ### Missing and truncated disk files
 
 Disk reads now reject a missing file or a short read instead of returning an
@@ -11,7 +22,7 @@ likewise report a miss. Nine cases using real temporary files passed. The
 combined WSL regression passed 346 tests with 23 asyncio worker teardown
 warnings in the disk backend test suite. Ruff, Python compilation, source and
 wheel builds, and package checks passed. Stale metadata cleanup, O_DIRECT
-short reads, task submission/cancellation, disk lookup pin ownership and real
+short reads, task submission/cancellation, synchronous disk lookup pins and real
 vLLM/GPU execution remain to be investigated or verified.
 
 ### Disk prefetch buffer ownership
@@ -21,7 +32,7 @@ the staging buffer pin and its reference. Disk I/O pins are bound to the
 metadata object used to start the read, so replacement does not unpin a new
 entry. Three targeted cases and 302 combined regressions passed in local WSL;
 Ruff, Python compilation, source/wheel builds and package checks passed.
-Submission failure, cancellation and lookup pin ownership
+Submission failure, cancellation and synchronous lookup pin ownership
 still need investigation; real vLLM/GPU execution remains unverified.
 
 ### In-flight GET failures and aggregation cancellation

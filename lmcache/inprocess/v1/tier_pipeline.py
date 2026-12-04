@@ -124,7 +124,7 @@ class TierLoad:
     keys_per_chunk: int
     epoch: int = 0
     owns_lookup_pins: bool = True
-    cpu_pin_leases: dict[Any, list[Any]] = field(default_factory=dict)
+    lookup_pin_leases: dict[Any, list[Any]] = field(default_factory=dict)
 
 
 class TierWorkerQueue:
