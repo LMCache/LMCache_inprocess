@@ -732,3 +732,144 @@ def test_p2p_sender_real_cpu_read_failure_rolls_back(patch_review_method):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("failure", ["reference", "pin", "both"])
+def test_cpu_read_rollback_failures_are_retried_outside_lock(
+    failure, patch_review_method
+):
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.pin()  # The request must preserve these independently held pins.
+    cpu = sender_cpu(keys, objects)
+    cpu.cpu_lock = threading.Lock()
+    cpu.batched_msg_sender = None
+    cpu.use_hot = False
+    original_up = type(objects[0]).ref_count_up
+    original_down = type(objects[0]).ref_count_down
+    original_unpin = type(objects[0]).unpin
+    enabled = {"value": True}
+
+    def up(obj):
+        if obj is objects[1]:
+            raise RuntimeError("injected acquisition failure")
+        return original_up(obj)
+
+    def down(obj):
+        if obj is objects[0] and enabled["value"] and failure in ("reference", "both"):
+            raise RuntimeError("injected reference failure")
+        return original_down(obj)
+
+    def unpin(obj):
+        if obj is objects[0] and enabled["value"] and failure in ("pin", "both"):
+            raise RuntimeError("injected pin failure")
+        return original_unpin(obj)
+
+    patch_review_method(type(objects[0]), "ref_count_up", up)
+    patch_review_method(type(objects[0]), "ref_count_down", down)
+    patch_review_method(type(objects[0]), "unpin", unpin)
+    queue = cpu.prefetch_release_queue
+    original_add = queue.add
+
+    def checked_add(*args, **kwargs):
+        assert not cpu.cpu_lock.locked()
+        return original_add(*args, **kwargs)
+
+    patch_review_method(queue, "add", checked_add)
+
+    async def run():
+        count, leases = await cpu.batched_async_contains_with_pin_lease("r", keys)
+        assert count == 2
+        with pytest.raises(RuntimeError, match="injected acquisition failure"):
+            await cpu.batched_get_non_blocking(
+                "r", keys, {"lookup_pin_lease": leases, "retain_lookup_pin_lease": True}
+            )
+
+    try:
+        asyncio.run(run())
+        assert queue.pending_count() == 1
+        assert objects[0].get_ref_count() == (
+            2 if failure in ("reference", "both") else 1
+        )
+        assert objects[0].metadata.pin_count == (2 if failure in ("pin", "both") else 1)
+        with pytest.raises(RuntimeError, match="failed prefetch releases"):
+            cpu.close()
+        enabled["value"] = False
+        assert queue.retry()
+        cpu.close()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert not cpu._lookup_pin_leases
+    finally:
+        enabled["value"] = False
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_cpu_close_rejects_rollback_handoff(patch_review_method):
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    cpu = sender_cpu(keys, objects)
+    cpu.cpu_lock = threading.Lock()
+    cpu.batched_msg_sender = None
+    cpu.use_hot = False
+    entered, resume = threading.Event(), threading.Event()
+    enabled = {"value": True}
+    original_up = type(objects[0]).ref_count_up
+    original_down = type(objects[0]).ref_count_down
+    original_add = cpu.prefetch_release_queue.add
+
+    def up(obj):
+        if obj is objects[1]:
+            raise RuntimeError("injected acquisition failure")
+        return original_up(obj)
+
+    def down(obj):
+        if obj is objects[0] and enabled["value"]:
+            raise RuntimeError("injected release failure")
+        return original_down(obj)
+
+    def add(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return original_add(*args, **kwargs)
+
+    patch_review_method(type(objects[0]), "ref_count_up", up)
+    patch_review_method(type(objects[0]), "ref_count_down", down)
+    patch_review_method(cpu.prefetch_release_queue, "add", add)
+    errors = []
+
+    def run():
+        try:
+            asyncio.run(cpu.batched_get_non_blocking("r", keys))
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        with pytest.raises(RuntimeError, match="rollback handoff"):
+            cpu.close()
+        resume.set()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and "acquisition failure" in str(errors[0])
+        assert cpu.prefetch_release_queue.pending_count() == 1
+        enabled["value"] = False
+        assert cpu.prefetch_release_queue.retry()
+        cpu.close()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+    finally:
+        enabled["value"] = False
+        resume.set()
+        thread.join(5)
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()

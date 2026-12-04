@@ -221,6 +221,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         self.lmcache_worker = lmcache_worker
         self.instance_id = config.lmcache_instance_id
         self.cpu_lock = threading.Lock()
+        self._rollback_release_inflight = 0
         self.prefetch_release_queue = PrefetchReleaseQueue()
 
         self.stats_monitor = LMCStatsMonitor.GetOrCreate()
@@ -385,43 +386,76 @@ class LocalCPUBackend(AllocatorBackendInterface):
             if isinstance(transfer_spec, dict)
             else None
         )
-        with self.cpu_lock:
-            try:
-                for index, key in enumerate(keys):
-                    mem_obj = self.hot_cache[key]
-                    if leases is not None and (
-                        not leases[index].active
-                        or leases[index].memory_obj is not mem_obj
-                    ):
-                        raise KeyError(
-                            f"CPU cache entry changed before prefetch: {key}"
-                        )
-                    mem_obj.ref_count_up()
-                    mem_objs.append(mem_obj)
-            except BaseException as error:
-                for mem_obj in mem_objs:
-                    try:
-                        mem_obj.ref_count_down()
-                    except Exception:
-                        logger.warning(
-                            "Failed to roll back CPU reference", exc_info=True
-                        )
-                if leases is not None:
-                    for lease in leases:
+        failed_refs = []
+        failed_pins = []
+        try:
+            with self.cpu_lock:
+                try:
+                    for index, key in enumerate(keys):
+                        mem_obj = self.hot_cache[key]
+                        if leases is not None and (
+                            not leases[index].active
+                            or leases[index].memory_obj is not mem_obj
+                        ):
+                            raise KeyError(
+                                f"CPU cache entry changed before prefetch: {key}"
+                            )
+                        mem_obj.ref_count_up()
+                        mem_objs.append(mem_obj)
+                except BaseException as error:
+                    for mem_obj in mem_objs:
                         try:
-                            self._finish_lookup_lease_locked(lease, release_pin=True)
+                            mem_obj.ref_count_down()
                         except Exception:
                             logger.warning(
-                                "Failed to release CPU lookup pin", exc_info=True
+                                "Failed to roll back CPU reference", exc_info=True
                             )
-                if leases is not None and isinstance(error, KeyError):
-                    return []
-                raise
-            if leases is not None and not transfer_spec.get(
-                "retain_lookup_pin_lease", False
-            ):
-                for lease in leases:
-                    self._finish_lookup_lease_locked(lease, release_pin=False)
+                            failed_refs.append(mem_obj)
+                    if leases is not None:
+                        for lease in leases:
+                            try:
+                                self._finish_lookup_lease_locked(
+                                    lease, release_pin=True
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "Failed to release CPU lookup pin", exc_info=True
+                                )
+                                failed_pins.append(lease)
+                    if failed_refs or failed_pins:
+                        self._rollback_release_inflight = (
+                            getattr(self, "_rollback_release_inflight", 0) + 1
+                        )
+                    if leases is not None and isinstance(error, KeyError):
+                        return []
+                    raise
+                if leases is not None and not transfer_spec.get(
+                    "retain_lookup_pin_lease", False
+                ):
+                    for lease in leases:
+                        self._finish_lookup_lease_locked(lease, release_pin=False)
+        finally:
+            # The release queue can acquire cpu_lock through a pin lease.
+            # Transfer ownership only after releasing cpu_lock.
+            if failed_refs or failed_pins:
+                by_object = {}
+                for lease in failed_pins:
+                    by_object.setdefault(id(lease.memory_obj), []).append(lease)
+                refs = []
+                for obj in failed_refs:
+                    owners = by_object.get(id(obj), [])
+                    refs.append((lookup_id, obj, owners.pop() if owners else False))
+                self.prefetch_release_queue.add(refs)
+                self.prefetch_release_queue.add(
+                    (
+                        (lookup_id, lease.memory_obj, lease)
+                        for owners in by_object.values()
+                        for lease in owners
+                    ),
+                    release_references=False,
+                )
+                with self.cpu_lock:
+                    self._rollback_release_inflight -= 1
         return mem_objs
 
     def _finish_lookup_lease_locked(
@@ -1538,6 +1572,11 @@ class LocalCPUBackend(AllocatorBackendInterface):
         return self.memory_allocator
 
     def close(self) -> None:
+        lock = getattr(self, "cpu_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_rollback_release_inflight", 0):
+                    raise RuntimeError("Cannot close during CPU rollback handoff")
         queue = getattr(self, "prefetch_release_queue", None)
         if queue is not None and not queue.retry():
             raise RuntimeError("Cannot close with failed prefetch releases")
