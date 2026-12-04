@@ -33,15 +33,15 @@ def offer_request_lookup(
     prepare_tokens: Callable[[Any], Optional[tuple[Any, Optional[dict]]]],
     window: int,
     preempt_seen: dict[str, int],
-) -> None:
-    """Offer this request once, respecting the bounded in-flight window."""
+) -> bool:
+    """Return whether a lookup was sent within the bounded in-flight window."""
     admission = getattr(client, "tier_admission", None)
     submit = getattr(client, "submit_lookup", None)
     if admission is None or not callable(submit):
-        return
+        return False
     req_id = str(getattr(request, "request_id", "") or "")
     if not req_id or req_id.startswith("mock_req"):
-        return
+        return False
     preempt_n = int(getattr(request, "num_preemptions", 0) or 0)
     seen = int(preempt_seen.get(req_id, 0) or 0)
     phase = str(admission.phase(req_id))
@@ -55,7 +55,7 @@ def offer_request_lookup(
     if preempt_n > seen:
         preempt_seen[req_id] = preempt_n
     if phase in (PHASE_PENDING, PHASE_QUEUED, PHASE_READY, PHASE_MISS):
-        return
+        return False
     try:
         limit = max(1, int(window))
     except (TypeError, ValueError):
@@ -63,9 +63,9 @@ def offer_request_lookup(
     queued = getattr(admission, "queued", None)
     occupied = int(admission.inflight()) + (int(queued()) if callable(queued) else 0)
     if occupied >= limit:
-        return
+        return False
     prepared = prepare_tokens(request)
     if prepared is None:
-        return
+        return False
     token_ids, request_configs = prepared
-    submit(token_ids, lookup_id=req_id, request_configs=request_configs)
+    return bool(submit(token_ids, lookup_id=req_id, request_configs=request_configs))

@@ -56,6 +56,8 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
 )
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
+    PHASE_PENDING,
+    PHASE_QUEUED,
     admission_cancels_lookup,
     admission_tokens,
     forget_preempt,
@@ -1708,20 +1710,21 @@ class LMCacheConnectorV1Impl:
 
         lookup_epoch = 0
         if self._split_metadata_lookup_enabled():
-            offer_request_lookup(
+            offered = offer_request_lookup(
                 request,
                 self.lookup_client,
                 self._prepare_lookup_tokens,
                 self._waiting_lookup_window(None),
                 self._tier_preempt_seen,
             )
-            # The request hook offers lookup before checking its current phase. The ACK
-            # has not arrived yet, so the phase is still pending. A body that
-            # is already in host is admitted. With no preloaded request and a
+            # A just-offered lookup gets one scheduler turn to receive an ACK.
+            # A body already in host is admitted. With no preloaded request and a
             # free KV block, pending, queued, and absent are a miss so the GPU
             # recomputes. Otherwise they stay None. A metadata ACK that never
             # arrives still becomes a miss after lookup_timeout_ms.
             phase = self.lookup_client.lookup_phase(req_id)
+            if offered and phase in (PHASE_PENDING, PHASE_QUEUED):
+                return None
             offered_at = self.lookup_client.lookup_offered_at(req_id)
             if metadata_lookup_expired(
                 phase,

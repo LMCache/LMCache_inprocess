@@ -13,3 +13,9 @@
 在本地测试中启动独立 Python worker 进程，使用真实 LMCacheAsyncLookupServer、真实 ZMQ IPC 和 msgspec 消息；调度侧使用真实 LMCacheAsyncLookupClient 的提交、响应聚合和取消方法，以及候选逐请求 hook。worker 内仅以受控引擎替身返回 lookup/preloaded ACK，并记录 cleanup；验证 pending→ready、epoch、重复 hook 不重复发消息及跨进程取消清理，进程和 socket 必须退出。运行专项和关联回归、Ruff、编译构建，本地提交。此测试不代表真实 vLLM 调度器、真实存储后端、多 GPU 或性能验证。
 
 结果：独立 worker 使用实际 server 接收查询与 cleanup，调度侧实际 client 方法和真实 ZMQ/msgpack 验证 pending→ready、相同 epoch、重复 hook 只发一次及按代取消；进程正常退出。worker 引擎和 token database 使用替身，客户端通过 `__new__` 配置测试资源并手动驱动响应聚合，不等同于完整服务启动。关联回归 177 项通过，Ruff、Python 编译、源码包/wheel 和包检查通过。真实 vLLM、真实存储、设备、负载性能和公平性仍未验证。
+
+## 首次查询避免立即取消计划
+
+逐请求 hook 内首次提交 lookup 后，如果 HBM 空闲且 ACK 尚未返回，现实现立即将 pending 判为 miss 并取消，导致新查询几乎没有机会命中。让提交函数返回是否真的发送；本次发送后若仍 pending/queued，首次调用返回 None，交由下一调度次序重新判断；若发送期间 ACK 已完成则正常消费结果。后续未命中且 HBM 有空仍按原策略取消并返回 miss，窗口满时未提交查询的行为保持不变。测试真实 TierAdmission 和受控连接器覆盖快速 ready、首次仍 pending、下一次慢查询回退、重复查询、抢占及无块池；运行跨进程与关联回归、编译构建并本地提交。一次调度间隔不保证任意延迟下都能命中，真实 vLLM 性能和公平性仍需验证。
+
+结果：三项新增专项覆盖 HBM 空闲下的快速就绪、下一次调用仍未就绪而回退、发送期间立即完成；真实 ZMQ 跨进程测试也覆盖 HBM 有空时的命中。关联回归 181 项通过，Ruff、Python 编译、源码包/wheel 构建及包检查通过。vLLM、worker 存储和设备仍为替身；一次调度间隔的实际时间、性能与公平性尚未验证。

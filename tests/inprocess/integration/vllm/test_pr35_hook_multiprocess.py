@@ -8,7 +8,9 @@ import time
 import uuid
 
 import msgspec
+import pytest
 import zmq
+from types import SimpleNamespace
 
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
@@ -66,7 +68,8 @@ def wait_for_file(path, process, timeout=15):
     raise AssertionError(f"worker did not produce {path.name}")
 
 
-def test_request_hook_uses_real_ipc_across_processes(tmp_path):
+@pytest.mark.parametrize("hbm_free", [False, True])
+def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free):
     engine_id = "pr35_" + uuid.uuid4().hex[:12]
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
@@ -98,9 +101,12 @@ def test_request_hook_uses_real_ipc_across_processes(tmp_path):
             {"process_tokens": lambda self, tokens, make_key: [(0, 4, 123)]},
         )()
         impl = make_impl(client)
+        if hbm_free:
+            impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
         req = request("request")
         assert impl.get_num_new_matched_tokens(req, 0) is None
-        assert impl.get_num_new_matched_tokens(req, 0) is None
+        if not hbm_free:
+            assert impl.get_num_new_matched_tokens(req, 0) is None
         epoch = client.tier_admission.generation("request")
         for expected in ("lookup", "preloaded"):
             assert pull.poll(5000, zmq.POLLIN)

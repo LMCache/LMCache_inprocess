@@ -22,6 +22,8 @@ lookup and vLLM's block-pool binding hook. It passes controlled connector and
 ownership regressions; real vLLM/GPU performance and fairness are unverified.
 One cross-process test uses the actual async lookup server, client methods,
 ZMQ IPC and msgpack, with a controlled worker engine and token database.
+Newly sent lookups are given one scheduler turn before a pending result may be
+cancelled for recomputation; actual timing and throughput remain unverified.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 

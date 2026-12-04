@@ -122,3 +122,40 @@ def test_unoffered_miss_remains_stable_when_window_later_opens():
     client.cancel_lookup("first")
     assert impl.get_num_new_matched_tokens(blocked, 0) == 0
     assert client.sent == ["first"]
+
+
+def test_free_hbm_does_not_cancel_a_just_sent_lookup():
+    client = Client()
+    impl = make_impl(client)
+    impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
+    req = request("a")
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    assert client.sent == ["a"] and client.cancelled == []
+    client.tier_admission.note("a", "preloaded", 8)
+    assert impl.get_num_new_matched_tokens(req, 0) == 8
+    assert client.cancelled == []
+
+
+def test_free_hbm_recomputes_if_lookup_still_pending_on_next_call():
+    client = Client()
+    impl = make_impl(client)
+    impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
+    req = request("slow")
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.sent == ["slow"] and client.cancelled == ["slow"]
+
+
+def test_immediate_ready_response_does_not_wait_an_extra_turn():
+    class ImmediateClient(Client):
+        def submit_lookup(self, tokens, lookup_id, request_configs=None):
+            sent = super().submit_lookup(tokens, lookup_id, request_configs)
+            self.tier_admission.note(lookup_id, "preloaded", 8)
+            return sent
+
+    client = ImmediateClient()
+    impl = make_impl(client)
+    impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
+    assert impl.get_num_new_matched_tokens(request("ready"), 0) == 8
+    assert client.cancelled == []
