@@ -1,5 +1,17 @@
 # LMCache InProcess
 
+## Local disk write candidate
+
+This local candidate isolates the disk-write thread pool from PR #35. Disk
+writes use a pool sized by `disk_io_threads`; failed submission or writes
+roll back their reservation, in-flight marker, reference and cache-policy
+entry. The plan and validation scope are in
+[`docs/pr35-disk-put-plan.md`](docs/pr35-disk-put-plan.md). It has not been
+pushed or submitted as a PR; current upstream compatibility, real disk
+performance and concurrent usage accounting need separate verification.
+The isolated WSL storage regression passed 89 tests with 23 asyncio worker
+teardown warnings; Python compilation and source/wheel package checks passed.
+
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
 the main [LMCache](https://github.com/LMCache/LMCache) distribution. It keeps the
 existing Python import path, `lmcache.inprocess`, so current vLLM, TensorRT-LLM,
