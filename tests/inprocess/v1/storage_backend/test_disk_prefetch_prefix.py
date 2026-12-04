@@ -271,14 +271,93 @@ def test_cleanup_failure_does_not_block_later_objects(monkeypatch, caplog):
             )
             == []
         )
-        assert "Failed to release disk buffer pin" in caplog.text
+        assert "Failed to release prefetch pin" in caplog.text
         assert objects[0].get_ref_count() == 2
         assert [obj.get_ref_count() for obj in objects[1:]] == [1, 1]
         assert [obj.metadata.pin_count for obj in objects[1:]] == [1, 1]
         assert [metas[key].pin_count for key in keys] == [1, 1, 1]
     finally:
         monkeypatch.setattr(objects[0], "unpin", original)
+        assert backend._rollback_release_queue.retry()
         for meta in metas.values():
+            while meta.pin_count:
+                meta.unpin()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("scenario", ["read", "tail", "submit"])
+@pytest.mark.parametrize("failure", ["disk_pin", "buffer_pin", "reference"])
+def test_disk_prefetch_failed_release_is_retried(
+    scenario, failure, patch_review_method
+):
+    keys = [_key(2000), _key(2001)]
+    objects = [create_test_memory_obj() for _ in keys]
+    metas = [_meta(str(i)) for i in range(2)]
+    for obj, meta in zip(objects, metas, strict=True):
+        obj.pin()  # Independent pin and reference.
+        obj.pin()  # Prefetch pin and reference.
+        obj.ref_count_up()
+        meta.pin()
+        meta.pin()
+    backend = _backend(dict(zip(keys, metas, strict=True)), [])
+    target = 0 if scenario in ("read", "submit") else 1
+    original_meta_unpin = type(metas[0]).unpin
+    original_obj_unpin = type(objects[0]).unpin
+    original_down = type(objects[0]).ref_count_down
+    enabled = {"value": True}
+
+    def meta_unpin(meta):
+        if meta is metas[target] and enabled["value"] and failure == "disk_pin":
+            raise RuntimeError("disk pin")
+        return original_meta_unpin(meta)
+
+    def obj_unpin(obj):
+        if obj is objects[target] and enabled["value"] and failure == "buffer_pin":
+            raise RuntimeError("buffer pin")
+        return original_obj_unpin(obj)
+
+    def down(obj):
+        if obj is objects[target] and enabled["value"] and failure == "reference":
+            raise RuntimeError("reference")
+        return original_down(obj)
+
+    def read(key, _buffer, _path):
+        if scenario == "read" or (scenario == "tail" and key == keys[0]):
+            raise OSError("read failed")
+
+    patch_review_method(type(metas[0]), "unpin", meta_unpin)
+    patch_review_method(type(objects[0]), "unpin", obj_unpin)
+    patch_review_method(type(objects[0]), "ref_count_down", down)
+    backend.read_file = read
+    if scenario == "submit":
+        backend._read_thread_pool.submit = MagicMock(side_effect=RuntimeError("submit"))
+    try:
+        if scenario == "submit":
+            with pytest.raises(RuntimeError, match="worker terminated"):
+                backend.batched_async_load_bytes_from_disk(
+                    ["0", "1"], keys, objects, pinned_metas=metas
+                )
+        else:
+            assert (
+                backend.batched_async_load_bytes_from_disk(
+                    ["0", "1"], keys, objects, pinned_metas=metas
+                )
+                == []
+            )
+        queue = backend._rollback_release_queue
+        assert queue.pending_count() >= 1
+        enabled["value"] = False
+        assert queue.retry()
+        assert [meta.pin_count for meta in metas] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+    finally:
+        enabled["value"] = False
+        for meta in metas:
             while meta.pin_count:
                 meta.unpin()
         for obj in objects:

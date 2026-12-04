@@ -1104,15 +1104,7 @@ class LocalDiskBackend(StorageBackendInterface):
                         raise
             finally:
                 if failed_pins:
-                    with self._lifecycle_condition:
-                        queue = getattr(self, "_rollback_release_queue", None)
-                        if queue is None:
-                            queue = getattr(
-                                self.local_cpu_backend, "prefetch_release_queue", None
-                            )
-                            if queue is None:
-                                queue = PrefetchReleaseQueue()
-                            self._rollback_release_queue = queue
+                    queue = self._disk_release_queue()
                     queue.add(
                         (
                             (lookup_id, None, _DiskPinRelease(self, lease))
@@ -1125,6 +1117,25 @@ class LocalDiskBackend(StorageBackendInterface):
             with self._lifecycle_condition:
                 self._active_lookups -= 1
                 self._lifecycle_condition.notify_all()
+
+    def _disk_release_queue(self) -> PrefetchReleaseQueue:
+        with self._lifecycle_condition:
+            queue = getattr(self, "_rollback_release_queue", None)
+            if queue is None:
+                queue = getattr(self.local_cpu_backend, "prefetch_release_queue", None)
+                if queue is None:
+                    queue = PrefetchReleaseQueue()
+                self._rollback_release_queue = queue
+            return queue
+
+    def _release_disk_io_pin(self, key, meta: DiskCacheMetadata) -> None:
+        self._disk_release_queue().add(
+            [(key, None, _DiskPinRelease(self, DiskLookupPinLease(meta)))],
+            release_references=False,
+        )
+
+    def _release_disk_buffer(self, key, memory_obj: MemoryObj) -> None:
+        self._disk_release_queue().add([(key, memory_obj, True)])
 
     def release_lookup_pin_lease(self, leases: list[DiskLookupPinLease]) -> None:
         with self.disk_lock:
@@ -1267,18 +1278,11 @@ class LocalDiskBackend(StorageBackendInterface):
                 pinned_meta.unpin()
         except Exception as exc:
             logger.warning("Failed to release disk I/O pin", exc_info=True)
+            self._release_disk_io_pin(key, pinned_meta)
             if failure is None:
                 failure = exc
         if failure is not None:
-            try:
-                memory_obj.unpin()
-            except Exception:
-                logger.warning("Failed to release disk buffer pin", exc_info=True)
-            else:
-                try:
-                    memory_obj.ref_count_down()
-                except Exception:
-                    logger.warning("Failed to release disk buffer", exc_info=True)
+            self._release_disk_buffer(key, memory_obj)
             if not isinstance(failure, Exception):
                 raise failure
             logger.warning("Disk prefetch failed for %s: %s", key, failure)
@@ -1320,15 +1324,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 self._prefetch_worker_context.active = False
 
         def release_buffer(memory_obj):
-            try:
-                memory_obj.unpin()
-            except Exception:
-                logger.warning("Failed to release disk buffer pin", exc_info=True)
-                return
-            try:
-                memory_obj.ref_count_down()
-            except Exception:
-                logger.warning("Failed to release disk buffer", exc_info=True)
+            self._release_disk_buffer(None, memory_obj)
 
         futures = []
         error: Optional[BaseException] = None
@@ -1370,6 +1366,8 @@ class LocalDiskBackend(StorageBackendInterface):
                         pinned_metas[index].unpin()
                 except Exception:
                     logger.warning("Failed to release disk I/O pin", exc_info=True)
+                    key = keys[index] if index < len(keys) else None
+                    self._release_disk_io_pin(key, pinned_metas[index])
             if index < len(memory_objs):
                 release_buffer(memory_objs[index])
 
