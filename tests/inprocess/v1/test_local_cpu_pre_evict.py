@@ -36,7 +36,13 @@ def test_preload_and_store_use_their_allocator_alignment(split, source):
         if source == "pin":
             return SimpleNamespace(pin_allocator=SimpleNamespace(align_bytes=align))
         return SimpleNamespace(
-            pin_allocator=SimpleNamespace(address_manager=SimpleNamespace(_align=align))
+            pin_allocator=SimpleNamespace(
+                address_manager=SimpleNamespace(
+                    compute_aligned_size=lambda size: (size + align - 1)
+                    // align
+                    * align
+                )
+            )
         )
 
     backend = LocalCPUBackend.__new__(LocalCPUBackend)
@@ -61,6 +67,21 @@ def test_preload_alignment_unknown_returns_none():
     backend.metadata = None
     # A resident partial store object is not a reliable full preload chunk.
     backend._store_chunk_bytes = lambda: 32
+    assert backend.aligned_preload_slot_bytes() is None
+
+
+@pytest.mark.parametrize("compute", [None, lambda size: 0, lambda size: 1 / 0])
+def test_unavailable_public_alignment_is_unknown(compute):
+    backend = LocalCPUBackend.__new__(LocalCPUBackend)
+    backend.metadata = object()
+    backend.get_full_chunk_size_bytes = lambda: 100
+    backend._split_pools = False
+    backend.memory_allocator = SimpleNamespace(
+        pin_allocator=SimpleNamespace(
+            address_manager=SimpleNamespace(compute_aligned_size=compute, _align=64)
+        )
+    )
+    assert backend.aligned_store_slot_bytes() == 0
     assert backend.aligned_preload_slot_bytes() is None
 
 

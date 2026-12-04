@@ -1028,9 +1028,18 @@ class LocalCPUBackend(AllocatorBackendInterface):
         align = getattr(allocator, "align_bytes", None)
         if not align:
             align = getattr(pin, "align_bytes", None)
-        if not align and address_manager is not None:
-            align = getattr(address_manager, "_align", None)
-        return aligned_slot_bytes(chunk_bytes, int(align or 1))
+        if align:
+            return aligned_slot_bytes(chunk_bytes, int(align))
+        compute = getattr(address_manager, "compute_aligned_size", None)
+        if callable(compute):
+            try:
+                aligned = int(compute(chunk_bytes))
+                if aligned >= chunk_bytes:
+                    return aligned
+                logger.warning("Allocator returned an invalid aligned chunk size")
+            except Exception:
+                logger.warning("Failed to determine allocator alignment", exc_info=True)
+        return None
 
     def _store_pool(self):
         """Allocator D2H allocates from. One allocator when pools are not split."""

@@ -34,6 +34,8 @@ Disk put preparation failures roll back their reservations; failures sending
 an ADMIT notification after local publication are logged and are not retried.
 Reference acquisition failure also rolls back admission when the failed
 acquisition has not changed the reference count.
+Chunk alignment uses the address manager's public sizing method when needed;
+free-slot accounting still depends on its private free list.
 The disk test fixture waits for its event-loop workers to exit. Backend close
 waits for disk workers before closing the notification sender; concurrent new
 submissions and real notification delivery during shutdown remain unverified.

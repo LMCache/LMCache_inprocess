@@ -471,3 +471,9 @@ vLLM v0.33.0 的 `KVConnectorBase_V1.bind_kv_cache_manager` 会由调度器调�
 将磁盘写候选 `65e040d` 的引用获取失败回滚及重试测试移植到整合分支，未取得引用时不执行 ref_count_down；运行磁盘读写回归、Ruff、编译及构建，更新 README 并本地提交。该处理假定 ref_count_up 抛错前没有改变计数；真实设备和跨进程行为仍需验证。
 
 结果：回滚逻辑和重试测试已同步，磁盘读写回归 69 项通过，RuntimeWarning 作为错误处理，Ruff 通过。失败前计数未变为测试假设，真实设备及跨进程行为未验证。
+
+## 使用地址管理器公开对齐接口计划
+
+审查意见指出读取外部分配器私有字段。固定依赖源码中的 AddressManager 提供公开 `compute_aligned_size`；当 allocator 和 pin allocator 未公开对齐值时调用该方法计算整块大小，移除 `_align` 读取。若既无公开对齐值也无公开方法，返回未知而非猜测对齐为 1；异常及无效结果按未知处理并记录 warning。测试单池/分池、不同对齐来源、方法缺失或失败，以及存储和预取回退；运行相关回归、Ruff、编译构建，README 记录并本地提交。私有空闲块列表依赖仍未消除，此步不声称完全解决审查意见。
+
+结果：使用 [固定版本 AddressManager 的公开对齐方法](https://github.com/LMCache/LMCache/blob/05fdc2013b41484f0d834ec2d30b019fd426a56c/lmcache/v1/memory_management.py)，未知或无效对齐不再读取 `_align` 或假定为 1。CPU、分层及保存相关回归共 131 项通过，Ruff 通过。`_explicit_list` 和 `_lock` 仍是私有依赖，真实 GPU 未验证。
