@@ -38,23 +38,56 @@ class RetrievalLeases:
                 or key in self._retiring
             ):
                 return None
-            token = [False]
+            # cancelled, coroutine completed, prefetch callback outstanding
+            token = [False, False, False]
             self._pending[key] = token
             return token
 
     def finish_lookup(self, req_id: str, epoch: int, token) -> None:
         """Forget a lookup only if the token still belongs to this attempt."""
         key = (req_id, epoch)
-        with self._lock:
+        with self._condition:
             if self._pending.get(key) is token:
-                del self._pending[key]
+                token[1] = True
+                if not token[2]:
+                    del self._pending[key]
+                self._condition.notify_all()
+
+    def finish_lookup_event(self, req_id: str, epoch: int, token) -> None:
+        """Finish the result callback; the coroutine may still be exiting."""
+        key = (req_id, epoch)
+        with self._condition:
+            if self._pending.get(key) is token:
+                token[2] = False
+                if token[1]:
+                    del self._pending[key]
+                self._condition.notify_all()
+
+    def lookup_cancelled(self, token) -> bool:
+        with self._lock:
+            return token[0]
+
+    def complete_lookup_event(
+        self, event_manager, req_id: str, epoch: int, token, future, callback
+    ) -> None:
+        """Finish the callback atomically with the close/cancel decision."""
+        with self._lock:
+            if token[0]:
+                event_manager.abandon_if_ongoing(EventType.LOADING, req_id, future)
+            try:
+                callback(future)
+            finally:
+                self.finish_lookup_event(req_id, epoch, token)
 
     def register_lookup_event(
         self, event_manager, req_id: str, epoch: int, token, future
     ):
         """Register only while the matching lookup has not been cancelled."""
         with self._lock:
-            if self._pending.get((req_id, epoch)) is not token or token[0]:
+            if self._pending.get((req_id, epoch)) is not token:
+                return False, None
+            token[2] = True
+            if token[0]:
                 return False, None
             return event_manager.add_event(EventType.LOADING, req_id, future)
 
@@ -95,8 +128,10 @@ class RetrievalLeases:
             if self._reader_threads.get(get_ident(), 0):
                 raise RuntimeError("Cannot close from an active retrieval")
             self._closing = True
+            for token in self._pending.values():
+                token[0] = True
             self._condition.notify_all()
-            while self._readers:
+            while self._readers or self._pending:
                 self._condition.wait()
 
     def borrow(self, req_id: str, epoch: int):

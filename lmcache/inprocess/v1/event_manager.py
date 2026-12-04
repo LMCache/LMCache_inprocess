@@ -61,6 +61,16 @@ class EventManager:
                 return None
             return None
 
+    def abandon_if_ongoing(
+        self, event_type: EventType, event_id: str, future: asyncio.Future
+    ) -> bool:
+        """Abandon exactly the specified ongoing future, if still current."""
+        with self.lock:
+            if self.events[event_type][EventStatus.ONGOING].get(event_id) is not future:
+                return False
+            self._abandoned.add(future)
+            return True
+
     def publish_or_take_abandoned(
         self,
         event_type: EventType,

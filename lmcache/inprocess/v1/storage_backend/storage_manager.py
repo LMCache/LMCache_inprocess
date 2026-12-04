@@ -1161,16 +1161,33 @@ class StorageManager:
                 lookup_id, all_done, repeat_lookup=repeat_lookup, epoch=epoch
             )
 
-            all_done.add_done_callback(
-                lambda future: self.prefetch_all_done_callback(
-                    future,
-                    lookup_id,
-                    cum_chunk_lengths_total,
-                    tier_expected_chunks,
-                    keys_per_chunk=keys_per_chunk,
-                    epoch=epoch,
-                )
-            )
+            def complete_prefetch(future):
+                def complete(current):
+                    self.prefetch_all_done_callback(
+                        current,
+                        lookup_id,
+                        cum_chunk_lengths_total,
+                        tier_expected_chunks,
+                        keys_per_chunk=keys_per_chunk,
+                        epoch=epoch,
+                    )
+
+                if repeat_lookup is None:
+                    complete(future)
+                else:
+                    leases, token = repeat_lookup
+                    # Preserve the tier-state -> lease -> event lock order.
+                    with self._tier_state_lock:
+                        leases.complete_lookup_event(
+                            self.event_manager,
+                            lookup_id,
+                            epoch,
+                            token,
+                            future,
+                            complete,
+                        )
+
+            all_done.add_done_callback(complete_prefetch)
         except BaseException:
             if split:
                 if pin and deferred_owned:

@@ -261,6 +261,8 @@ def test_pending_lookup_cancel_is_bounded_and_generation_scoped():
             None,
         )
         assert leases.register_lookup_event(manager, "r", 2, second, new)[0]
+        leases.finish_lookup_event("r", 1, first)
+        leases.finish_lookup_event("r", 2, second)
         leases.finish_lookup("r", 1, first)
         leases.finish_lookup("r", 2, second)
         assert not leases._pending

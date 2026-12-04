@@ -1039,10 +1039,13 @@ def test_legacy_lookup_cancelled_before_event_registration(cache_case, monkeypat
         send_response_to_scheduler=MagicMock()
     )
     manager.loop = asyncio.new_event_loop()
-    entered, proceed, released, finished = (threading.Event() for _ in range(4))
+    entered, proceed, released, finished, callback_done = (
+        threading.Event() for _ in range(5)
+    )
     original_contains = backend.batched_async_contains_with_pin_lease
     original_release = manager._release_prefetch_result
     original_finish = leases.finish_lookup
+    original_finish_event = leases.finish_lookup_event
 
     async def delayed_contains(*args):
         result = await original_contains(*args)
@@ -1060,11 +1063,16 @@ def test_legacy_lookup_cancelled_before_event_registration(cache_case, monkeypat
         original_finish(*args)
         finished.set()
 
+    def record_finish_event(*args):
+        original_finish_event(*args)
+        callback_done.set()
+
     monkeypatch.setattr(
         backend, "batched_async_contains_with_pin_lease", delayed_contains
     )
     monkeypatch.setattr(manager, "_release_prefetch_result", record_release)
     monkeypatch.setattr(leases, "finish_lookup", record_finish)
+    monkeypatch.setattr(leases, "finish_lookup_event", record_finish_event)
     thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
     thread.start()
     try:
@@ -1074,6 +1082,7 @@ def test_legacy_lookup_cancelled_before_event_registration(cache_case, monkeypat
         proceed.set()
         assert finished.wait(5)
         assert released.wait(5)
+        assert callback_done.wait(5)
         _assert_counts(cache_case.memory_objs, [0, 0, 0])
         assert not leases._pending
         assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
@@ -1105,6 +1114,80 @@ def test_legacy_lookup_scheduling_failure_clears_pending_token(cache_case, monke
         engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
     assert not leases._pending
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+@pytest.mark.parametrize("stage", ["contains", "get"])
+def test_close_waits_for_legacy_lookup_and_prefetch_callback(
+    cache_case, monkeypatch, stage
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine.async_loading = True
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    manager.loop = asyncio.new_event_loop()
+    manager.close = MagicMock()
+    entered, proceed = threading.Event(), threading.Event()
+    original_contains = backend.batched_async_contains_with_pin_lease
+    original_get = backend.batched_get_non_blocking
+
+    async def delayed_contains(*args):
+        result = await original_contains(*args)
+        if stage == "contains":
+            entered.set()
+            assert await asyncio.to_thread(proceed.wait, 5)
+        return result
+
+    async def delayed_get(*args, **kwargs):
+        result = await original_get(*args, **kwargs)
+        if stage == "get":
+            entered.set()
+            assert await asyncio.to_thread(proceed.wait, 5)
+        return result
+
+    monkeypatch.setattr(
+        backend, "batched_async_contains_with_pin_lease", delayed_contains
+    )
+    monkeypatch.setattr(backend, "batched_get_non_blocking", delayed_get)
+    loop_thread = threading.Thread(target=manager.loop.run_forever, daemon=True)
+    closer = threading.Thread(target=engine.close)
+    loop_thread.start()
+    try:
+        engine.async_lookup_and_prefetch("A", tokens=cache_case.tokens, pin=True)
+        assert entered.wait(5)
+        closer.start()
+        with leases._condition:
+            assert leases._condition.wait_for(lambda: leases._closing, timeout=5)
+        manager.close.assert_not_called()
+        proceed.set()
+        closer.join(timeout=5)
+        assert not closer.is_alive()
+        manager.close.assert_called_once()
+        _assert_counts(cache_case.memory_objs, [0, 0, 0])
+        assert not leases._pending
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.NOT_FOUND
+        )
+    finally:
+        proceed.set()
+        if closer.ident is not None:
+            closer.join(timeout=5)
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        loop_thread.join(timeout=5)
+        manager.loop.close()
 
 
 @pytest.mark.parametrize("fails", [False, True])
