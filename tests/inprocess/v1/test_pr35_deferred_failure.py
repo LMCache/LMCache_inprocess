@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import logging
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -135,3 +137,15 @@ def test_unpin_failure_does_not_hide_lookup_error_or_skip_other_keys():
             )
         )
     assert first.unpinned == ["a", "b"]
+
+
+def test_prefetch_release_failure_warns_and_continues(caplog):
+    manager = _manager(True, object())
+    failed = MagicMock(is_pinned=False)
+    failed.ref_count_down.side_effect = RuntimeError("release failed")
+    good = MagicMock(is_pinned=False)
+    with caplog.at_level(logging.WARNING, logger="lmcache"):
+        manager._release_prefetch_result([[("failed-key", failed), ("good-key", good)]])
+    assert "Failed to release prefetched memory for key failed-key" in caplog.text
+    assert "release failed" in caplog.text
+    good.ref_count_down.assert_called_once_with()

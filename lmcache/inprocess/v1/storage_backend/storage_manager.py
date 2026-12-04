@@ -1930,7 +1930,11 @@ class StorageManager:
                     release_prefetch_pin(prefetch_entry_owner(future, entry), mem_obj)
                     mem_obj.ref_count_down()
                 except Exception:
-                    logger.debug("Failed to release prefetched memory", exc_info=True)
+                    logger.warning(
+                        "Failed to release prefetched memory for key %s",
+                        key,
+                        exc_info=True,
+                    )
 
     def set_hot_cache(self, enabled: bool) -> None:
         """
