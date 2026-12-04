@@ -539,6 +539,42 @@ def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
         loop.close()
 
 
+def test_disk_worker_retries_partial_shutdown(monkeypatch) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    original_shutdown = worker.executor.shutdown
+    calls = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("injected executor shutdown failure")
+        return original_shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(worker.executor, "shutdown", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="executor shutdown failure"):
+            worker.close()
+        assert worker._write_shutdown
+        assert not worker._executor_shutdown and not worker._closed
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.submit_put(lambda: None)
+        worker.close()
+        assert worker._closed and worker._executor_shutdown
+        assert calls == 2
+        worker.close()
+        assert calls == 2
+    finally:
+        if not worker._closed:
+            worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
 def test_close_failure_can_be_retried() -> None:
     backend = _create_backend(current_cache_size=0, max_cache_size=100, entries={})
     backend._read_thread_pool = MagicMock()

@@ -63,7 +63,12 @@ class LocalDiskWorker:
             thread_name_prefix="disk-put",
         )
         self.loop = loop
+        self._close_condition = threading.Condition()
+        self._close_started = False
+        self._closing = False
         self._closed = False
+        self._write_shutdown = False
+        self._executor_shutdown = False
 
     async def submit_task(
         self,
@@ -101,9 +106,10 @@ class LocalDiskWorker:
         :param kwargs: Keyword arguments for ``fn``.
         :raises RuntimeError: The worker has already been closed.
         """
-        if self._closed:
-            raise RuntimeError("LocalDiskWorker is closed")
-        future = self._write_pool.submit(fn, *args, **kwargs)
+        with self._close_condition:
+            if self._close_started:
+                raise RuntimeError("LocalDiskWorker is closed")
+            future = self._write_pool.submit(fn, *args, **kwargs)
         future.add_done_callback(self._log_write_future)
 
     @staticmethod
@@ -145,12 +151,29 @@ class LocalDiskWorker:
             return key in self.put_tasks
 
     def close(self):
-        # Gracefully shut down the executor
-        if self._closed:
-            return
-        self._closed = True
-        self._write_pool.shutdown(wait=True)
-        self.executor.shutdown(wait=True)
+        with self._close_condition:
+            while self._closing:
+                self._close_condition.wait()
+            if self._closed:
+                return
+            self._close_started = True
+            self._closing = True
+        try:
+            if not self._write_shutdown:
+                self._write_pool.shutdown(wait=True)
+                self._write_shutdown = True
+            if not self._executor_shutdown:
+                self.executor.shutdown(wait=True)
+                self._executor_shutdown = True
+        except BaseException:
+            with self._close_condition:
+                self._closing = False
+                self._close_condition.notify_all()
+            raise
+        with self._close_condition:
+            self._closed = True
+            self._closing = False
+            self._close_condition.notify_all()
 
 
 class LocalDiskBackend(StorageBackendInterface):

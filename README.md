@@ -21,9 +21,10 @@ temporary directory using buffered I/O and stand-in memory objects.
 Backend close blocks new puts, waits for put submissions and disk workers, then
 closes the notification sender. Controlled concurrency tests cover simultaneous
 close, submission, and callback reentry. Once shutdown starts, failed close
-attempts remain closed to new puts and can be retried; read shutdown races remain
-unverified.
-The latest WSL disk and storage-manager regression passed 63 tests with RuntimeWarning treated as
+attempts remain closed to new puts and can be retried. Worker shutdown tracks
+completed stages when the asynchronous executor fails before shutdown; read
+shutdown races remain unverified.
+The latest WSL disk and storage-manager regression passed 64 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from
