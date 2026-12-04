@@ -2,6 +2,16 @@
 
 ## Local PR #35 integration status
 
+### Upstream PR #26 comparison
+
+The upstream one-release PR remains open and overlaps this branch. Its five
+own tests passed in an isolated local checkout, but additional controlled
+tests reproduced an ownership leak on GPU-copy exceptions and removal of a
+separate request's pin. The integration copy already tracks CPU pin ownership
+but also reproduces the copy-exception leak. Details and test limitations are
+recorded in [the comparison](docs/pr26-prefetch-comparison.md); actual GPU
+error synchronization remains unverified and unresolved.
+
 ### Concurrent disk usage accounting
 
 Disk writes now update usage and its monitor under the same lock used by
