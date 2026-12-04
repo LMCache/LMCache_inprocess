@@ -95,6 +95,19 @@ def _locked_tier_state(method):
     return wrapped
 
 
+def _tracked_prefetch_query(method):
+    @functools.wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        reserved = self.begin_prefetch_query() is True
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            if reserved:
+                self.finish_prefetch_query()
+
+    return wrapped
+
+
 # Helper function to get the class name of the backend
 def get_backend_cname(backend: StorageBackendInterface) -> str:
     return backend.__class__.__name__
@@ -301,6 +314,9 @@ class StorageManager:
         self.manager_lock = threading.Lock()
         self._close_lock = threading.RLock()
         self._closed_backends = {}
+        self._prefetch_lifecycle_lock = threading.Lock()
+        self._prefetch_inflight = 0
+        self._prefetch_closing = False
         self.lmcache_worker = lmcache_worker
 
         # Use the unified create path so that init and
@@ -982,6 +998,7 @@ class StorageManager:
         task.add_done_callback(release_if_unstarted)
         return task
 
+    @_tracked_prefetch_query
     async def async_lookup_and_prefetch(
         self,
         lookup_id: str,
@@ -2581,6 +2598,31 @@ class StorageManager:
         for backend in self.storage_backends.values():
             backend.cancel_request(req_id)
 
+    def begin_prefetch_query(self) -> Optional[bool]:
+        lock = getattr(self, "_prefetch_lifecycle_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            if self._prefetch_closing:
+                raise RuntimeError("StorageManager is closing")
+            self._prefetch_inflight += 1
+            return True
+
+    def finish_prefetch_query(self) -> None:
+        with self._prefetch_lifecycle_lock:
+            if self._prefetch_inflight <= 0:
+                raise RuntimeError("Unbalanced prefetch query lifecycle")
+            self._prefetch_inflight -= 1
+
+    def _begin_prefetch_shutdown(self) -> None:
+        lock = getattr(self, "_prefetch_lifecycle_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._prefetch_closing = True
+            if self._prefetch_inflight:
+                raise RuntimeError("Cannot close while prefetch queries are active")
+
     def close(self):
         # Production instances create the lock in __init__; the fallback is
         # for lightweight test instances created with __new__.
@@ -2592,6 +2634,7 @@ class StorageManager:
 
     def _close_locked(self) -> None:
         logger.info("Closing StorageManager...")
+        self._begin_prefetch_shutdown()
         if not self.retry_prefetch_releases():
             raise RuntimeError("Cannot close with failed prefetch releases")
         closed = getattr(self, "_closed_backends", None)

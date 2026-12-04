@@ -1586,7 +1586,11 @@ class LMCacheEngine:
             extra["legacy_reservation"] = legacy_reservation
         coro = None
         tier_registered = False
+        prefetch_reserved = False
         try:
+            begin_prefetch = getattr(self.storage_manager, "begin_prefetch_query", None)
+            if callable(begin_prefetch):
+                prefetch_reserved = begin_prefetch() is True
             started = getattr(self.storage_manager, "note_tier_lookup_started", None)
             if callable(started):
                 tier_registered = started(lookup_id, int(epoch)) is True
@@ -1615,6 +1619,8 @@ class LMCacheEngine:
                     logger.warning(
                         "Failed to roll back tier lookup registration", exc_info=True
                     )
+            if prefetch_reserved:
+                self.storage_manager.finish_prefetch_query()
             if token is not None:
                 leases.finish_lookup(lookup_id, int(epoch), token)
             if legacy_reservation is not None:
@@ -1622,6 +1628,10 @@ class LMCacheEngine:
                     EventType.LOADING, lookup_id, legacy_reservation
                 )
             raise
+        if prefetch_reserved:
+            scheduled.add_done_callback(
+                lambda _: self.storage_manager.finish_prefetch_query()
+            )
         if legacy_reservation is not None:
             scheduled.add_done_callback(
                 lambda _: self.event_manager.finish_lookup(

@@ -203,3 +203,88 @@ def test_concurrent_close_does_not_repeat_backend_close():
         thread.join(3)
         assert not thread.is_alive()
     backend.close.assert_called_once_with()
+
+
+def test_close_does_not_close_backend_during_active_lookup():
+    import asyncio
+
+    class Backend:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.resume = threading.Event()
+            self.close = MagicMock()
+
+        async def batched_async_contains(self, *_args):
+            self.entered.set()
+            await asyncio.to_thread(self.resume.wait)
+            return 0
+
+    backend = Backend()
+    manager = _manager(True, backend)
+    manager._prefetch_lifecycle_lock = threading.Lock()
+    manager._prefetch_inflight = 0
+    manager._prefetch_closing = False
+    manager.storage_backends = {"backend": backend}
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    errors = []
+
+    def query():
+        try:
+            asyncio.run(
+                manager.async_lookup_and_prefetch("r", ["key"], [0, 4], epoch=1)
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=query)
+    thread.start()
+    try:
+        assert backend.entered.wait(3)
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            manager.close()
+        backend.close.assert_not_called()
+        with pytest.raises(RuntimeError, match="closing"):
+            manager.begin_prefetch_query()
+        backend.resume.set()
+        thread.join(3)
+        assert not thread.is_alive() and not errors
+        manager.close()
+        backend.close.assert_called_once_with()
+    finally:
+        backend.resume.set()
+        thread.join(3)
+
+
+def test_engine_tracks_query_before_coroutine_starts(monkeypatch):
+    import asyncio
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+    from lmcache.inprocess.v1.event_manager import EventManager
+
+    manager = _manager(False, _Backend(0))
+    manager._prefetch_lifecycle_lock = threading.Lock()
+    manager._prefetch_inflight = 0
+    manager._prefetch_closing = False
+    manager.storage_backends = {}
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.event_manager = EventManager()
+    engine.token_database = SimpleNamespace(process_tokens=lambda **kwargs: [])
+    engine.retrieve_locations = None
+    engine.use_layerwise = False
+    scheduled = Future()
+
+    def fake_schedule(coro, _loop):
+        coro.close()
+        return scheduled
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", fake_schedule)
+    engine.async_lookup_and_prefetch("r", hashes=[], offsets=[])
+    with pytest.raises(RuntimeError, match="prefetch queries are active"):
+        manager.close()
+    scheduled.set_result(None)
+    manager.close()
