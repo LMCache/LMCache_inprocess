@@ -8,7 +8,7 @@ for all LMCache configuration systems to avoid code duplication.
 
 # Standard
 from dataclasses import make_dataclass
-from typing import Any, Callable, Dict, Optional, Protocol, Union
+from typing import Any, Callable, Dict, Optional, Protocol, Union, get_args
 import ast
 import json
 import os
@@ -44,6 +44,50 @@ def _apply_env_converter_safely(config_definitions, name, value):
             # Return None if conversion fails
             return None
     return value
+
+
+def _convert_loaded_value(
+    config_definitions: Dict[str, Any], name: str, value: Any, source: str
+) -> tuple[Any, bool]:
+    """Convert a value read by a config loader (env, file or dict).
+
+    Args:
+        config_definitions: Mapping of field names to their definitions.
+        name: The configuration field name.
+        value: The raw value given by the user.
+        source: Where the value came from, used in messages.
+
+    Returns:
+        A ``(value, is_user_value)`` tuple. A null value for a field whose
+        type does not allow None (and whose default is not None) is treated
+        as unset: the converted default is returned with ``False`` so the
+        caller does not record the key as user-set.
+
+    Raises:
+        ValueError: If the value cannot be converted. The message names the
+            key, the raw value and the source.
+    """
+    config = config_definitions[name]
+    if value is None:
+        if config["default"] is not None and type(None) not in get_args(config["type"]):
+            logger.warning(
+                "Config %s from %s is null but the field is not nullable; "
+                "treating it as unset (default %r)",
+                name,
+                source,
+                config["default"],
+            )
+            default = _apply_env_converter_safely(
+                config_definitions, name, config["default"]
+            )
+            return default, False
+        return None, True
+    try:
+        return config["env_converter"](value), True
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid value for config {name}={value!r} from {source}: {e}"
+        ) from e
 
 
 # Common configuration parsing utilities
@@ -285,25 +329,12 @@ def create_config_class(
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in resolved_config:
-                try:
-                    raw_value = resolved_config[name]
-                    value = _parse_quoted_string(raw_value)
-                    # Apply env_converter safely
-                    config_values[name] = _apply_env_converter_safely(
-                        config_definitions, name, value
-                    )
+                value = _parse_quoted_string(resolved_config[name])
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions, name, value, "environment variables"
+                )
+                if is_user_value:
                     user_set_keys.add(name)  # Mark as user-set
-                except (ValueError, json.JSONDecodeError) as e:
-                    raw_value_for_log = resolved_config.get(name, "unknown value")
-                    log_message = (
-                        f"Failed to parse {get_env_name(name)}"
-                        f"={raw_value_for_log!r}: {e}"
-                    )
-                    logger.warning(log_message)
-                    # Use default value with conversion
-                    config_values[name] = _apply_env_converter_safely(
-                        config_definitions, name, config["default"]
-                    )
             else:
                 # Use default value with conversion
                 config_values[name] = _apply_env_converter_safely(
@@ -333,14 +364,18 @@ def create_config_class(
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in resolved_config:
-                value = resolved_config[name]
-                user_set_keys.add(name)  # Mark as user-set
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions,
+                    name,
+                    resolved_config[name],
+                    f"file: {file_path}",
+                )
+                if is_user_value:
+                    user_set_keys.add(name)  # Mark as user-set
             else:
-                value = config["default"]
-            # Apply env_converter safely regardless of whether value is None or not
-            config_values[name] = _apply_env_converter_safely(
-                config_definitions, name, value
-            )
+                config_values[name] = _apply_env_converter_safely(
+                    config_definitions, name, config["default"]
+                )
 
         instance = cls(**config_values)
         # Store user-set keys in the instance
@@ -428,13 +463,16 @@ def create_config_class(
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in resolved_config:
-                value = resolved_config[name]
-                user_set_keys.add(name)  # Mark as user-set
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions, name, resolved_config[name], "dictionary input"
+                )
+                if is_user_value:
+                    user_set_keys.add(name)  # Mark as user-set
             else:
                 value = config["default"]
-            if value is not None:
-                value = config["env_converter"](value)
-            config_values[name] = value
+                if value is not None:
+                    value = config["env_converter"](value)
+                config_values[name] = value
         instance = cls(**config_values)
         # Store user-set keys in the instance
         object.__setattr__(instance, "_user_set_keys", user_set_keys)
