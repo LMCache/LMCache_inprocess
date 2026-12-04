@@ -38,6 +38,7 @@ from lmcache.inprocess.v1.event_manager import (
     EventStatus,
     EventType,
     PrefetchEntry,
+    PrefetchReleaseQueue,
     prefetch_entry_owner,
     release_prefetch_pin,
 )
@@ -319,6 +320,7 @@ class StorageManager:
         self.worker_id = metadata.worker_id
 
         self.event_manager = event_manager
+        self._prefetch_release_queue = PrefetchReleaseQueue()
 
         self.async_lookup_server: Optional["LMCacheAsyncLookupServer"] = (
             async_lookup_server
@@ -1946,18 +1948,26 @@ class StorageManager:
     def _release_prefetch_result(
         self, res: Any, future: Optional[asyncio.Future] = None
     ) -> None:
-        for tier in res:
-            for entry in tier:
-                key, mem_obj = entry
-                try:
-                    release_prefetch_pin(prefetch_entry_owner(future, entry), mem_obj)
-                    mem_obj.ref_count_down()
-                except Exception:
-                    logger.warning(
-                        "Failed to release prefetched memory for key %s",
-                        key,
-                        exc_info=True,
-                    )
+        self.release_prefetch_result(res, future)
+
+    def release_prefetch_result(
+        self, res: Any, future: Optional[asyncio.Future] = None
+    ) -> None:
+        """Release completed prefetches, retaining failed ownership for retry."""
+        entries = [
+            (entry[0], entry[1], prefetch_entry_owner(future, entry))
+            for tier in res
+            for entry in tier
+        ]
+        queue = getattr(self, "_prefetch_release_queue", None)
+        if queue is None:
+            # Supports test managers created without __init__.
+            queue = self._prefetch_release_queue = PrefetchReleaseQueue()
+        queue.add(entries)
+
+    def retry_prefetch_releases(self) -> bool:
+        queue = getattr(self, "_prefetch_release_queue", None)
+        return True if queue is None else queue.retry()
 
     def set_hot_cache(self, enabled: bool) -> None:
         """
@@ -2567,6 +2577,8 @@ class StorageManager:
 
     def close(self):
         logger.info("Closing StorageManager...")
+        if not self.retry_prefetch_releases():
+            raise RuntimeError("Cannot close with failed prefetch releases")
 
         # Close all backends
         for name, backend in self.storage_backends.items():

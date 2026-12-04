@@ -1796,14 +1796,21 @@ class LMCacheEngine:
             # Flatten nested lists (each backend returns a list of chunks)
             memory_objs_flat = [mm for m in memory_objs for mm in m]
 
-            # Release each memory object
-            for key, memory_obj in memory_objs_flat:
-                try:
-                    logger.debug("Releasing memory object for lookup_id=%s", lookup_id)
-                    release_prefetch_pin(prefetch_pin_owner(future, key), memory_obj)
-                    memory_obj.ref_count_down()
-                except Exception as e:
-                    logger.error("Error releasing memory object: %s", e)
+            # Use the storage release queue so failures retain their ownership.
+            release = getattr(
+                getattr(self, "storage_manager", None), "release_prefetch_result", None
+            )
+            if callable(release):
+                release(memory_objs, future)
+            else:
+                for key, memory_obj in memory_objs_flat:
+                    try:
+                        release_prefetch_pin(
+                            prefetch_pin_owner(future, key), memory_obj
+                        )
+                        memory_obj.ref_count_down()
+                    except Exception as e:
+                        logger.error("Error releasing memory object: %s", e)
             self._drain_after_host_return()
         except Exception as e:
             logger.error(
@@ -2083,6 +2090,10 @@ class LMCacheEngine:
                 ]
                 epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
                 leases.retire_detached(lookup_id, epoch, entries)
+
+        retry_prefetch = getattr(self.storage_manager, "retry_prefetch_releases", None)
+        if callable(retry_prefetch) and retry_prefetch() is False:
+            raise RuntimeError("Cannot close with failed prefetch releases")
 
         if self.hidden_state_store is not None:
             try:

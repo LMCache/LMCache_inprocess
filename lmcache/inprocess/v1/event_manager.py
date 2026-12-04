@@ -6,6 +6,10 @@ from typing import Optional
 import asyncio
 import threading
 
+from lmcache.v1.common.logging import init_logger
+
+logger = init_logger(__name__)
+
 # Attribute stamped on a LOADING future. Cleanup releases the buffers only
 # when this is absent or equal to the cleanup epoch.
 LOADING_EPOCH_ATTR = "lmcache_epoch"
@@ -42,6 +46,57 @@ def release_prefetch_pin(owner, memory_obj) -> None:
         release()
     elif owner and memory_obj.is_pinned:
         memory_obj.unpin()
+
+
+class PrefetchReleaseQueue:
+    """Retain failed pin/reference releases until a later retry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._pending = []
+
+    def add(self, entries) -> None:
+        with self._lock:
+            self._pending.extend(
+                [key, obj, owner, True, True] for key, obj, owner in entries
+            )
+            self._retry_locked()
+
+    def retry(self) -> bool:
+        with self._lock:
+            return self._retry_locked()
+
+    def _retry_locked(self) -> bool:
+        remaining = []
+        for item in self._pending:
+            key, obj, owner, owns_pin, owns_ref = item
+            if owns_pin:
+                try:
+                    release_prefetch_pin(owner, obj)
+                    item[3] = False
+                except Exception:
+                    logger.warning(
+                        "Failed to release prefetch pin for key %s", key, exc_info=True
+                    )
+                    remaining.append(item)
+                    continue
+            if owns_ref:
+                try:
+                    obj.ref_count_down()
+                    item[4] = False
+                except Exception:
+                    logger.warning(
+                        "Failed to release prefetch reference for key %s",
+                        key,
+                        exc_info=True,
+                    )
+                    remaining.append(item)
+        self._pending = remaining
+        return not remaining
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
 
 
 class EventType(Enum):
