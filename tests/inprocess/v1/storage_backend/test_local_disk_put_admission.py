@@ -416,6 +416,55 @@ def test_thread_pool_puts_write_real_files(tmp_path) -> None:
     assert backend.usage == 4 * 4096
 
 
+def test_direct_disk_put_stages_and_publishes_real_file(tmp_path) -> None:
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT is unavailable")
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.os_disk_bs = os.statvfs(tmp_path).f_bsize
+    backend.use_odirect = True
+    size = backend.os_disk_bs
+    backend.max_cache_size = size
+    data = bytes((index % 251 for index in range(size)))
+    mapping = mmap.mmap(-1, size)
+    view = memoryview(mapping)
+    view[:] = data
+    obj = _save_memory_obj(size)
+    obj.byte_array = view
+    key = _create_key(512)
+    callback = threading.Event()
+    probe = tmp_path / "direct-probe"
+    try:
+        try:
+            backend.write_file(view, str(probe))
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                pytest.skip(f"O_DIRECT unavailable on test filesystem: {exc}")
+            raise
+        probe.unlink()
+        backend.submit_put_task(key, obj, on_complete_callback=lambda _: callback.set())
+        assert callback.wait(5)
+        _wait_until(lambda: not worker.put_tasks)
+        final = Path(backend._key_to_path(key))
+        assert final.read_bytes() == data
+        assert list(tmp_path.iterdir()) == [final]
+        assert backend.contains(key)
+        assert backend.current_cache_size == size and backend.usage == size
+        obj.ref_count_up.assert_called_once()
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+        view.release()
+        mapping.close()
+
+
 @pytest.mark.parametrize("raise_write", [False, True])
 def test_direct_disk_short_write_closes_descriptor(tmp_path, monkeypatch, raise_write):
     backend = object.__new__(LocalDiskBackend)
