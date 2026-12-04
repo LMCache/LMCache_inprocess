@@ -721,6 +721,10 @@ class StorageManager:
             # TODO(Jiayi): need to make async loading and layerwise compatible
             coro = backend.batched_get_non_blocking("fake_lookup_id", keys_multi_chunk)
             task = asyncio.run_coroutine_threadsafe(coro, self.loop)
+            # CPU and remote GETs transfer references, not lookup pins.
+            task.lmcache_pin_owner = not isinstance(
+                backend, (LocalCPUBackend, RemoteBackend)
+            )
             yield task
 
     def prefetch_single_done_callback(

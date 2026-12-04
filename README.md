@@ -182,7 +182,10 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   are retained for retry without affecting independently held pins; disk lookup
   pin rollbacks and failed disk prefetch buffer releases use the same retry
   mechanism, including preparation failures and cancelled reads. Empty layerwise
-  lookups return an empty mask without starting a device transfer. Remote prefetch
+  lookups return an empty mask without starting a device transfer. Layerwise
+  reads retain references through device synchronization and preserve pins
+  owned by other requests; abandoned reads hand their results to cleanup.
+  Remote prefetch
   cleanup preserves pins owned by other holders. Redis prefetch returns a
   contiguous prefix and retries release of discarded buffers. A backend
   that fails to close remains registered for retry instead of being replaced.

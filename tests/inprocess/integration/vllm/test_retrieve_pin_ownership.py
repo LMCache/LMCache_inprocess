@@ -4980,3 +4980,255 @@ def test_layerwise_empty_lookup_returns_mask_without_gpu_transfer(
     assert all(step is None for step in steps[:-1])
     assert steps[-1].tolist() == [False] * len(tokens)
     cache_case.connector.batched_to_gpu.assert_not_called()
+
+
+@pytest.mark.parametrize("owns_pin", [False, True])
+@pytest.mark.parametrize("failure", ["none", "release"])
+def test_layerwise_retains_ownership_until_device_sync(
+    cache_case, monkeypatch, owns_pin, failure
+):
+    # Standard
+    from concurrent.futures import Future
+
+    engine = cache_case.engine
+    engine.num_layers = 2
+    monkeypatch.setattr(
+        engine.storage_manager, "contains", MagicMock(return_value="test")
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    objects = [create_test_memory_obj() for _ in range(2)]
+    for obj in objects:
+        obj.pin()  # Independent holder.
+        obj.ref_count_up()  # Layer GET reference.
+        if owns_pin:
+            obj.pin()  # Disk staging pin.
+    original_down = type(objects[0]).ref_count_down
+    failing = {"value": failure == "release"}
+
+    def down(obj):
+        if obj is objects[0] and failing["value"]:
+            raise RuntimeError("injected reference failure")
+        return original_down(obj)
+
+    monkeypatch.setattr(type(objects[0]), "ref_count_down", down)
+
+    def layerwise(_keys, location=None):
+        for obj in objects:
+            future = Future()
+            future.lmcache_pin_owner = owns_pin
+            future.set_result([obj])
+            yield future
+
+    def consumer(*_args, **_kwargs):
+        for _ in objects:
+            yield
+        yield
+        assert [obj.get_ref_count() for obj in objects] == [2, 2]
+        assert [obj.metadata.pin_count for obj in objects] == [1 + int(owns_pin)] * 2
+        yield
+
+    monkeypatch.setattr(engine.storage_manager, "layerwise_batched_get", layerwise)
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        steps = list(engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A"))
+        assert steps[-1].all()
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert [obj.get_ref_count() for obj in objects] == [
+            1 + int(failure == "release"),
+            1,
+        ]
+        failing["value"] = False
+        assert engine._fallback_release_queue.retry()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1]
+    finally:
+        failing["value"] = False
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("owns_pin", [False, True])
+def test_layerwise_closed_generator_reclaims_pending_result(
+    cache_case, monkeypatch, owns_pin
+):
+    # Standard
+    from concurrent.futures import Future
+
+    engine = cache_case.engine
+    engine.num_layers = 1
+    monkeypatch.setattr(
+        engine.storage_manager, "contains", MagicMock(return_value="test")
+    )
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    future = Future()
+    future.lmcache_pin_owner = owns_pin
+    monkeypatch.setattr(
+        engine.storage_manager,
+        "layerwise_batched_get",
+        lambda *_args, **_kwargs: iter([future]),
+    )
+    cache_case.connector.batched_to_gpu.side_effect = lambda *_args, **_kwargs: iter(
+        [None]
+    )
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    if owns_pin:
+        obj.pin()
+    try:
+        generator = engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A")
+        assert next(generator) is None
+        generator.close()
+        future.set_result([obj])
+        assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 1
+    finally:
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_layerwise_failed_sync_quarantines_until_safe(cache_case, monkeypatch):
+    # Standard
+    from concurrent.futures import Future
+
+    engine = cache_case.engine
+    engine.num_layers = 1
+    monkeypatch.setattr(
+        engine.storage_manager, "contains", MagicMock(return_value="test")
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_capture_failed_transfer_devices", lambda: ())
+    safe = {"value": False}
+
+    def synchronize(_devices):
+        if not safe["value"]:
+            raise RuntimeError("device still busy")
+
+    monkeypatch.setattr(engine, "_synchronize_failed_transfer", synchronize)
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    future = Future()
+    future.lmcache_pin_owner = False
+    future.set_result([obj])
+    monkeypatch.setattr(
+        engine.storage_manager,
+        "layerwise_batched_get",
+        lambda *_args, **_kwargs: iter([future]),
+    )
+
+    def consumer(*_args, **_kwargs):
+        yield
+        yield
+        raise RuntimeError("device synchronization failed")
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        with pytest.raises(RuntimeError, match="device synchronization failed"):
+            list(engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A"))
+        assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 1
+        assert len(engine._failed_transfers) == 1
+        safe["value"] = True
+        assert engine._reclaim_failed_transfers()
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+        assert not engine._failed_transfers
+    finally:
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_layerwise_pending_read_blocks_storage_shutdown(cache_case, monkeypatch):
+    # Standard
+    from concurrent.futures import Future
+
+    engine = cache_case.engine
+    manager = engine.storage_manager
+    manager._prefetch_lifecycle_lock = threading.Lock()
+    manager._prefetch_inflight = 0
+    manager._prefetch_closing = False
+    engine.num_layers = 1
+    monkeypatch.setattr(manager, "contains", MagicMock(return_value="test"))
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    future = Future()
+    future.lmcache_pin_owner = False
+    monkeypatch.setattr(
+        manager, "layerwise_batched_get", lambda *_args, **_kwargs: iter([future])
+    )
+    cache_case.connector.batched_to_gpu.side_effect = lambda *_args, **_kwargs: iter(
+        [None]
+    )
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    try:
+        generator = engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A")
+        assert next(generator) is None
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            manager.begin_prefetch_shutdown()
+        generator.close()
+        assert manager._prefetch_inflight == 1
+        future.set_result([obj])
+        assert manager._prefetch_inflight == 0
+        manager.begin_prefetch_shutdown()
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+    finally:
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+@pytest.mark.parametrize(
+    "backend_name,expected", [("cpu", False), ("remote", False), ("disk", True)]
+)
+def test_layerwise_manager_marks_backend_pin_ownership(
+    cache_case, monkeypatch, backend_name, expected
+):
+    # Standard
+    from concurrent.futures import Future
+
+    # First Party
+    from lmcache.inprocess.v1.storage_backend.remote_backend import RemoteBackend
+
+    manager = cache_case.engine.storage_manager
+    backends = {
+        "cpu": cache_case.backend,
+        "remote": RemoteBackend.__new__(RemoteBackend),
+        "disk": LocalDiskBackend.__new__(LocalDiskBackend),
+    }
+    backend = backends[backend_name]
+    monkeypatch.setattr(
+        backend, "batched_get_non_blocking", MagicMock(return_value=asyncio.sleep(0))
+    )
+    monkeypatch.setattr(manager, "loop", object(), raising=False)
+    manager.storage_backends["test"] = backend
+
+    def schedule(coro, _loop):
+        coro.close()
+        return Future()
+
+    monkeypatch.setattr(
+        storage_manager_module.asyncio, "run_coroutine_threadsafe", schedule
+    )
+    try:
+        future = next(
+            manager.layerwise_batched_get([[cache_case.keys[0]]], location="test")
+        )
+        assert future.lmcache_pin_owner is expected
+    finally:
+        manager.storage_backends.pop("test")

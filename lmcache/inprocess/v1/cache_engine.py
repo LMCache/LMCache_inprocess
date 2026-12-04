@@ -1168,6 +1168,31 @@ class LMCacheEngine:
             )
         return ret_mask
 
+    def _release_pending_layerwise(self, future) -> None:
+        """Reclaim a layer GET whose generator ended before consuming it."""
+        storage = self.storage_manager
+        retain = getattr(storage, "retain_prefetch_continuation", None)
+        retained = callable(retain) and retain() is True
+
+        def release(done):
+            try:
+                try:
+                    objects = done.result()
+                except BaseException:
+                    return
+                owner = getattr(done, "lmcache_pin_owner", True)
+                self._fallback_queue().add((None, obj, owner) for obj in objects)
+            finally:
+                if retained:
+                    storage.finish_prefetch_query()
+
+        try:
+            future.add_done_callback(release)
+        except BaseException:
+            if retained:
+                storage.finish_prefetch_query()
+            raise
+
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
     def retrieve_layer(
@@ -1261,47 +1286,76 @@ class LMCacheEngine:
             ret_mask[start:end] = True
 
         if keys:
-            # Transpose the keys into layer major format
-            keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
-
-            get_generator = self.storage_manager.layerwise_batched_get(
-                keys_layer_major,
-                location=location,
-            )
-
-            assert_layerwise_gpu_connector(self.gpu_connector)
-
-            mem_obj_consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
-            next(mem_obj_consumer)
-
-            to_count_down = []
-            for layer_id in range(self.num_layers):
-                task = next(get_generator)
-
-                assert task is not None
-
+            begin = getattr(self.storage_manager, "begin_prefetch_query", None)
+            retained = callable(begin) and begin() is True
+            owned = []
+            pending_task = None
+            completed = False
+            try:
+                keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
+                get_generator = self.storage_manager.layerwise_batched_get(
+                    keys_layer_major, location=location
+                )
+                assert_layerwise_gpu_connector(self.gpu_connector)
+                mem_obj_consumer = self.gpu_connector.batched_to_gpu(
+                    starts, ends, **kwargs
+                )
+                next(mem_obj_consumer)
+                for layer_id in range(self.num_layers):
+                    pending_task = next(get_generator)
+                    assert pending_task is not None
+                    yield None
+                    mem_objs_layer = pending_task.result()
+                    owner = getattr(pending_task, "lmcache_pin_owner", True)
+                    pending_task = None
+                    layer_keys = keys_layer_major[layer_id]
+                    owned.extend(
+                        (
+                            layer_keys[index] if index < len(layer_keys) else None,
+                            obj,
+                            owner,
+                        )
+                        for index, obj in enumerate(mem_objs_layer)
+                    )
+                    if len(mem_objs_layer) != len(layer_keys):
+                        raise RuntimeError(
+                            "Layerwise read returned an unexpected count"
+                        )
+                    mem_obj_consumer.send(mem_objs_layer)
                 yield None
-
-                mem_objs_layer = task.result()
-                mem_obj_consumer.send(mem_objs_layer)
-                to_count_down.extend(mem_objs_layer)
-
-            for mem_obj in to_count_down:
-                mem_obj.ref_count_down()
+                # The device connector establishes its synchronization point here.
+                next(mem_obj_consumer)
+                released, owned = owned, []
+                self._fallback_queue().add(released)
+                completed = True
+            finally:
+                try:
+                    try:
+                        if pending_task is not None:
+                            self._release_pending_layerwise(pending_task)
+                    finally:
+                        if owned and not completed:
+                            chunks = [(key, obj, 0, 0) for key, obj, _owner in owned]
+                            owners = {key: owner for key, _obj, owner in owned}
+                            with self._failed_transfer_lock:
+                                self._failed_transfers.append(
+                                    (
+                                        chunks,
+                                        owners,
+                                        False,
+                                        [],
+                                        self._capture_failed_transfer_devices(),
+                                    )
+                                )
+                            self._reclaim_failed_transfers()
+                finally:
+                    if retained:
+                        self.storage_manager.finish_prefetch_query()
         else:
-            # If no cache are found, we still need to yield to avoid
-            # `StopIteration`
-            for layer_id in range(self.num_layers):
+            # Match the generator protocol even when no cache blocks are found.
+            for _ in range(self.num_layers):
                 yield None
-
-        yield None
-
-        if keys:
-            # Synchronize the last layer before unpinning disk staging objects.
-            next(mem_obj_consumer)
-            for mem_obj in to_count_down:
-                if mem_obj.is_pinned:
-                    mem_obj.unpin()
+            yield None
 
         self._drain_after_host_return()
 
