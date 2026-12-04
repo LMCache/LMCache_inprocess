@@ -112,3 +112,23 @@ def test_cancel_before_disk_get_starts_releases_lease():
         asyncio.run(run())
     finally:
         meta.unpin()
+
+
+def test_disk_async_leases_do_not_accumulate_sync_lookup_keys():
+    key, meta, marker = _key(400), _meta("path"), _key(401)
+    meta.pin()
+    disk = _backend({key: meta}, [])
+    disk.keys_in_request = [marker]
+
+    async def run():
+        for _ in range(100):
+            count, leases = await disk.batched_async_contains_with_pin_lease("r", [key])
+            assert count == 1
+            disk.release_lookup_pin_lease(leases)
+        assert disk.keys_in_request == [marker]
+        assert meta.pin_count == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        meta.unpin()

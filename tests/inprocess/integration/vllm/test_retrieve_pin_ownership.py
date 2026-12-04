@@ -3615,3 +3615,24 @@ def test_host_return_notifies_storage_after_deferred_removal():
     ]
     engine.storage_manager = None
     engine._drain_after_host_return()
+
+
+def test_cpu_async_leases_do_not_accumulate_sync_lookup_keys(cache_case):
+    backend = cache_case.backend
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    marker = cache_case.keys[1]
+    backend.keys_in_request = [marker]
+    original_pins = obj.metadata.pin_count
+
+    async def run():
+        for _ in range(100):
+            count, leases = await backend.batched_async_contains_with_pin_lease(
+                "r", [key]
+            )
+            assert count == 1
+            backend.release_lookup_pin_lease(leases)
+        assert backend.keys_in_request == [marker]
+        assert obj.metadata.pin_count == original_pins
+        assert not backend._lookup_pin_leases
+
+    asyncio.run(run())

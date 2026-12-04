@@ -126,7 +126,8 @@ asynchronous local CPU storage. Local disk is supported experimentally;
 layerwise, blending, PD, P2P, remote, NIXL and plugin storage are rejected.
 
 The scheduler integration uses connector hooks instead of a class-level scheduler
-patch. Host-memory return now uses a public storage-manager notification. Not yet verified: real vLLM/GPU and multi-process operation, all backend
+patch. Host-memory return now uses a public storage-manager notification. CPU
+and disk async lease lookups do not accumulate synchronous lookup keys. Not yet verified: real vLLM/GPU and multi-process operation, all backend
 and shutdown races, and crash recovery. One IPC test worker exited abnormally
 once; the cause remains unknown despite a subsequent passing run. The original
 PR has not yet been split into reviewable PRs. This candidate is not ready for

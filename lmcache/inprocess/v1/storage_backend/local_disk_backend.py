@@ -1065,7 +1065,6 @@ class LocalDiskBackend(StorageBackendInterface):
         del lookup_id
         leases: list[DiskLookupPinLease] = []
         with self.disk_lock:
-            initial_length = len(self.keys_in_request)
             try:
                 for key in keys:
                     meta = self.dict.get(key)
@@ -1073,9 +1072,7 @@ class LocalDiskBackend(StorageBackendInterface):
                         break
                     meta.pin()
                     leases.append(DiskLookupPinLease(meta))
-                    self.keys_in_request.append(key)
             except BaseException:
-                del self.keys_in_request[initial_length:]
                 for lease in leases:
                     lease.metadata.unpin()
                     lease.active = False

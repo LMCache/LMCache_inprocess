@@ -468,7 +468,6 @@ class LocalCPUBackend(AllocatorBackendInterface):
         del lookup_id
         leases: list[CpuLookupPinLease] = []
         with self.cpu_lock:
-            initial_length = len(self.keys_in_request)
             try:
                 for key in keys:
                     if key not in self.hot_cache:
@@ -478,9 +477,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                     lease = CpuLookupPinLease(self, memory_obj)
                     self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
                     leases.append(lease)
-                    self.keys_in_request.append(key)
             except BaseException:
-                del self.keys_in_request[initial_length:]
                 for lease in reversed(leases):
                     try:
                         self._finish_lookup_lease_locked(lease, release_pin=True)
