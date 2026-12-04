@@ -175,8 +175,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   tracking, cleanup acknowledgements and retry of failed resource releases.
   CPU-backed regression tests and local ZeroMQ IPC tests cover these paths;
   the latest release-retry regression passed 341 tests. Full pre-commit,
-  compilation and package checks passed locally. Cancellation reads its current
-  epoch only when needed and documents its return value. CPU pre-eviction tests
+  compilation and package checks passed locally. The installed wheel passed
+  the CI-pinned Python 3.12 smoke and focused CPU tests locally. Cancellation
+  reads its current epoch only when needed and documents its return value. CPU pre-eviction tests
   follow the corresponding source directory. Controlled P2P tests now cover
   the engine-to-storage-manager repeat-read path. Failed CPU lookup pin rollbacks
   are retained for retry without affecting independently held pins; disk lookup

@@ -72,3 +72,5 @@
 - 进一步按 CI 的上游固定提交 `d1823b1e575b35f379c0faa3ea1cfc2cd690578f` 分别构建并安装 CPU 扩展：Python 3.10.22 与 3.13.18 的安装后 smoke 各 6 项通过，两个命令入口帮助均通过；各有 170 条 OpenTelemetry 弃用警告。构建复用先前安装的依赖且禁用 GPU 扩展，不等同于 GitHub CI 全矩阵或 GPU 运行验证。
 
 - Python 3.12.3 使用上游固定源码 `d1823b1` 编译的 CPU 扩展及安装后的 in-process wheel，在独立环境且未注入 vLLM 替身的条件下，smoke 6 项、CI 指定 CPU 测试 137 项通过（4 项按标记排除）；controller / standalone 帮助命令通过。测试有 OpenTelemetry 弃用和 Prometheus 多进程标签警告；依赖由本地安装复用，未运行 GitHub CI 或 GPU 测试。
+
+- 2026-12-05 针对提交 `770aa7e` 重新构建并安装 wheel，在 `.git` 下的隔离运行目录按 CI Python 3.12 固定 LMCache 源码 `d1823b1` 执行：smoke 6 项通过，指定 CPU 测试 137 项通过、4 项按标记排除；两个命令入口的 `--help` 通过。依赖来自本地已准备环境，运行有 OpenTelemetry 弃用及 Prometheus 多进程标签警告，不代表 GitHub CI、GPU 或真实多机通过。
