@@ -142,6 +142,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         # Track lookup_ids that have been aborted for cleanup
         self.aborted_lookups: set[str] = set()
+        self._legacy_retiring: set[str] = set()
 
         self.running = True
 
@@ -178,6 +179,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._cleanup_finished_aborted_lookups()
 
         with self.lock:
+            if lookup_id in getattr(self, "_legacy_retiring", ()):
+                return None
             if (req_status := self.reqs_status.get(lookup_id, -1)) == -1:
                 self.reqs_status[lookup_id] = None
                 self.first_lookup_time[lookup_id] = time.time()
@@ -360,6 +363,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         with self.lock:
+            if lookup_id in getattr(self, "_legacy_retiring", ()):
+                return
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
             self._tier_parts = {
@@ -370,6 +375,31 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             if self.tier_admission is not None:
                 self.tier_admission.clear(lookup_id)
             self._tier_epoch.pop(lookup_id, None)
+
+    def retire_completed_legacy_lookup(self, lookup_id: str) -> bool:
+        """Retire a completed legacy lookup on the caller's socket thread."""
+        if self.tier_admission is not None:
+            return False
+        with self.lock:
+            if not hasattr(self, "_legacy_retiring"):
+                self._legacy_retiring = set()
+            result = self.reqs_status.get(lookup_id, -1)
+            if result is None or result == -1 or lookup_id in self._legacy_retiring:
+                return False
+            self._legacy_retiring.add(lookup_id)
+        try:
+            self._send_cleanup_message(lookup_id)
+        except Exception:
+            logger.warning("Failed to send completed legacy cleanup", exc_info=True)
+            with self.lock:
+                self._legacy_retiring.discard(lookup_id)
+            return False
+        with self.lock:
+            self.reqs_status.pop(lookup_id, None)
+            self.first_lookup_time.pop(lookup_id, None)
+            self.aborted_lookups.discard(lookup_id)
+            self._legacy_retiring.discard(lookup_id)
+        return True
 
     def retire_lookup(self, lookup_id: str) -> None:
         """Drop a lookup so another one can be offered. Does not mark a miss.
@@ -415,20 +445,16 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def _cleanup_finished_aborted_lookups(self) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""
-        # A lookup whose status is None is still loading.
-        # We wait for it to finish before cleanup.
-        finished_lookups = [
-            lookup_id
-            for lookup_id in self.aborted_lookups
-            if self.reqs_status.get(lookup_id) is not None
-        ]
-        if finished_lookups:
-            self.aborted_lookups.difference_update(finished_lookups)
-
-        # Tell the server to free the reserved memory buffers for each aborted lookup.
+        # Reserve each completed id through the same path as prefix bypass,
+        # so concurrent callers cannot send duplicate cleanups.
+        with self.lock:
+            finished_lookups = [
+                lookup_id
+                for lookup_id in self.aborted_lookups
+                if self.reqs_status.get(lookup_id) is not None
+            ]
         for lookup_id in finished_lookups:
-            self._send_cleanup_message(lookup_id)
-            self.clear_lookup_status(lookup_id)
+            self.retire_completed_legacy_lookup(lookup_id)
 
     def _send_cleanup_message(self, lookup_id: str, epoch: int = 0) -> None:
         """Send cleanup message to workers to release memory objects."""

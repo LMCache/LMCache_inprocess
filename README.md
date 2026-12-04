@@ -33,7 +33,10 @@ lookup; full vLLM scheduling and its performance impact remain unverified.
 Requests marked to skip prefix-cache reads do not start a lookup; an existing
 split lookup is retired if that flag changes while the request is pending.
 IPC tests cover retiring pending and ready lookups, including late responses;
-the worker engine is a stand-in that records cleanup calls.
+the worker engine is a stand-in that records cleanup calls. In legacy mode, a
+completed lookup switched to prefix bypass is retired on the calling thread,
+with retry after send failure and ID reuse blocked until the send completes.
+A still-pending legacy lookup switched to bypass remains unresolved.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 

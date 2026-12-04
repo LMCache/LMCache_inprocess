@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
+from unittest.mock import MagicMock
+import threading
 
 import pytest
 
@@ -8,6 +10,9 @@ from lmcache.inprocess.integration.vllm.lmcache_connector_v1 import (
 )
 from lmcache.inprocess.integration.vllm.vllm_v1_adapter import LMCacheConnectorV1Impl
 from lmcache.inprocess.v1.tier_pipeline import TierAdmission
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupClient,
+)
 
 
 class Client:
@@ -119,6 +124,73 @@ def test_skip_prefix_cache_in_legacy_mode():
     req.skip_reading_prefix_cache = True
     assert impl.get_num_new_matched_tokens(req, 0) == 0
     assert client.sent == [] and client.retired == []
+
+
+@pytest.mark.parametrize("status", [8, 0, None, -1])
+def test_legacy_skip_retires_only_completed_existing_lookup(status):
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.tier_admission = None
+    client.lock = threading.Lock()
+    client.reqs_status = {} if status == -1 else {"skip": status}
+    client.first_lookup_time = {"skip": 1.0}
+    client.aborted_lookups = set()
+    client._legacy_retiring = set()
+    client._send_cleanup_message = MagicMock()
+    impl = make_impl(client)
+    impl.config.split_metadata_lookup = False
+    req = request("skip")
+    req.skip_reading_prefix_cache = True
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    if status in (8, 0):
+        client._send_cleanup_message.assert_called_once_with("skip")
+        assert "skip" not in client.reqs_status
+    else:
+        client._send_cleanup_message.assert_not_called()
+        if status is None:
+            assert client.reqs_status["skip"] is None
+
+
+def test_legacy_skip_retries_failed_completed_cleanup():
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.tier_admission = None
+    client.lock = threading.Lock()
+    client.reqs_status = {"skip": 8}
+    client.first_lookup_time = {"skip": 1.0}
+    client.aborted_lookups = set()
+    client._legacy_retiring = set()
+    client._send_cleanup_message = MagicMock(
+        side_effect=[RuntimeError("offline"), None]
+    )
+    impl = make_impl(client)
+    impl.config.split_metadata_lookup = False
+    req = request("skip")
+    req.skip_reading_prefix_cache = True
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert client.reqs_status["skip"] == 8
+    assert impl.get_num_new_matched_tokens(req, 0) == 0
+    assert "skip" not in client.reqs_status
+    assert client._send_cleanup_message.call_count == 2
+
+
+def test_legacy_cleanup_blocks_id_reuse_until_send_finishes():
+    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.tier_admission = None
+    client.lock = threading.Lock()
+    client.reqs_status = {"skip": 8}
+    client.first_lookup_time = {"skip": 1.0}
+    client.aborted_lookups = {"skip"}
+    client._legacy_retiring = set()
+
+    def send(_req_id):
+        assert client.lookup_cache("skip") is None
+        client.clear_lookup_status("skip")
+        assert client.reqs_status["skip"] == 8
+
+    client._send_cleanup_message = send
+    assert client.retire_completed_legacy_lookup("skip")
+    assert "skip" not in client.reqs_status
+    assert client.lookup_cache("skip") == -1
 
 
 def test_binding_and_window_are_per_connector():

@@ -1714,6 +1714,12 @@ class LMCacheConnectorV1Impl:
                 and self.lookup_client.lookup_phase(req_id) != PHASE_ABSENT
             ):
                 self.lookup_client.retire_lookup(req_id)
+            elif not self._split_metadata_lookup_enabled():
+                retire_completed = getattr(
+                    self.lookup_client, "retire_completed_legacy_lookup", None
+                )
+                if callable(retire_completed):
+                    retire_completed(req_id)
             return 0
 
         lookup_epoch = 0
