@@ -1263,22 +1263,6 @@ class StorageManager:
             return None
         return int(aligned)
 
-    def _prefix_fits(self, load: TierLoad, reserved: int = 0) -> bool:
-        """True when host memory can hold the whole prefix. Unknown size fits."""
-        aligned = self._aligned_chunk_bytes()
-        if aligned is None or load.num_chunks <= 0:
-            return True
-        free = self._preload_allocatable_bytes()
-        if free is None:
-            return True
-        return free - reserved >= aligned * load.num_chunks
-
-    def _prefix_bytes(self, load: TierLoad) -> int:
-        aligned = self._aligned_chunk_bytes()
-        if aligned is None or load.num_chunks <= 0:
-            return 0
-        return aligned * load.num_chunks
-
     def _tier_bytes_lock(self) -> threading.Lock:
         lock = getattr(self, "_tier_release_lock", None)
         if lock is None:

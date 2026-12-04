@@ -1146,8 +1146,7 @@ class LMCacheConnectorV1Impl:
         slot_bytes = self._store_slot_bytes()
         # slot_bytes is one chunk. store() allocates one chunk at a time, so
         # holes add. The returned count is how many such allocations fit.
-        need_bytes = num_chunks * slot_bytes if slot_bytes > 0 else 0
-        return pre_evict(num_chunks, need_bytes, slot_bytes)
+        return pre_evict(num_chunks, span_bytes=slot_bytes)
 
     def _store_slot_bytes(self) -> int:
         """Aligned bytes of one store chunk. Zero when the backend cannot say."""

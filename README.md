@@ -132,6 +132,11 @@ logs while preserving the existing fallback behavior. The normal absence of
 chunk metadata is treated as unknown capacity without an exception warning.
 Related regression: 134 tests passed; repeated-error log volume is unverified.
 
+The new store admission path no longer calculates or passes an unused byte
+budget, and two unused prefix helpers were removed. The upstream disk
+`write_back` parameter remains for compatibility. Related regression: 134
+tests passed; allocator private free-list access remains unresolved.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

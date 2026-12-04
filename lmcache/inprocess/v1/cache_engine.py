@@ -391,7 +391,6 @@ class LMCacheEngine:
     def pre_evict_for_save(
         self,
         num_chunks: int,
-        need_bytes: int = 0,
         span_bytes: int = 0,
     ) -> Optional[int]:
         """Reclaim the store pool before this step's stores allocate.
@@ -417,7 +416,7 @@ class LMCacheEngine:
         ensure = getattr(backend, "ensure_free_chunks", None)
         if not callable(ensure):
             return None
-        return ensure(num_chunks, need_bytes=need_bytes, span_bytes=span_bytes)
+        return ensure(num_chunks, span_bytes=span_bytes)
 
     @_lmcache_nvtx_annotate
     @torch.inference_mode()

@@ -1143,7 +1143,6 @@ class LocalCPUBackend(AllocatorBackendInterface):
     def ensure_free_chunks(
         self,
         num_chunks: int,
-        need_bytes: int = 0,
         span_bytes: int = 0,
     ) -> Optional[int]:
         """Reclaim the store pool until this step has enough chunk slots.
@@ -1158,7 +1157,6 @@ class LocalCPUBackend(AllocatorBackendInterface):
         allocations fit afterwards, which may be less than ``num_chunks``.
         No sleep. An unavailable free list returns None.
         """
-        del need_bytes
         if not self.use_hot:
             return None
         aligned_bytes = self._aligned_slot_bytes()

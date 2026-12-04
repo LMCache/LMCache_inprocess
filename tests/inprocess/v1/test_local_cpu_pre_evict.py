@@ -469,7 +469,7 @@ def test_watermark_reclaim_admits_store_when_the_slots_fit():
         assert len(resident) >= 4
         slot_bytes = backend.aligned_store_slot_bytes()
         span = backend.ensure_free_chunks(
-            4, need_bytes=4 * slot_bytes, span_bytes=slot_bytes
+            4, span_bytes=slot_bytes
         )
         assert span >= 4
         held = []

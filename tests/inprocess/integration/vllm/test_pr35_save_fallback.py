@@ -37,7 +37,7 @@ def test_admission_unavailable_returns_unknown(mode):
             split_metadata_lookup=mode != "disabled", enable_async_loading=True
         ),
     )
-    assert LMCacheEngine.pre_evict_for_save(engine, 1, 4, 4) is None
+    assert LMCacheEngine.pre_evict_for_save(engine, 1, 4) is None
 
 
 @pytest.mark.parametrize("capacity", [None, 0, 2])
@@ -50,8 +50,8 @@ def test_engine_preserves_actual_or_unknown_capacity(capacity):
         storage_manager=SimpleNamespace(allocator_backend=backend),
         config=SimpleNamespace(split_metadata_lookup=True, enable_async_loading=True),
     )
-    assert LMCacheEngine.pre_evict_for_save(engine, 2, 8, 4) == capacity
-    backend.ensure_free_chunks.assert_called_once_with(2, need_bytes=8, span_bytes=4)
+    assert LMCacheEngine.pre_evict_for_save(engine, 2, 4) == capacity
+    backend.ensure_free_chunks.assert_called_once_with(2, span_bytes=4)
 
 
 @pytest.mark.parametrize("capacity", [None, 0, 1])
@@ -114,7 +114,7 @@ def test_large_batch_is_not_limited_to_32_chunks():
     engine = SimpleNamespace(
         lookup_unpin=MagicMock(),
         store=MagicMock(),
-        pre_evict_for_save=MagicMock(side_effect=lambda chunks, *_: chunks),
+        pre_evict_for_save=MagicMock(side_effect=lambda chunks, **_: chunks),
     )
     connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
     connector._parent = SimpleNamespace(_get_connector_metadata=lambda: meta)
@@ -157,7 +157,7 @@ def test_partial_chunk_store_budget(layerwise, last, save_unfull, length, expect
         lookup_unpin=MagicMock(),
         store=MagicMock(),
         store_layer=MagicMock(side_effect=lambda *args, **kwargs: iter([None])),
-        pre_evict_for_save=MagicMock(side_effect=lambda chunks, *_: chunks),
+        pre_evict_for_save=MagicMock(side_effect=lambda chunks, **_: chunks),
     )
     connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
     connector._parent = SimpleNamespace(
