@@ -182,3 +182,9 @@ Create a GitHub release with a `vX.Y.Z` tag. The release workflow builds the
 source distribution and universal wheel, validates both, uploads them as GitHub
 release artifacts, and publishes to PyPI through Trusted Publishing when the
 `pypi` environment is configured for this repository.
+
+
+### PR 35：分层状态监控进展
+
+- 已完成：工作端分层状态 Gauge 在状态变化时写入数值，支持 Prometheus 多进程采集；本地使用实际 `MultiProcessCollector` 验证取消记录由 1 降为 0。相关分层、配置、发送失败及监控回归 108 项通过。
+- 未完成：调度端代次、部分响应与阶段状态的指标接入；真实多进程生产部署、GPU/vLLM 和 RDMA 场景尚未验证。取消记录的 TTL 是惰性清理，空闲期间计数可能保留至下一次状态操作。PR 拆分及上游提交仍未完成。

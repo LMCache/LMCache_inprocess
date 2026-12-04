@@ -86,8 +86,9 @@ def test_tier_state_counts_are_bound_to_metrics(monkeypatch):
     manager._setup_metrics()
     for key in ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts"):
         gauge = getattr(metrics, f"tier_{key}_count")
-        callback = gauge.set_function.call_args.args[0]
-        assert callback() == 1
+        gauge.set.assert_called_with(1)
+    manager._consume_cancelled_epoch("r", 1)
+    metrics.tier_cancelled_epochs_count.set.assert_called_with(0)
 
 
 @pytest.mark.parametrize(

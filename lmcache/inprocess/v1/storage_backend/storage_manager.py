@@ -86,7 +86,10 @@ def _locked_tier_state(method):
     @functools.wraps(method)
     def wrapped(self, *args, **kwargs):
         with self._tier_state_lock:
-            return method(self, *args, **kwargs)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._publish_tier_metrics_locked()
 
     return wrapped
 
@@ -380,9 +383,35 @@ class StorageManager:
                 )
             )
 
-        for state in ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts"):
-            metric = getattr(prometheus_logger, f"tier_{state}_count")
-            metric.set_function(lambda name=state: self.tier_state_counts()[name])
+        self._tier_metrics = {
+            state: getattr(prometheus_logger, f"tier_{state}_count")
+            for state in (
+                "cancelled_epochs",
+                "open_lookups",
+                "inflight_lookups",
+                "aborts",
+            )
+        }
+        with self._tier_state_lock:
+            self._publish_tier_metrics_locked()
+
+    def _publish_tier_metrics_locked(self) -> None:
+        # Gauge callbacks are ignored by Prometheus' multiprocess collector.
+        # Publish actual values to the per-process shared metric files instead.
+        metrics = getattr(self, "_tier_metrics", None)
+        if metrics is None:
+            return
+        counts = {
+            "cancelled_epochs": sum(len(v) for v in self._tier_cancelled.values()),
+            "open_lookups": len(self._tier_open),
+            "inflight_lookups": len(self._tier_epoch_inflight),
+            "aborts": len(self._tier_abort),
+        }
+        try:
+            for name, value in counts.items():
+                metrics[name].set(value)
+        except Exception:
+            logger.warning("Failed to publish tier state metrics", exc_info=True)
 
     def _get_allocator_backend(
         self, config: LMCacheEngineConfig
@@ -1343,6 +1372,7 @@ class StorageManager:
                         self._tier_active_epochs.pop(lookup_id, None)
                         self._tier_epoch_inflight.pop(lookup_id, None)
                         self._tier_open.discard(lookup_id)
+                    self._publish_tier_metrics_locked()
 
     def _split_metadata_lookup_enabled(self) -> bool:
         cfg = getattr(self, "config", None)
