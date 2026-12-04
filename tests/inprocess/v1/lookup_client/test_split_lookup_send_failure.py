@@ -235,3 +235,34 @@ def test_legacy_timeout_still_falls_back_if_cleanup_wins_race():
 
     client.submit_lookup = submit_with_concurrent_cleanup
     assert client.lookup([1, 2, 3, 4], "r") == 0
+
+
+@pytest.mark.parametrize("end", ["clear", "retire", "cancel"])
+def test_scheduler_tier_metrics_follow_partial_response_lifecycle(end):
+    client = make_client()
+    client.first_lookup_time = {}
+    client.reqs_status = {}
+    client._tier_metrics = {"epochs": MagicMock(), "partial_responses": MagicMock()}
+    assert client.submit_lookup([1, 2, 3, 4], "r")
+    client._tier_metrics["epochs"].set.assert_called_with(1)
+    client._collect_tier_response(LookupResponseMsg("r", 8, kind="lookup", epoch=1))
+    client._tier_metrics["partial_responses"].set.assert_called_with(1)
+    if end == "clear":
+        client.clear_lookup_status("r")
+    elif end == "retire":
+        client.retire_lookup("r")
+    else:
+        client.cancel_lookup("r")
+    client._tier_metrics["epochs"].set.assert_called_with(0)
+    client._tier_metrics["partial_responses"].set.assert_called_with(0)
+
+
+def test_scheduler_tier_metrics_recover_after_send_failure():
+    client = make_client()
+    client._tier_metrics = {"epochs": MagicMock(), "partial_responses": MagicMock()}
+    client.push_sockets[0].send.side_effect = RuntimeError("send")
+    with pytest.raises(RuntimeError, match="send"):
+        client.submit_lookup([1, 2, 3, 4], "r")
+    assert client._tier_metrics["epochs"].set.call_args_list[0].args == (1,)
+    client._tier_metrics["epochs"].set.assert_called_with(0)
+    client._tier_metrics["partial_responses"].set.assert_called_with(0)

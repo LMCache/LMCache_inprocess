@@ -120,6 +120,8 @@ import time
 import threading
 from prometheus_client import Gauge
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from tests.inprocess.v1.lookup_client.test_split_lookup_send_failure import make_client
 
 directory = Path(sys.argv[1])
 m = StorageManager.__new__(StorageManager)
@@ -137,6 +139,15 @@ m._tier_metrics = {
     for name in names
 }
 m._remember_cancelled_epoch("request", 1)
+client = make_client()
+client.first_lookup_time = {}
+client.reqs_status = {}
+client._tier_metrics = {
+    name: Gauge(f"pr35_test_scheduler_{name}", "test", multiprocess_mode="sum")
+    for name in ("epochs", "partial_responses")
+}
+client.submit_lookup([1, 2, 3, 4], "request")
+client._collect_tier_response(LookupResponseMsg("request", 8, kind="lookup", epoch=1))
 (directory / "ready").touch()
 end = time.monotonic() + 20
 while not (directory / "clear").exists():
@@ -144,6 +155,7 @@ while not (directory / "clear").exists():
         raise TimeoutError("parent did not request cleanup")
     time.sleep(0.01)
 m._consume_cancelled_epoch("request", 1)
+client.clear_lookup_status("request")
 (directory / "cleared").touch()
 """
 
@@ -170,17 +182,22 @@ def test_tier_gauge_across_processes(tmp_path):
                 raise AssertionError(f"timed out waiting for {name}")
             time.sleep(0.01)
 
-    def value():
+    def value(name):
         registry = CollectorRegistry()
         multiprocess.MultiProcessCollector(registry, path=str(metric_dir))
-        return registry.get_sample_value("pr35_test_cancelled_epochs")
+        return registry.get_sample_value(name)
 
     try:
         wait_for("ready")
-        assert value() == 1
+        names = (
+            "pr35_test_cancelled_epochs",
+            "pr35_test_scheduler_epochs",
+            "pr35_test_scheduler_partial_responses",
+        )
+        assert [value(name) for name in names] == [1, 1, 1]
         (tmp_path / "clear").touch()
         wait_for("cleared")
-        assert value() == 0
+        assert [value(name) for name in names] == [0, 0, 0]
         assert process.wait(timeout=20) == 0
     finally:
         if process.poll() is None:

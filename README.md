@@ -194,3 +194,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 补充完成：跨进程测试改为全新 Python 子进程，不再使用多线程进程内 `fork`；86 项相关测试通过。调度端指标及实机验证仍未完成。
 
 - 本次大 PR 整合：根据作者选择暂不拆分；已合入上游 main 的 `5ce4eeb`，本机 WSL CPU 和替身环境相关回归 251 项通过，Python 编译及 wheel/sdist 检查通过。真实 GPU/vLLM、RDMA 和调度端状态监控仍未验证或完成；非本地后端重复读取尚未完整支持，评审项目仍需逐项核对。
+
+- 本次完成：调度端分层查询增加代次条目数和未收齐响应桶数两个 Prometheus Gauge，覆盖取消、退役、清理与发送异常；独立子进程和实际多进程采集器验证增加与归零。相关受控回归 256 项通过。仍需在真实 vLLM/GPU、RDMA 中验证，其他后端重复读取和其余评审项仍需核对。

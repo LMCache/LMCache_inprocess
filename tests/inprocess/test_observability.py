@@ -491,3 +491,34 @@ def test_tier_state_gauges_publish_worker_counts(
         gauge = getattr(prom, f"tier_{name}_count")
         samples = list(gauge.collect())[0].samples
         assert any(sample.value == 1 for sample in samples)
+
+
+def test_scheduler_tier_gauges_publish_partial_and_cleanup(
+    _cleanup_prometheus_logger,
+):
+    from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+        LookupResponseMsg,
+    )
+    from tests.inprocess.v1.lookup_client.test_split_lookup_send_failure import (
+        make_client,
+    )
+
+    prom = PrometheusLogger(_make_metadata())
+    client = make_client()
+    client.first_lookup_time = {}
+    client.reqs_status = {}
+    client._tier_metrics = {
+        "epochs": prom.tier_scheduler_epochs_count,
+        "partial_responses": prom.tier_scheduler_partial_responses_count,
+    }
+    client.submit_lookup([1, 2, 3, 4], "r")
+    client._collect_tier_response(LookupResponseMsg("r", 8, kind="lookup", epoch=1))
+
+    def values(gauge):
+        return [sample.value for metric in gauge.collect() for sample in metric.samples]
+
+    assert values(prom.tier_scheduler_epochs_count) == [1]
+    assert values(prom.tier_scheduler_partial_responses_count) == [1]
+    client.clear_lookup_status("r")
+    assert values(prom.tier_scheduler_epochs_count) == [0]
+    assert values(prom.tier_scheduler_partial_responses_count) == [0]
