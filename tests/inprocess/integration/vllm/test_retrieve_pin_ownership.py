@@ -1810,6 +1810,9 @@ def test_cancelled_disk_get_waits_for_internal_read_and_reclaims_buffer(
     cache_case, monkeypatch, cancel_count
 ):
     backend = object.__new__(LocalDiskBackend)
+    backend._lifecycle_condition = threading.Condition()
+    backend._active_prefetches = 0
+    backend._close_started = False
     obj = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
     obj.pin()
 
@@ -1825,7 +1828,7 @@ def test_cancelled_disk_get_waits_for_internal_read_and_reclaims_buffer(
         task = asyncio.create_task(
             backend.batched_get_non_blocking("A", cache_case.keys[:1])
         )
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 3)
         for _ in range(cancel_count):
             task.cancel()
             await asyncio.sleep(0)

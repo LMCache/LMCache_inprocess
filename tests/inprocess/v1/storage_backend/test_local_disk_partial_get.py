@@ -81,6 +81,13 @@ class _Worker:
 def _backend(metas: dict, alloc_results: list) -> tuple[LocalDiskBackend, _Worker]:
     backend = object.__new__(LocalDiskBackend)
     backend.disk_lock = threading.Lock()
+    backend._lifecycle_condition = threading.Condition()
+    backend._close_started = False
+    backend._active_prefetches = 0
+    backend._prefetch_worker_context = threading.local()
+    backend._active_sync_reads = 0
+    backend._sync_read_threads = {}
+    backend._sync_read_worker_context = threading.local()
     backend._disk_prefetch_slots = asyncio.Semaphore(128)
     backend.dict = metas
     backend.cache_policy = _Policy()

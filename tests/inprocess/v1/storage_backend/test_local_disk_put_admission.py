@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, PropertyMock, patch
 import asyncio
+import errno
+import mmap
+import os
 import threading
 import time
+import tempfile
 
 # Third Party
 import torch
@@ -33,6 +38,8 @@ def _create_key(key_id: int) -> CacheEngineKey:
 
 def _create_worker() -> LocalDiskWorker:
     worker = object.__new__(LocalDiskWorker)
+    worker._put_thread = threading.local()
+    worker.check_close_context = MagicMock()
     worker.put_lock = threading.Lock()
     worker.put_tasks = set()
     worker.submit_task = MagicMock(  # type: ignore[method-assign]
@@ -49,6 +56,12 @@ def _create_backend(
     entries: dict[CacheEngineKey, SimpleNamespace],
 ) -> LocalDiskBackend:
     backend = object.__new__(LocalDiskBackend)
+    backend._lifecycle_condition = threading.Condition()
+    backend._active_put_submissions = 0
+    backend._put_submission_threads = {}
+    backend._close_started = False
+    backend._closing = False
+    backend._closed = False
     backend.disk_worker = _create_worker()
     backend.current_cache_size = current_cache_size
     backend.max_cache_size = max_cache_size
@@ -102,7 +115,9 @@ def test_submit_failure_releases_reservation_and_reference() -> None:
     cast(MagicMock, backend.disk_worker.submit_put).side_effect = RuntimeError(
         "injected submit failure"
     )
+
     backend.submit_put_task(key, memory_obj)
+
     assert backend.current_cache_size == 7
     assert key not in backend.disk_worker.put_tasks
     assert key not in backend.dict
@@ -287,10 +302,17 @@ def _save_memory_obj(size: int) -> MagicMock:
 
 def _save_backend(worker: LocalDiskWorker) -> LocalDiskBackend:
     backend = object.__new__(LocalDiskBackend)
+    backend._lifecycle_condition = threading.Condition()
+    backend._active_put_submissions = 0
+    backend._put_submission_threads = {}
+    backend._close_started = False
+    backend._closing = False
+    backend._closed = False
     backend.disk_worker = worker
     backend.disk_lock = threading.Lock()
     backend.dict = {}
-    backend.path = "/tmp/disk-put-test"
+    backend._test_tempdir = tempfile.TemporaryDirectory()
+    backend.path = backend._test_tempdir.name
     backend.usage = 0
     backend.current_cache_size = 0
     backend.stats_monitor = MagicMock()
@@ -362,6 +384,365 @@ def test_admit_notification_failure_keeps_completed_put(caplog) -> None:
     assert "disconnected" in caplog.text
 
 
+def test_thread_pool_puts_write_real_files(tmp_path) -> None:
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    worker = LocalDiskWorker(loop, max_workers=4)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4 * 4096
+    backend.os_disk_bs = 4096
+    backend.use_odirect = False
+    keys = [_create_key(i + 100) for i in range(4)]
+    objs = [_save_memory_obj(4096) for _ in keys]
+    contents = [bytes([i + 1]) * 4096 for i in range(4)]
+    for obj, content in zip(objs, contents, strict=True):
+        obj.byte_array = content
+    try:
+        for key, obj in zip(keys, objs, strict=True):
+            backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+    for key, obj, content in zip(keys, objs, contents, strict=True):
+        assert backend.contains(key)
+        assert Path(backend._key_to_path(key)).read_bytes() == content
+        obj.ref_count_up.assert_called_once_with()
+        obj.ref_count_down.assert_called_once_with()
+    assert backend.current_cache_size == 4 * 4096
+    assert backend.usage == 4 * 4096
+
+
+def test_direct_disk_put_stages_and_publishes_real_file(tmp_path) -> None:
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT is unavailable")
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.os_disk_bs = os.statvfs(tmp_path).f_bsize
+    backend.use_odirect = True
+    size = backend.os_disk_bs
+    backend.max_cache_size = size
+    data = bytes((index % 251 for index in range(size)))
+    mapping = mmap.mmap(-1, size)
+    view = memoryview(mapping)
+    view[:] = data
+    obj = _save_memory_obj(size)
+    obj.byte_array = view
+    key = _create_key(512)
+    callback = threading.Event()
+    probe = tmp_path / "direct-probe"
+    try:
+        try:
+            backend.write_file(view, str(probe))
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                pytest.skip(f"O_DIRECT unavailable on test filesystem: {exc}")
+            raise
+        probe.unlink()
+        backend.submit_put_task(key, obj, on_complete_callback=lambda _: callback.set())
+        assert callback.wait(5)
+        _wait_until(lambda: not worker.put_tasks)
+        final = Path(backend._key_to_path(key))
+        assert final.read_bytes() == data
+        assert list(tmp_path.iterdir()) == [final]
+        assert backend.contains(key)
+        assert backend.current_cache_size == size and backend.usage == size
+        obj.ref_count_up.assert_called_once()
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+        view.release()
+        mapping.close()
+
+
+@pytest.mark.parametrize("raise_write", [False, True])
+def test_direct_disk_short_write_closes_descriptor(tmp_path, monkeypatch, raise_write):
+    backend = object.__new__(LocalDiskBackend)
+    backend.os_disk_bs = 4096
+    backend.use_odirect = True
+    opened = []
+    original_open = os.open
+
+    def capture_open(path, flags, mode=0o777):
+        fd = original_open(path, flags & ~os.O_DIRECT, mode)
+        opened.append(fd)
+        return fd
+
+    def failing_write(_fd, _buffer):
+        if raise_write:
+            raise OSError("injected write failure")
+        return 2048
+
+    monkeypatch.setattr(os, "open", capture_open)
+    monkeypatch.setattr(os, "write", failing_write)
+    with pytest.raises(OSError):
+        backend.write_file(bytes(4096), str(tmp_path / "direct"))
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
+def test_direct_disk_write_reads_back_on_supported_filesystem(tmp_path):
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT is unavailable")
+    backend = object.__new__(LocalDiskBackend)
+    backend.os_disk_bs = os.statvfs(tmp_path).f_bsize
+    backend.use_odirect = True
+    size = backend.os_disk_bs
+    data = bytes((index % 251 for index in range(size)))
+    mapping = mmap.mmap(-1, size)
+    view = memoryview(mapping)
+    view[:] = data
+    path = tmp_path / "direct"
+    try:
+        try:
+            backend.write_file(view, str(path))
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                pytest.skip(f"O_DIRECT unavailable on test filesystem: {exc}")
+            raise
+        assert path.read_bytes() == data
+    finally:
+        view.release()
+        mapping.close()
+
+
+def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(508)
+    path = Path(backend._key_to_path(key))
+    path.write_bytes(b"preexisting")
+    obj = _save_memory_obj(4096)
+
+    def fail_before_open(_buffer, _path):
+        raise OSError("injected failure before file open")
+
+    backend.write_file = fail_before_open
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert path.read_bytes() == b"preexisting"
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+@pytest.mark.parametrize("appears_during_write", [False, True])
+def test_disk_put_does_not_overwrite_existing_destination(
+    tmp_path, appears_during_write
+):
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(509)
+    final_path = Path(backend._key_to_path(key))
+    if not appears_during_write:
+        final_path.write_bytes(b"existing")
+    obj = _save_memory_obj(4096)
+
+    def write_file(buffer, path):
+        Path(path).write_bytes(buffer)
+        if appears_during_write:
+            final_path.write_bytes(b"existing")
+
+    backend.write_file = write_file
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert final_path.read_bytes() == b"existing"
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        assert list(tmp_path.iterdir()) == [final_path]
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_unsupported_hardlink_rolls_back_without_publishing(tmp_path, monkeypatch):
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(511)
+    obj = _save_memory_obj(4096)
+    backend.write_file = lambda buffer, path: Path(path).write_bytes(buffer)
+
+    def fail_link(*_args):
+        raise OSError("hard links unavailable")
+
+    monkeypatch.setattr(os, "link", fail_link)
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert list(tmp_path.iterdir()) == []
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_failed_metadata_insertion_removes_only_new_link(tmp_path):
+    class FailingDict(dict):
+        def __setitem__(self, key, value):
+            raise RuntimeError("injected metadata insertion failure")
+
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    backend.dict = FailingDict()
+    key = _create_key(510)
+    obj = _save_memory_obj(4096)
+    backend.write_file = lambda buffer, path: Path(path).write_bytes(buffer)
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        assert list(tmp_path.iterdir()) == []
+        assert key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_partial_disk_write_is_removed_and_same_key_can_retry(tmp_path) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(507)
+    obj = _save_memory_obj(4096)
+    attempts = 0
+
+    def write_file(buffer, path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            Path(path).write_bytes(buffer[:64])
+            raise OSError("injected partial write")
+        Path(path).write_bytes(buffer)
+
+    backend.write_file = write_file
+    try:
+        backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+        path = Path(backend._key_to_path(key))
+        assert not path.exists() and key not in backend.dict
+        assert backend.current_cache_size == 0 and backend.usage == 0
+        obj.ref_count_down.assert_called_once()
+        retry = _save_memory_obj(4096)
+        backend.submit_put_task(key, retry)
+        _wait_until(lambda: not worker.put_tasks)
+        assert path.read_bytes() == bytes(4096)
+        assert key in backend.dict
+        assert backend.current_cache_size == 4096 and backend.usage == 4096
+        retry.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_disk_publish_failure_preserves_correct_file_and_accounting(
+    tmp_path, monkeypatch, after_publish: bool
+) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4096
+    key = _create_key(506)
+    obj = _save_memory_obj(4096)
+    callback = MagicMock()
+    original_insert = backend.insert_key
+
+    def write_file(buffer, path):
+        Path(path).write_bytes(buffer)
+
+    def fail_publish(*args, **kwargs):
+        if after_publish:
+            original_insert(*args, **kwargs)
+        raise RuntimeError("injected publication failure")
+
+    backend.write_file = write_file
+    monkeypatch.setattr(backend, "insert_key", fail_publish)
+    try:
+        backend.submit_put_task(key, obj, on_complete_callback=callback)
+        _wait_until(lambda: not worker.put_tasks)
+        path = Path(backend._key_to_path(key))
+        obj.ref_count_up.assert_called_once()
+        obj.ref_count_down.assert_called_once()
+        callback.assert_not_called()
+        if after_publish:
+            assert key in backend.dict
+            assert path.read_bytes() == bytes(4096)
+            assert backend.current_cache_size == 4096 and backend.usage == 4096
+        else:
+            assert key not in backend.dict and not path.exists()
+            assert backend.current_cache_size == 0 and backend.usage == 0
+            monkeypatch.setattr(backend, "insert_key", original_insert)
+            retry = _save_memory_obj(4096)
+            backend.submit_put_task(key, retry)
+            _wait_until(lambda: not worker.put_tasks)
+            assert key in backend.dict and path.read_bytes() == bytes(4096)
+            assert backend.current_cache_size == 4096 and backend.usage == 4096
+            retry.ref_count_down.assert_called_once()
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
 def test_close_waits_for_put_before_closing_sender() -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -412,6 +793,268 @@ def test_close_waits_for_put_before_closing_sender() -> None:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=5)
         loop.close()
+
+
+def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    backend.write_file = MagicMock()
+    backend.batched_msg_sender = None
+    first, later, callback_obj = (_save_memory_obj(4096) for _ in range(3))
+    entered, proceed, callback_done = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    failures = []
+
+    def acquire():
+        entered.set()
+        if not proceed.wait(5):
+            raise TimeoutError("submission did not resume")
+
+    first.ref_count_up.side_effect = acquire
+
+    def on_complete(_key):
+        backend.submit_put_task(_create_key(502), callback_obj)
+        callback_done.set()
+
+    def submit():
+        try:
+            backend.submit_put_task(
+                _create_key(500), first, on_complete_callback=on_complete
+            )
+        except BaseException as exc:
+            failures.append(exc)
+
+    def close():
+        try:
+            backend.close()
+        except BaseException as exc:
+            failures.append(exc)
+
+    submit_thread = threading.Thread(target=submit)
+    closers = [threading.Thread(target=close) for _ in range(2)]
+    try:
+        submit_thread.start()
+        assert entered.wait(5)
+        for closer in closers:
+            closer.start()
+        _wait_until(lambda: backend._closing)
+        backend.submit_put_task(_create_key(501), later)
+        later.ref_count_up.assert_not_called()
+        backend._read_thread_pool.shutdown.assert_not_called()
+        proceed.set()
+        submit_thread.join(5)
+        for closer in closers:
+            closer.join(5)
+        assert not submit_thread.is_alive()
+        assert all(not closer.is_alive() for closer in closers)
+        assert not failures
+        assert callback_done.is_set()
+        callback_obj.ref_count_up.assert_not_called()
+        first.ref_count_down.assert_called_once()
+        assert backend._closed and backend._active_put_submissions == 0
+        assert not worker.put_tasks
+        backend._read_thread_pool.shutdown.assert_called_once_with(wait=True)
+    finally:
+        proceed.set()
+        submit_thread.join(5)
+        for closer in closers:
+            if closer.ident is not None:
+                closer.join(5)
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_close_rejected_from_active_submission_thread() -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    backend.write_file = MagicMock()
+    obj = _save_memory_obj(4096)
+    errors = []
+
+    def acquire():
+        try:
+            backend.close()
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    obj.ref_count_up.side_effect = acquire
+    thread = threading.Thread(
+        target=backend.submit_put_task, args=(_create_key(505), obj), daemon=True
+    )
+    try:
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert errors and "active put submission" in errors[0]
+        assert not backend._close_started
+        assert not backend._put_submission_threads
+        backend.close()
+        assert backend._closed
+        obj.ref_count_down.assert_called_once()
+    finally:
+        if not thread.is_alive() and not worker._closed:
+            worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+@pytest.mark.parametrize("close_concurrently", [False, True])
+def test_put_callback_cannot_close_its_own_backend(close_concurrently: bool) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    started, proceed, callback_done = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    failures = []
+    backend.write_file = lambda *_args: (started.set(), proceed.wait(5))
+
+    def callback(_key):
+        for close_method in (backend.close, worker.close):
+            try:
+                close_method()
+            except RuntimeError as exc:
+                failures.append(str(exc))
+        callback_done.set()
+
+    closer = None
+    obj = _save_memory_obj(4096)
+    try:
+        backend.submit_put_task(_create_key(504), obj, on_complete_callback=callback)
+        assert started.wait(5)
+        if close_concurrently:
+            closer = threading.Thread(target=backend.close)
+            closer.start()
+            _wait_until(lambda: backend._closing)
+        proceed.set()
+        assert callback_done.wait(5)
+        if closer is not None:
+            closer.join(5)
+            assert not closer.is_alive()
+        else:
+            assert not backend._close_started
+            backend.close()
+        assert len(failures) == 2
+        assert all("put thread" in message for message in failures)
+        assert backend._closed and worker._closed
+        assert not worker.put_tasks
+        obj.ref_count_down.assert_called_once()
+    finally:
+        proceed.set()
+        if closer is not None:
+            closer.join(5)
+        if not worker._closed:
+            worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_disk_close_rejects_stopped_and_current_loop_then_retries() -> None:
+    loop = asyncio.new_event_loop()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend._read_thread_pool = MagicMock()
+    try:
+        with pytest.raises(RuntimeError, match="storage loop is stopped"):
+            backend.close()
+        assert not backend._close_started
+        backend._read_thread_pool.shutdown.assert_not_called()
+
+        async def run():
+            with pytest.raises(RuntimeError, match="storage loop thread"):
+                backend.close()
+            assert not backend._close_started
+            await asyncio.to_thread(backend.close)
+
+        loop.run_until_complete(run())
+        assert backend._closed and worker._closed
+        backend.close()
+    finally:
+        if not worker._closed:
+            loop.run_until_complete(asyncio.to_thread(worker.close))
+        loop.close()
+
+
+def test_disk_worker_retries_partial_shutdown(monkeypatch) -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    original_shutdown = worker.executor.shutdown
+    calls = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("injected executor shutdown failure")
+        return original_shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(worker.executor, "shutdown", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="executor shutdown failure"):
+            worker.close()
+        assert worker._write_shutdown
+        assert not worker._executor_shutdown and not worker._closed
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.submit_put(lambda: None)
+        worker.close()
+        assert worker._closed and worker._executor_shutdown
+        assert calls == 2
+        worker.close()
+        assert calls == 2
+    finally:
+        if not worker._closed:
+            worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_close_failure_can_be_retried() -> None:
+    backend = _create_backend(current_cache_size=0, max_cache_size=100, entries={})
+    backend._read_thread_pool = MagicMock()
+    backend._read_thread_pool.shutdown.side_effect = [
+        RuntimeError("shutdown failed"),
+        None,
+    ]
+    backend.disk_worker.close = MagicMock()
+    backend.batched_msg_sender = MagicMock()
+
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        backend.close()
+    assert not backend._closing and not backend._closed
+    backend.disk_worker.close.assert_not_called()
+    late = _create_memory_obj(10)
+    backend.submit_put_task(_create_key(503), late)
+    late.ref_count_up.assert_not_called()
+    backend.close()
+    assert backend._closed and not backend._closing
+    backend.disk_worker.close.assert_called_once()
+    backend.batched_msg_sender.close.assert_called_once()
 
 
 def test_four_puts_overlap_inside_write_file() -> None:
@@ -486,7 +1129,7 @@ def test_concurrent_writes_keep_usage_and_failed_rollback_consistent() -> None:
 
     def write(_buffer, path):
         barrier.wait(timeout=5)
-        if path in failed:
+        if any(path.startswith(target + ".") for target in failed):
             raise OSError("injected disk failure")
 
     backend.write_file = write  # type: ignore[method-assign]

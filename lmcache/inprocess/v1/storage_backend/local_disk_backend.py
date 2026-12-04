@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 import asyncio
 import os
+import tempfile
 import threading
 import time
 
@@ -70,7 +71,13 @@ class LocalDiskWorker:
             thread_name_prefix="disk-put",
         )
         self.loop = loop
+        self._put_thread = threading.local()
+        self._close_condition = threading.Condition()
+        self._close_started = False
+        self._closing = False
         self._closed = False
+        self._write_shutdown = False
+        self._executor_shutdown = False
 
     async def submit_task(
         self,
@@ -108,10 +115,22 @@ class LocalDiskWorker:
         :param kwargs: Keyword arguments for ``fn``.
         :raises RuntimeError: The worker has already been closed.
         """
-        if self._closed:
-            raise RuntimeError("LocalDiskWorker is closed")
-        future = self._write_pool.submit(fn, *args, **kwargs)
+
+        def run_put():
+            self._put_thread.active = True
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._put_thread.active = False
+
+        with self._close_condition:
+            if self._close_started:
+                raise RuntimeError("LocalDiskWorker is closed")
+            future = self._write_pool.submit(run_put)
         future.add_done_callback(self._log_write_future)
+
+    def is_put_thread(self) -> bool:
+        return bool(getattr(self._put_thread, "active", False))
 
     @staticmethod
     def _log_write_future(future: Future) -> None:
@@ -151,13 +170,45 @@ class LocalDiskWorker:
         with self.put_lock:
             return key in self.put_tasks
 
-    def close(self):
-        # Gracefully shut down the executor
+    def check_close_context(self) -> None:
+        if self.is_put_thread():
+            raise RuntimeError("Cannot close disk worker from its put thread")
         if self._closed:
             return
-        self._closed = True
-        self._write_pool.shutdown(wait=True)
-        self.executor.shutdown(wait=True)
+        if not self.loop.is_running():
+            raise RuntimeError("Cannot close disk worker while storage loop is stopped")
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is self.loop:
+            raise RuntimeError("Cannot close disk worker from storage loop thread")
+
+    def close(self):
+        self.check_close_context()
+        with self._close_condition:
+            while self._closing:
+                self._close_condition.wait()
+            if self._closed:
+                return
+            self._close_started = True
+            self._closing = True
+        try:
+            if not self._write_shutdown:
+                self._write_pool.shutdown(wait=True)
+                self._write_shutdown = True
+            if not self._executor_shutdown:
+                self.executor.shutdown(wait=True)
+                self._executor_shutdown = True
+        except BaseException:
+            with self._close_condition:
+                self._closing = False
+                self._close_condition.notify_all()
+            raise
+        with self._close_condition:
+            self._closed = True
+            self._closing = False
+            self._close_condition.notify_all()
 
 
 class LocalDiskBackend(StorageBackendInterface):
@@ -191,6 +242,17 @@ class LocalDiskBackend(StorageBackendInterface):
         self.local_cpu_backend = local_cpu_backend
 
         self.disk_lock = threading.Lock()
+        self._lifecycle_condition = threading.Condition()
+        self._active_put_submissions = 0
+        self._active_prefetches = 0
+        self._prefetch_worker_context = threading.local()
+        self._active_sync_reads = 0
+        self._sync_read_threads: dict[int, int] = {}
+        self._sync_read_worker_context = threading.local()
+        self._put_submission_threads: dict[int, int] = {}
+        self._close_started = False
+        self._closing = False
+        self._closed = False
         # Limit concurrent prefetch batches; disk_io_threads limits reads inside them.
         self._disk_prefetch_slots = asyncio.Semaphore(prefetch_limit)
 
@@ -361,19 +423,39 @@ class LocalDiskBackend(StorageBackendInterface):
         dtype: torch.dtype,
         fmt: MemoryFormat,
         cached_positions: Optional[torch.Tensor] = None,
+        staged_path: Optional[str] = None,
     ) -> None:
         path = self._key_to_path(key)
 
         has_stored = False
         with self.disk_lock:
             if key in self.dict:
-                # Update cache recency
+                if staged_path is not None:
+                    raise FileExistsError("Disk key was published while writing")
                 self.cache_policy.update_on_hit(key, self.dict)
                 has_stored = True
             else:
-                self.dict[key] = DiskCacheMetadata(
+                metadata = DiskCacheMetadata(
                     path, size, shape, dtype, cached_positions, fmt, 0
                 )
+                linked = False
+                try:
+                    if staged_path is not None:
+                        os.link(staged_path, path)
+                        linked = True
+                    self.dict[key] = metadata
+                except BaseException:
+                    if linked:
+                        try:
+                            if os.path.samestat(os.stat(staged_path), os.stat(path)):
+                                os.remove(path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            logger.exception(
+                                "Failed to undo unpublished disk link %s", path
+                            )
+                    raise
 
         # Push kv admit msg with batching
         if self.batched_msg_sender is not None and not has_stored:
@@ -386,6 +468,32 @@ class LocalDiskBackend(StorageBackendInterface):
                 logger.warning("Failed to send disk admit for key %s: %s", key, exc)
 
     def submit_put_task(
+        self,
+        key: CacheEngineKey,
+        memory_obj: MemoryObj,
+        on_complete_callback: Optional[Callable[[CacheEngineKey], None]] = None,
+    ):
+        ident = threading.get_ident()
+        with self._lifecycle_condition:
+            if self._close_started:
+                return None
+            self._active_put_submissions += 1
+            self._put_submission_threads[ident] = (
+                self._put_submission_threads.get(ident, 0) + 1
+            )
+        try:
+            return self._submit_put_task(key, memory_obj, on_complete_callback)
+        finally:
+            with self._lifecycle_condition:
+                self._active_put_submissions -= 1
+                remaining = self._put_submission_threads[ident] - 1
+                if remaining:
+                    self._put_submission_threads[ident] = remaining
+                else:
+                    del self._put_submission_threads[ident]
+                self._lifecycle_condition.notify_all()
+
+    def _submit_put_task(
         self,
         key: CacheEngineKey,
         memory_obj: MemoryObj,
@@ -520,7 +628,33 @@ class LocalDiskBackend(StorageBackendInterface):
                 key, memory_obj, on_complete_callback=on_complete_callback
             )
 
-    def get_blocking(
+    @contextmanager
+    def _sync_read_operation(self):
+        ident = threading.get_ident()
+        with self._lifecycle_condition:
+            depth = self._sync_read_threads.get(ident, 0)
+            if self._close_started and depth == 0:
+                raise RuntimeError("Disk backend is closing")
+            self._active_sync_reads += 1
+            self._sync_read_threads[ident] = depth + 1
+        try:
+            yield
+        finally:
+            with self._lifecycle_condition:
+                self._active_sync_reads -= 1
+                depth = self._sync_read_threads[ident] - 1
+                if depth:
+                    self._sync_read_threads[ident] = depth
+                else:
+                    del self._sync_read_threads[ident]
+                self._lifecycle_condition.notify_all()
+
+    def get_blocking(self, key: CacheEngineKey) -> Optional[MemoryObj]:
+        """Return one cached chunk, or None if it is missing or unreadable."""
+        with self._sync_read_operation():
+            return self._get_blocking_impl(key)
+
+    def _get_blocking_impl(
         self,
         key: CacheEngineKey,
     ) -> Optional[MemoryObj]:
@@ -567,6 +701,13 @@ class LocalDiskBackend(StorageBackendInterface):
         return memory_obj
 
     def batched_get_blocking(
+        self, keys: List[CacheEngineKey]
+    ) -> List[Optional[MemoryObj]]:
+        """Return chunks in key order, using None for missing or failed reads."""
+        with self._sync_read_operation():
+            return self._batched_get_blocking_impl(keys)
+
+    def _batched_get_blocking_impl(
         self,
         keys: List[CacheEngineKey],
     ) -> List[Optional[MemoryObj]]:
@@ -589,28 +730,88 @@ class LocalDiskBackend(StorageBackendInterface):
         with self.disk_lock:
             metas = [self.dict.get(key) for key in keys]
 
-        # --- 2. Pre-allocate staging buffers (sequential) -----------------
-        memory_objs = [
-            self.local_cpu_backend.allocate(m.shape, m.dtype, m.fmt, purpose="preload")
-            if m is not None
-            else None
-            for m in metas
-        ]
+        def release(memory_obj):
+            if memory_obj is None:
+                return
+            try:
+                memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk read buffer", exc_info=True)
 
-        # --- 3. Concurrent file reads via thread pool ---------------------
-        paths = [m.path if m is not None else None for m in metas]
-        results: List[Optional[MemoryObj]] = list(
-            self._read_thread_pool.map(
-                self._load_chunk_into_memory, keys, paths, memory_objs
-            )
-        )
+        # Record each successful allocation so a later failure can roll back.
+        memory_objs: List[Optional[MemoryObj]] = []
+        try:
+            for meta in metas:
+                memory_objs.append(
+                    self.local_cpu_backend.allocate(
+                        meta.shape, meta.dtype, meta.fmt, purpose="preload"
+                    )
+                    if meta is not None
+                    else None
+                )
+        except BaseException:
+            for memory_obj in memory_objs:
+                release(memory_obj)
+            raise
 
-        # --- 4. Update cache policy for successful loads ------------------
-        with self.disk_lock:
-            for key, mem_obj in zip(keys, results, strict=True):
-                if mem_obj is not None and key in self.dict:
-                    self.cache_policy.update_on_hit(key, self.dict)
+        paths = [meta.path if meta is not None else None for meta in metas]
 
+        def read_chunk(key, path, memory_obj):
+            self._sync_read_worker_context.active = True
+            try:
+                return self._load_chunk_into_memory(key, path, memory_obj)
+            finally:
+                self._sync_read_worker_context.active = False
+
+        futures = []
+        error: Optional[BaseException] = None
+        try:
+            for key, path, memory_obj in zip(keys, paths, memory_objs, strict=True):
+                futures.append(
+                    self._read_thread_pool.submit(read_chunk, key, path, memory_obj)
+                )
+        except BaseException as exc:
+            error = exc
+
+        results: List[Optional[MemoryObj]] = []
+        for index, future in enumerate(futures):
+            while True:
+                try:
+                    results.append(future.result())
+                    break
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+                    if not future.done():
+                        continue
+                    if future.cancelled():
+                        release(memory_objs[index])
+                        results.append(None)
+                    elif future.exception() is None:
+                        # The wait was interrupted as the task completed.
+                        results.append(future.result())
+                    else:
+                        # The worker reclaims its own buffer on failure.
+                        results.append(None)
+                    break
+
+        if error is not None:
+            # All submitted work has stopped before any successful buffer is freed.
+            for memory_obj in results:
+                release(memory_obj)
+            for memory_obj in memory_objs[len(futures) :]:
+                release(memory_obj)
+            raise error
+
+        try:
+            with self.disk_lock:
+                for key, memory_obj in zip(keys, results, strict=True):
+                    if memory_obj is not None and key in self.dict:
+                        self.cache_policy.update_on_hit(key, self.dict)
+        except BaseException:
+            for memory_obj in results:
+                release(memory_obj)
+            raise
         return results
 
     def _load_chunk_into_memory(
@@ -637,19 +838,20 @@ class LocalDiskBackend(StorageBackendInterface):
         try:
             buffer = memory_obj.byte_array
             self.read_file(key, buffer, path)
-
-            # Recover metadata (mirrors load_bytes_from_disk).
             with self.disk_lock:
                 disk_meta = self.dict.get(key)
                 if disk_meta is None:
-                    memory_obj.ref_count_down()
-                    return None
+                    raise KeyError(f"Disk metadata disappeared for {key}")
                 memory_obj.metadata.cached_positions = disk_meta.cached_positions
-
             return memory_obj
-        except Exception as e:
-            logger.error("Failed to load chunk from disk for key %s: %s", key, e)
-            memory_obj.ref_count_down()
+        except BaseException as exc:
+            try:
+                memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk read buffer", exc_info=True)
+            if not isinstance(exc, Exception):
+                raise
+            logger.error("Failed to load chunk from disk for key %s: %s", key, exc)
             return None
 
     async def batched_get_non_blocking(
@@ -663,6 +865,14 @@ class LocalDiskBackend(StorageBackendInterface):
             if isinstance(transfer_spec, dict)
             else None
         )
+        with self._lifecycle_condition:
+            rejected = self._close_started
+            if not rejected:
+                self._active_prefetches += 1
+        if rejected:
+            if leases is not None:
+                self.release_lookup_pin_lease(leases)
+            raise RuntimeError("Disk backend is closing")
 
         async def owned_read():
             try:
@@ -671,32 +881,50 @@ class LocalDiskBackend(StorageBackendInterface):
                 if leases is not None:
                     self.release_lookup_pin_lease(leases)
 
-        task = asyncio.create_task(owned_read())
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # The shielded read owns storage and staging buffers until it ends.
-            # Keep the caller's lifecycle active even if cancellation is repeated.
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
+            coro = owned_read()
             try:
-                objects = task.result()
-            except (Exception, asyncio.CancelledError):
-                objects = []
-            for obj in objects:
+                task = asyncio.create_task(coro)
+            except BaseException:
+                coro.close()
+                if leases is not None:
+                    self.release_lookup_pin_lease(leases)
+                raise
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Keep shutdown ownership until the protected read and its
+                # cancellation cleanup have both finished.
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
                 try:
-                    obj.unpin()
-                    obj.ref_count_down()
-                except Exception:
-                    logger.warning(
-                        "Failed to release abandoned disk buffer", exc_info=True
-                    )
-            raise
+                    objects = task.result()
+                except (Exception, asyncio.CancelledError):
+                    objects = []
+                for obj in objects:
+                    try:
+                        obj.unpin()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release abandoned disk pin", exc_info=True
+                        )
+                        continue
+                    try:
+                        obj.ref_count_down()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release abandoned disk buffer", exc_info=True
+                        )
+                raise
+        finally:
+            with self._lifecycle_condition:
+                self._active_prefetches -= 1
+                self._lifecycle_condition.notify_all()
 
     async def _batched_get_with_leases(
         self,
@@ -783,7 +1011,16 @@ class LocalDiskBackend(StorageBackendInterface):
 
             def execute_read(**kwargs):
                 started.set()
-                return self.batched_async_load_bytes_from_disk(**kwargs)
+                self._prefetch_worker_context.active = True
+                try:
+                    try:
+                        return self.batched_async_load_bytes_from_disk(**kwargs)
+                    except Exception:
+                        raise
+                    except BaseException as exc:
+                        raise RuntimeError("Disk prefetch worker terminated") from exc
+                finally:
+                    self._prefetch_worker_context.active = False
 
             try:
                 return await self.disk_worker.submit_task(
@@ -874,6 +1111,20 @@ class LocalDiskBackend(StorageBackendInterface):
         """
         size = 0
         usage_counted = False
+        staged_path = None
+        path = None
+
+        def cleanup_staging():
+            if staged_path is not None:
+                try:
+                    os.remove(staged_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.exception(
+                        "Failed to remove disk staging file %s", staged_path
+                    )
+
         try:
             kv_chunk = memory_obj.tensor
             assert kv_chunk is not None
@@ -885,38 +1136,55 @@ class LocalDiskBackend(StorageBackendInterface):
                 usage_counted = True
                 self.stats_monitor.update_local_storage_usage(self.usage)
 
-            # TODO(Jiayi): need to add ref count in disk memory object
-            self.write_file(buffer, path)
+            descriptor, staged_path = tempfile.mkstemp(
+                prefix=os.path.basename(path) + ".", suffix=".tmp", dir=self.path
+            )
+            os.close(descriptor)
+            self.write_file(buffer, staged_path)
+            physical_size = memory_obj.get_physical_size()
+            shape = memory_obj.metadata.shape
+            dtype = memory_obj.metadata.dtype
+            fmt = memory_obj.metadata.fmt
+            cached_positions = memory_obj.metadata.cached_positions
+            self.insert_key(
+                key,
+                physical_size,
+                shape,
+                dtype,
+                fmt,
+                cached_positions=cached_positions,
+                staged_path=staged_path,
+            )
         except Exception:
             logger.exception("Disk put failed for key %s", key)
             with self.disk_lock:
-                if usage_counted:
-                    self.usage -= size
+                published = False
+                if key in self.dict and staged_path is not None and path is not None:
                     try:
-                        self.stats_monitor.update_local_storage_usage(self.usage)
-                    except Exception:
-                        logger.exception("Failed to update disk usage after put error")
-                self.current_cache_size -= memory_obj.get_physical_size()
-                self.cache_policy.update_on_force_evict(key)
+                        published = os.path.samefile(staged_path, path)
+                    except OSError:
+                        pass
+                if not published:
+                    if usage_counted:
+                        self.usage -= size
+                        try:
+                            self.stats_monitor.update_local_storage_usage(self.usage)
+                        except Exception:
+                            logger.exception(
+                                "Failed to update disk usage after put error"
+                            )
+                    self.current_cache_size -= memory_obj.get_physical_size()
+                    if key not in self.dict:
+                        self.cache_policy.update_on_force_evict(key)
+            cleanup_staging()
+            try:
+                memory_obj.ref_count_down()
+            finally:
                 self.disk_worker.remove_put_task(key)
-            memory_obj.ref_count_down()
             return
 
-        # ref count down here because there's a ref_count_up in
-        # `submit_put_task` above.
-        # Ref count down better be before `insert_key` for testing
-        # purposes (e.g., testing mem_leak).
-        # TODO(Jiayi): This could be problematic if the
-        # freed memory object is immediately reused.
-        size = memory_obj.get_physical_size()
-        shape = memory_obj.metadata.shape
-        dtype = memory_obj.metadata.dtype
-        fmt = memory_obj.metadata.fmt
-        cached_positions = memory_obj.metadata.cached_positions
+        cleanup_staging()
         memory_obj.ref_count_down()
-
-        self.insert_key(key, size, shape, dtype, fmt, cached_positions=cached_positions)
-
         self.disk_worker.remove_put_task(key)
 
         # Call the completion callback if provided
@@ -940,23 +1208,37 @@ class LocalDiskBackend(StorageBackendInterface):
         taken before the read are updated under that lock. A failed read
         drops the staging buffer and the pin, and returns ``None``.
         """
+        failure: Optional[BaseException] = None
         try:
             self.read_file(key, memory_obj.byte_array, path)
-        except Exception:
-            logger.exception("Disk read failed for key %s", key)
+            with self.disk_lock:
+                meta = self.dict.get(key)
+                if meta is not pinned_meta:
+                    raise KeyError(f"Disk metadata changed for {key}")
+                memory_obj.metadata.cached_positions = meta.cached_positions
+        except BaseException as exc:
+            failure = exc
+        try:
             with self.disk_lock:
                 pinned_meta.unpin()
-            memory_obj.unpin()
-            memory_obj.ref_count_down()
-            return None
-        with self.disk_lock:
-            meta = self.dict.get(key)
-            pinned_meta.unpin()
-            if meta is not pinned_meta:
+        except Exception as exc:
+            logger.warning("Failed to release disk I/O pin", exc_info=True)
+            if failure is None:
+                failure = exc
+        if failure is not None:
+            try:
                 memory_obj.unpin()
-                memory_obj.ref_count_down()
-                return None
-            memory_obj.metadata.cached_positions = meta.cached_positions
+            except Exception:
+                logger.warning("Failed to release disk buffer pin", exc_info=True)
+            else:
+                try:
+                    memory_obj.ref_count_down()
+                except Exception:
+                    logger.warning("Failed to release disk buffer", exc_info=True)
+            if not isinstance(failure, Exception):
+                raise failure
+            logger.warning("Disk prefetch failed for %s: %s", key, failure)
+            return None
         return memory_obj
 
     def batched_async_load_bytes_from_disk(
@@ -980,24 +1262,84 @@ class LocalDiskBackend(StorageBackendInterface):
             with self.disk_lock:
                 pinned_metas = [self.dict[key] for key in keys]
         logger.debug("Executing `async_load_bytes` from disk.")
-        loaded = list(
-            self._read_thread_pool.map(
-                self._finish_prefetched_chunk,
-                paths,
-                keys,
-                memory_objs,
-                pinned_metas,
+
+        def read_one(path, key, memory_obj, pinned_meta):
+            self._prefetch_worker_context.active = True
+            try:
+                try:
+                    return self._finish_prefetched_chunk(
+                        path, key, memory_obj, pinned_meta
+                    ), None
+                except BaseException as exc:
+                    return None, exc
+            finally:
+                self._prefetch_worker_context.active = False
+
+        def release_buffer(memory_obj):
+            try:
+                memory_obj.unpin()
+            except Exception:
+                logger.warning("Failed to release disk buffer pin", exc_info=True)
+                return
+            try:
+                memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk buffer", exc_info=True)
+
+        futures = []
+        error: Optional[BaseException] = None
+        never_started = []
+        try:
+            if not (len(paths) == len(keys) == len(memory_objs) == len(pinned_metas)):
+                raise ValueError("Disk prefetch inputs have different lengths")
+            for path, key, memory_obj, pinned_meta in zip(
+                paths, keys, memory_objs, pinned_metas, strict=True
+            ):
+                futures.append(
+                    self._read_thread_pool.submit(
+                        read_one, path, key, memory_obj, pinned_meta
+                    )
+                )
+        except BaseException as exc:
+            error = exc
+            never_started.extend(
+                range(len(futures), max(len(memory_objs), len(pinned_metas)))
             )
-        )
+
+        loaded: list[Optional[MemoryObj]] = []
+        for index, future in enumerate(futures):
+            try:
+                memory_obj, task_error = future.result()
+            except BaseException as exc:
+                if future.cancelled():
+                    never_started.append(index)
+                memory_obj, task_error = None, exc
+            loaded.append(memory_obj)
+            if error is None and task_error is not None:
+                error = task_error
+
+        # All submitted reads are finished before their buffers are reclaimed.
+        for index in never_started:
+            if index < len(pinned_metas):
+                try:
+                    with self.disk_lock:
+                        pinned_metas[index].unpin()
+                except Exception:
+                    logger.warning("Failed to release disk I/O pin", exc_info=True)
+            if index < len(memory_objs):
+                release_buffer(memory_objs[index])
+
         prefix: list[MemoryObj] = []
-        for memory_obj in loaded:
-            if memory_obj is None:
-                break
-            prefix.append(memory_obj)
+        if error is None:
+            for memory_obj in loaded:
+                if memory_obj is None:
+                    break
+                prefix.append(memory_obj)
         for memory_obj in loaded[len(prefix) :]:
             if memory_obj is not None:
-                memory_obj.unpin()
-                memory_obj.ref_count_down()
+                release_buffer(memory_obj)
+        if error is not None:
+            raise RuntimeError("Disk prefetch worker terminated") from error
         return prefix
 
     def load_bytes_from_disk(
@@ -1037,11 +1379,15 @@ class LocalDiskBackend(StorageBackendInterface):
         size = len(buffer)
         if size % self.os_disk_bs != 0 or not self.use_odirect:
             with open(path, "wb") as f:
-                f.write(buffer)
+                written = f.write(buffer)
         else:
             fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o644)
-            os.write(fd, buffer)
-            os.close(fd)
+            try:
+                written = os.write(fd, buffer)
+            finally:
+                os.close(fd)
+        if written != size:
+            raise OSError(f"Short disk write: wrote {written} of {size} bytes")
         disk_write_time = time.time() - start_time
         if disk_write_time > 0:
             logger.debug(
@@ -1087,7 +1433,49 @@ class LocalDiskBackend(StorageBackendInterface):
         return self.local_cpu_backend
 
     def close(self) -> None:
-        self._read_thread_pool.shutdown(wait=True)
-        self.disk_worker.close()
-        if self.batched_msg_sender is not None:
-            self.batched_msg_sender.close()
+        context = getattr(self, "_prefetch_worker_context", None)
+        if context is not None and getattr(context, "active", False):
+            raise RuntimeError("Cannot close disk backend from its prefetch thread")
+        sync_context = getattr(self, "_sync_read_worker_context", None)
+        if sync_context is not None and getattr(sync_context, "active", False):
+            raise RuntimeError("Cannot close disk backend from its sync read thread")
+        is_put_thread = getattr(self.disk_worker, "is_put_thread", None)
+        if callable(is_put_thread) and is_put_thread() is True:
+            raise RuntimeError("Cannot close disk backend from its put thread")
+        check_context = getattr(self.disk_worker, "check_close_context", None)
+        if callable(check_context):
+            check_context()
+        with self._lifecycle_condition:
+            if getattr(self, "_sync_read_threads", {}).get(threading.get_ident(), 0):
+                raise RuntimeError("Cannot close disk backend from an active sync read")
+            if self._put_submission_threads.get(threading.get_ident(), 0):
+                raise RuntimeError(
+                    "Cannot close disk backend from an active put submission"
+                )
+            while self._closing:
+                self._lifecycle_condition.wait()
+            if self._closed:
+                return
+            self._close_started = True
+            self._closing = True
+            self._lifecycle_condition.wait_for(
+                lambda: (
+                    self._active_put_submissions == 0
+                    and getattr(self, "_active_prefetches", 0) == 0
+                    and getattr(self, "_active_sync_reads", 0) == 0
+                )
+            )
+        try:
+            self._read_thread_pool.shutdown(wait=True)
+            self.disk_worker.close()
+            if self.batched_msg_sender is not None:
+                self.batched_msg_sender.close()
+        except BaseException:
+            with self._lifecycle_condition:
+                self._closing = False
+                self._lifecycle_condition.notify_all()
+            raise
+        with self._lifecycle_condition:
+            self._closed = True
+            self._closing = False
+            self._lifecycle_condition.notify_all()
