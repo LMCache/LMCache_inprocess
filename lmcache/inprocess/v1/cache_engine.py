@@ -1630,6 +1630,21 @@ class LMCacheEngine:
                     EventType.LOADING, lookup_id, legacy_reservation
                 )
             raise
+
+        def log_lookup_failure(future):
+            if future.cancelled():
+                return
+            try:
+                future.result()
+            except Exception:
+                logger.warning(
+                    "Asynchronous lookup failed for request %s epoch %s",
+                    lookup_id,
+                    epoch,
+                    exc_info=True,
+                )
+
+        scheduled.add_done_callback(log_lookup_failure)
         if prefetch_reserved:
             scheduled.add_done_callback(
                 lambda _: self.storage_manager.finish_prefetch_query()

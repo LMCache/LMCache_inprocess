@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from concurrent.futures import Future
 from types import SimpleNamespace
 import asyncio
 import threading
@@ -389,7 +390,9 @@ def test_invalid_tier_lookup_only_rolls_back_its_registration(
         assert manager._tier_open == ({"req"} if other_epoch > 2 else set())
 
 
-def test_engine_invalid_tier_lookup_cleans_pre_registration(patch_review_method):
+def test_engine_invalid_tier_lookup_cleans_pre_registration(
+    patch_review_method, caplog
+):
     # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 
@@ -416,6 +419,11 @@ def test_engine_invalid_tier_lookup_cleans_pre_registration(patch_review_method)
     try:
         engine.async_lookup_and_prefetch("req", hashes=[], offsets=[], epoch=2)
         assert observed.wait(3)
+        for _ in range(300):
+            if any("Asynchronous lookup failed" in r.message for r in caplog.records):
+                break
+            threading.Event().wait(0.01)
+        assert any("Asynchronous lookup failed" in r.message for r in caplog.records)
         assert not manager._tier_active_epochs
         assert not manager._tier_epoch_inflight
         assert not manager._tier_open
@@ -423,3 +431,43 @@ def test_engine_invalid_tier_lookup_cleans_pre_registration(patch_review_method)
         manager.loop.call_soon_threadsafe(manager.loop.stop)
         thread.join(3)
         manager.loop.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+def test_engine_reports_background_lookup_failure_only(outcome, caplog, monkeypatch):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    manager = _manager(True, _Backend(0))
+    manager.loop = object()
+    scheduled = Future()
+
+    def schedule(coro, _loop):
+        coro.close()
+        return scheduled
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", schedule)
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.token_database = SimpleNamespace(process_tokens=lambda **_kwargs: [])
+    engine.retrieve_locations = None
+    engine.use_layerwise = False
+    try:
+        engine.async_lookup_and_prefetch("req", hashes=[], offsets=[], epoch=42)
+        if outcome == "success":
+            scheduled.set_result(None)
+        elif outcome == "failure":
+            scheduled.set_exception(ValueError("injected lookup failure"))
+        else:
+            scheduled.cancel()
+        records = [
+            r for r in caplog.records if "Asynchronous lookup failed" in r.message
+        ]
+        if outcome == "failure":
+            assert len(records) == 1
+            assert "req" in records[0].message and "42" in records[0].message
+            assert isinstance(records[0].exc_info[1], ValueError)
+        else:
+            assert not records
+    finally:
+        manager.rollback_tier_lookup_start("req", 42)
