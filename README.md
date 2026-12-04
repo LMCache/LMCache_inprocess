@@ -24,6 +24,8 @@ One cross-process test uses the actual async lookup server, client methods,
 ZMQ IPC and msgpack, with a controlled worker engine and token database.
 Newly sent lookups are given one scheduler turn before a pending result may be
 cancelled for recomputation; actual timing and throughput remain unverified.
+Epoch registration, response aggregation and cancellation now share a lock;
+partial message-send failures still need handling.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 

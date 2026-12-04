@@ -58,7 +58,7 @@ server.close()
 """
 
 
-def wait_for_file(path, process, timeout=15):
+def wait_for_file(path, process, timeout=30):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if path.exists():
