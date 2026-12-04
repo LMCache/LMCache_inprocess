@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | 1 | blocker | Unconditional pre-evict/drop drops every store when pre_evict_for_save returns 0 (PD, Maru, local_cpu off, hidden free list) | 保存准入不可用时的回退计划；适配器与实际引擎准入方法的受控组合测试见 [验证计划](pr35-save-fallback-integration-plan.md)，真实 PD/GPU 未验证 |
 | 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | `test_pr35_unused_prefetch.py` 覆盖无法读取、逐层、blending、正在进行及缺失注意力元数据；普通引擎关闭的未消费结果和失败重试见 [计划](pr35-close-unconsumed-prefetch-plan.md)。真实 GPU/vLLM 与全部并发交错尚未验证 |
-| 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | 上游 `5ce4eeb` 已合入当前分支；固定依赖环境下 wheel 冒烟 6 项及导入检查通过。上游 dev、其他 Python 版本和真实 CI 仍未验证 |
+| 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | 上游 `5ce4eeb` 已合入当前分支；安装后分别使用 LMCache 0.5.9 和 dev `b9e597f` 的 CPU 构建，冒烟测试均为 6 项通过，dev 的两个命令入口帮助正常。vLLM 为替身，其他 Python 版本及 GitHub CI 仍未验证 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | tier 查询和读取交接的线程同步计划 |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
 | 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计及命中率限制包装见 [统计计划](pr35-split-statistics-plan.md) 和 [限额计划](pr35-split-hit-limit-plan.md)，bypass 与外部客户端仍待处理 |
@@ -60,3 +60,9 @@
 - 旧协议同 ID 重用时无法辨别极迟响应；取消记录超过 TTL/容量后无法保证拦截；持续释放失败可能积压。后台关闭的极端交错仍需检查。
 - P2P/远程等后端及逐层/blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
 - 编号 1–44 均需在最终差异上逐条核实，现有测试和链接不代表全部问题已经解决。没有代用户发送新的维护者回复。
+
+
+## 依赖兼容补充验证（2026-12-05）
+
+- Python 3.12、CPU 环境从已安装的 in-process wheel 运行 smoke：LMCache 0.5.9 wheel 6 项通过。
+- 上游 LMCache dev `b9e597f82779e147747735bd420951d601e51036` 使用 `NO_GPU_EXT=1` 编译安装后，smoke 6 项通过，controller 与 standalone 的 `--help` 通过。测试复用了本地依赖并使用 vLLM 替身，不能证明真实 GPU 推理或其他 Python 版本兼容。
