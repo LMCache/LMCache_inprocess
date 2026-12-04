@@ -1533,17 +1533,40 @@ class StorageManager:
         if loop is None or not loop.is_running():
             return
 
+        try:
+            retained = self.begin_prefetch_query() is True
+        except RuntimeError:
+            return
+
         def _kick() -> None:
-            task = self._tier_drain_task
-            if task is not None and not task.done():
-                self._tier_drain_again = True
-                return
-            self._tier_drain_again = False
-            self._tier_drain_task = loop.create_task(self._tier_drain_once())
+            try:
+                task = self._tier_drain_task
+                if task is not None and not task.done():
+                    self._tier_drain_again = True
+                    if retained:
+                        self.finish_prefetch_query()
+                    return
+                self._tier_drain_again = False
+                coroutine = self._tier_drain_once()
+                try:
+                    self._tier_drain_task = loop.create_task(coroutine)
+                except BaseException:
+                    coroutine.close()
+                    raise
+                if retained:
+                    self._tier_drain_task.add_done_callback(
+                        lambda _: self.finish_prefetch_query()
+                    )
+            except BaseException:
+                if retained:
+                    self.finish_prefetch_query()
+                logger.warning("Failed to start tier queue drain", exc_info=True)
 
         try:
             loop.call_soon_threadsafe(_kick)
         except RuntimeError:
+            if retained:
+                self.finish_prefetch_query()
             logger.warning("Failed to schedule tier queue drain", exc_info=True)
             return
 
@@ -1628,6 +1651,7 @@ class StorageManager:
             self.tier_queue.finish(lookup_id)
             self._unpin_tier_load(load)
             return
+        retained = self.retain_prefetch_continuation() is True
         loading_tasks = []
         loading_task_keys: list[list[CacheEngineKey]] = []
         try:
@@ -1690,12 +1714,21 @@ class StorageManager:
                 if self._split_metadata_lookup_enabled():
                     self._send_tier_ack(lookup_id, 0, "preloaded", load.epoch)
             finally:
-                if tracker is not None:
-                    if loading_tasks:
-                        group = asyncio.gather(*loading_tasks, return_exceptions=True)
-                        group.add_done_callback(lambda _: tracker.finish_background())
-                    else:
+                if loading_tasks and (tracker is not None or retained):
+                    group = asyncio.gather(*loading_tasks, return_exceptions=True)
+
+                    def finish_failed(_):
+                        if tracker is not None:
+                            tracker.finish_background()
+                        if retained:
+                            self.finish_prefetch_query()
+
+                    group.add_done_callback(finish_failed)
+                else:
+                    if tracker is not None:
                         tracker.finish_background()
+                    if retained:
+                        self.finish_prefetch_query()
             raise
 
         setattr(all_done, LOADING_EPOCH_ATTR, int(load.epoch))
@@ -1730,6 +1763,8 @@ class StorageManager:
             finally:
                 if tracker is not None:
                     tracker.finish_background()
+                if retained:
+                    self.finish_prefetch_query()
 
         all_done.add_done_callback(finish_tier)
         try:
@@ -2675,6 +2710,13 @@ class StorageManager:
     def _close_locked(self) -> None:
         logger.info("Closing StorageManager...")
         self._begin_prefetch_shutdown()
+        queue = getattr(self, "tier_queue", None)
+        if (
+            self._split_metadata_lookup_enabled()
+            and queue is not None
+            and queue.has_waiting()
+        ):
+            self.release_waiting_tier_loads_for_close()
         if not self.retry_prefetch_releases():
             raise RuntimeError("Cannot close with failed prefetch releases")
         closed = getattr(self, "_closed_backends", None)

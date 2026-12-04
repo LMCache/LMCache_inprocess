@@ -400,3 +400,131 @@ def test_cancelled_aggregate_keeps_backend_open_until_child_reclaimed():
         backend.close.assert_called_once_with()
 
     asyncio.run(run())
+
+
+def test_split_read_keeps_backend_open_until_callback():
+    import asyncio
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.event_manager import EventManager
+    from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
+
+    class Backend:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.gate = asyncio.Event()
+            self.close = MagicMock()
+
+        async def batched_get_non_blocking(self, *_args):
+            self.started.set()
+            await self.gate.wait()
+            return []
+
+    async def run():
+        backend = Backend()
+        manager = _manager(True, backend)
+        manager._prefetch_lifecycle_lock = threading.Lock()
+        manager._prefetch_inflight = 0
+        manager._prefetch_closing = False
+        manager.storage_backends = {"backend": backend}
+        manager.event_manager = EventManager()
+        manager.async_serializer = SimpleNamespace(run=lambda coro, _n: coro)
+        manager.thread = MagicMock()
+        manager.thread.is_alive.return_value = False
+        load = TierLoad(
+            num_chunks=1,
+            tiers=[TierRead(backend, ["key"], 1, [0, 4])],
+            cum_chunk_lengths_total=[0, 4],
+            tier_expected_chunks=[1],
+            keys_per_chunk=1,
+            epoch=1,
+            owns_lookup_pins=False,
+        )
+        assert manager.tier_queue.note_lookup("r", 4, load)[0]
+        assert manager.tier_queue.take_next_fitting(lambda _load: True) is not None
+        assert manager.begin_prefetch_query()
+        manager._launch_tier_get("r", load)
+        manager.finish_prefetch_query()
+        await asyncio.wait_for(backend.started.wait(), 3)
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            manager.close()
+        backend.close.assert_not_called()
+        backend.gate.set()
+        for _ in range(100):
+            if not manager._prefetch_inflight:
+                break
+            await asyncio.sleep(0.01)
+        assert not manager._prefetch_inflight
+        manager.close()
+        backend.close.assert_called_once_with()
+
+    asyncio.run(run())
+
+
+def test_close_discards_unpinned_queued_split_load():
+    from lmcache.inprocess.v1.tier_pipeline import TierLoad
+
+    manager = _manager(True, _Backend(0))
+    manager._prefetch_lifecycle_lock = threading.Lock()
+    manager._prefetch_inflight = 0
+    manager._prefetch_closing = False
+    manager.storage_backends = {}
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    load = TierLoad(
+        num_chunks=1,
+        tiers=[],
+        cum_chunk_lengths_total=[0, 4],
+        tier_expected_chunks=[1],
+        keys_per_chunk=1,
+        owns_lookup_pins=False,
+    )
+    assert manager.tier_queue.note_lookup("r", 4, load)[0]
+    manager.close()
+    assert not manager.tier_queue.has_waiting()
+
+
+def test_close_blocks_while_split_drain_is_queued():
+    import asyncio
+    from types import SimpleNamespace
+    from lmcache.inprocess.v1.tier_pipeline import TierLoad
+
+    async def run():
+        manager = _manager(True, _Backend(0))
+        manager._prefetch_lifecycle_lock = threading.Lock()
+        manager._prefetch_inflight = 0
+        manager._prefetch_closing = False
+        manager._tier_drain_task = None
+        manager._tier_drain_again = False
+        manager._aligned_chunk_bytes = lambda: 4
+        manager._preload_allocatable_bytes = lambda: 0
+        manager.storage_backends = {}
+        manager.thread = MagicMock()
+        manager.thread.is_alive.return_value = False
+        callbacks = []
+        manager.loop = SimpleNamespace(
+            is_running=lambda: True,
+            call_soon_threadsafe=callbacks.append,
+            create_task=asyncio.create_task,
+            stop=lambda: None,
+        )
+        load = TierLoad(
+            num_chunks=1,
+            tiers=[],
+            cum_chunk_lengths_total=[0, 4],
+            tier_expected_chunks=[1],
+            keys_per_chunk=1,
+            owns_lookup_pins=False,
+        )
+        assert manager.tier_queue.note_lookup("r", 4, load)[0]
+        manager._schedule_tier_drain()
+        assert len(callbacks) == 1
+        with pytest.raises(RuntimeError, match="prefetch queries are active"):
+            manager.close()
+        callbacks.pop()()
+        await manager._tier_drain_task
+        await asyncio.sleep(0)
+        assert manager._prefetch_inflight == 0
+        manager.close()
+        assert not manager.tier_queue.has_waiting()
+
+    asyncio.run(run())
