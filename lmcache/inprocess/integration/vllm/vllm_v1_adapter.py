@@ -40,7 +40,10 @@ from lmcache.inprocess.integration.vllm.vllm_service_factory import (
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.compute.blend import LMCBlenderBuilder
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    validate_split_lookup_config,
+)
 from lmcache.inprocess.v1.config_base import validate_and_set_config_value
 from lmcache.inprocess.v1.manager import LMCacheManager
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
@@ -487,10 +490,22 @@ class LMCacheConnectorV1Impl:
             "LMCache v1 configuration is should be passed for vLLM v1."
         )
         self._apply_extra_config(config, vllm_config)
+        validate_split_lookup_config(config)
         self.config = config
 
         service_factory = VllmServiceFactory(config, vllm_config, role.name.lower())
         self._manager = LMCacheManager(config, service_factory, connector=self)
+
+        if (
+            role == KVConnectorRole.SCHEDULER
+            and config.split_metadata_lookup
+            and config.enable_async_loading
+        ):
+            try:
+                self._validate_split_lookup_client()
+            except ValueError:
+                self._manager.stop_services()
+                raise
 
         # Start services managed by LMCacheManager
         self._manager.start_services()
@@ -1549,6 +1564,27 @@ class LMCacheConnectorV1Impl:
         logger.info("Starting LMCacheConnector shutdown...")
         self._detach_tier_schedule_bridge()
         self._manager.stop_services()
+
+    def _validate_split_lookup_client(self) -> None:
+        client = self.lookup_client
+        methods = (
+            "lookup_phase", "lookup_offered_at", "preloaded_tokens",
+            "submit_lookup", "cancel_lookup",
+        )
+        missing = [
+            name for name in methods if not callable(getattr(client, name, None))
+        ]
+        admission = getattr(client, "tier_admission", None)
+        missing.extend(
+            f"tier_admission.{name}"
+            for name in ("inflight", "queued", "phase", "retire", "has_ready")
+            if not callable(getattr(admission, name, None))
+        )
+        if missing:
+            raise ValueError(
+                "split_metadata_lookup requires a compatible lookup client; missing: "
+                + ", ".join(missing)
+            )
 
     def _split_metadata_lookup_enabled(self) -> bool:
         cfg = getattr(self, "config", None)

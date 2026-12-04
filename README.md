@@ -75,6 +75,18 @@ stubs. Ruff, Python compilation, source/wheel builds and package checks
 passed. Overlapping generations, backend stalls, message loss and actual
 vLLM/GPU behavior remain unverified. This change is local and not pushed.
 
+### Split lookup client compatibility
+
+When split lookup and async loading are both enabled, scheduler bypass,
+chunk statistics, hit/miss limiting and external lookup clients are rejected
+because they do not implement the split protocol. Scheduler initialization also
+checks actual client and admission capabilities before starting services and
+closes the manager on failure. Legacy modes remain available when split lookup
+is off. Configuration, startup and related regressions passed 164 tests with
+vLLM/device stubs; Ruff, Python compilation, source/wheel builds and package
+checks passed. Support for these client combinations and real vLLM/multiprocess
+validation remain open. This change is local and not pushed.
+
 ### Unused asynchronous prefetch
 
 At `wait_for_save`, async requests without a usable load specification, or

@@ -687,6 +687,26 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
 }
 
 
+def validate_split_lookup_config(config) -> None:
+    """Reject lookup client modes that do not support the split protocol."""
+    if not (
+        getattr(config, "split_metadata_lookup", False)
+        and getattr(config, "enable_async_loading", False)
+    ):
+        return
+    ratio = getattr(config, "hit_miss_ratio", None)
+    if (
+        getattr(config, "enable_scheduler_bypass_lookup", False)
+        or getattr(config, "enable_chunk_statistics", False)
+        or (ratio is not None and 0 <= ratio <= 1)
+        or getattr(config, "external_lookup_client", None) is not None
+    ):
+        raise ValueError(
+            "split_metadata_lookup does not support scheduler bypass, chunk "
+            "statistics, hit/miss limiting, or external lookup clients"
+        )
+
+
 # Specialized methods that are unique to LMCacheEngineConfig
 def _validate_config(self):
     """Validate configuration"""
@@ -700,6 +720,8 @@ def _validate_config(self):
     #         "CPU memory fragmentation"
     #     )
     #     self.save_unfull_chunk = False
+
+    validate_split_lookup_config(self)
 
     if self.min_retrieve_tokens < 0:
         raise ValueError(
