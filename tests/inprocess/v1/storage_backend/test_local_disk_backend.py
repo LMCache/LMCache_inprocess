@@ -2,6 +2,7 @@
 # Standard
 from unittest.mock import MagicMock, patch
 import asyncio
+import errno
 import os
 import shutil
 import tempfile
@@ -477,6 +478,45 @@ class TestGetBlockingCachePolicyUpdate:
         assert result is None
         mock_update.assert_not_called()
         local_disk_backend.local_cpu_backend.memory_allocator.close()
+
+
+def test_direct_put_with_real_cpu_allocator(local_disk_backend, async_loop):
+    backend = local_disk_backend
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT is unavailable")
+    backend.use_odirect = True
+    size = backend.os_disk_bs
+    shape = torch.Size([size])
+    obj = backend.local_cpu_backend.allocate(shape, torch.uint8, MemoryFormat.KV_2LTD)
+    assert obj is not None
+    data = bytes(index % 251 for index in range(size))
+    obj.byte_array.cast("B")[:] = data
+    assert obj.get_ref_count() == 1
+    key = create_test_key(9877)
+    final = backend._key_to_path(key)
+    probe = os.path.join(backend.path, "direct-probe")
+    finished = threading.Event()
+    try:
+        try:
+            backend.write_file(obj.byte_array, probe)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                pytest.skip(f"O_DIRECT unavailable on test filesystem: {exc}")
+            raise
+        os.remove(probe)
+        backend.submit_put_task(key, obj, on_complete_callback=lambda _: finished.set())
+        assert finished.wait(5)
+        assert not backend.disk_worker.exists_in_put_tasks(key)
+        assert backend.contains(key)
+        with open(final, "rb") as stream:
+            assert stream.read() == data
+        assert obj.get_ref_count() == 1
+        assert not [name for name in os.listdir(backend.path) if name.endswith(".tmp")]
+    finally:
+        if os.path.exists(probe):
+            os.remove(probe)
+        async_loop.run_until_complete(asyncio.to_thread(backend.close))
+        obj.ref_count_down()
 
 
 class TestBatchedGetBlocking:

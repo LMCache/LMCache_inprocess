@@ -115,3 +115,9 @@ write_file 对 os.write 的返回字节数未检查，且异常时文件描述�
 在支持 O_DIRECT 的 WSL 临时文件系统使用真实写线程池、页对齐 mmap 缓冲和真实磁盘文件，经过 submit_put_task、暂存写、无覆盖硬链接和元数据发布；核对最终字节、容量、引用、在途标记及无暂存残留。内存对象使用计数替身，不覆盖 GPU/真实 LMCache 分配器。运行磁盘和存储回归、编译构建并本地提交。
 
 结果：WSL 临时文件系统支持 O_DIRECT，真实写线程池使用页对齐 mmap 经暂存文件和硬链接发布，最终字节一致、暂存消失、容量和引用归属正确；磁盘及存储回归 79 项无跳过，Ruff、compileall、构建和 twine 通过。内存对象计数为替身，其他文件系统、真实 LMCache 分配器及 GPU 未验证。
+
+## 真实 CPU 分配器 O_DIRECT 写入验证计划
+
+使用项目真实 LocalCPUBackend 和 MixedMemoryAllocator 分配对齐对象，通过 LocalDiskBackend 实际写线程、暂存及无覆盖发布执行 O_DIRECT；检查文件字节、引用计数、容量、在途标记及暂存清理。先检查本文件系统支持，若不支持明确跳过；此测试不验证 GPU、其他文件系统或进程崩溃。运行磁盘/存储回归、编译构建、本地提交。
+
+结果：WSL 本地临时文件系统上，真实 LocalCPUBackend/MixedMemoryAllocator 对象经 O_DIRECT、写线程、暂存和发布，读回字节及引用计数正确，暂存清理完成；磁盘及存储回归 80 项无跳过，Ruff、compileall、构建与 twine 通过。首次测试的 memoryview 格式需转换；另发现存储事件循环未运行时直接同步关闭会等待，测试通过运行事件循环并在其他线程关闭才完成。关闭与停止事件循环顺序及 GPU/其他文件系统仍需处理或验证。
