@@ -2794,7 +2794,11 @@ class StorageManager:
         closed = getattr(self, "_closed_backends", None)
         if closed is None:
             closed = self._closed_backends = {}
-        for name, backend in self.storage_backends.items():
+        # Backends may still use CPU-allocated buffers while their close waits
+        # for outstanding work; release the shared allocator last.
+        backends = list(self.storage_backends.items())
+        backends.sort(key=lambda item: item[0] == "LocalCPUBackend")
+        for name, backend in backends:
             if closed.get(name) is backend:
                 continue
             try:

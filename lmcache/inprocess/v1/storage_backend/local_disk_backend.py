@@ -594,7 +594,15 @@ class LocalDiskBackend(StorageBackendInterface):
                     self.batched_remove(evict_keys, force=False)
 
                 self.current_cache_size += required_size
-                self.cache_policy.update_on_put(key)
+                try:
+                    self.cache_policy.update_on_put(key)
+                except BaseException:
+                    self.current_cache_size -= required_size
+                    try:
+                        self.cache_policy.update_on_force_evict(key)
+                    except Exception:
+                        logger.warning("Failed to roll back disk policy", exc_info=True)
+                    raise
                 admission_succeeded = True
         finally:
             if task_registered and not admission_succeeded:
@@ -611,12 +619,16 @@ class LocalDiskBackend(StorageBackendInterface):
             )
         except Exception:
             logger.exception("Failed to submit disk put for key %s", key)
-            if ref_acquired:
-                memory_obj.ref_count_down()
             with self.disk_lock:
                 self.current_cache_size -= required_size
-                self.cache_policy.update_on_force_evict(key)
-                self.disk_worker.remove_put_task(key)
+                try:
+                    self.cache_policy.update_on_force_evict(key)
+                except Exception:
+                    logger.warning("Failed to roll back disk policy", exc_info=True)
+                finally:
+                    self.disk_worker.remove_put_task(key)
+            if ref_acquired:
+                self._release_disk_reference(key, memory_obj)
 
     # TODO(Jiayi): enable real batching
     def batched_submit_put_task(
@@ -1091,7 +1103,8 @@ class LocalDiskBackend(StorageBackendInterface):
         with self._lifecycle_condition:
             queue = getattr(self, "_rollback_release_queue", None)
             if queue is None:
-                queue = getattr(self.local_cpu_backend, "prefetch_release_queue", None)
+                cpu = getattr(self, "local_cpu_backend", None)
+                queue = getattr(cpu, "prefetch_release_queue", None)
                 if queue is None:
                     queue = PrefetchReleaseQueue()
                 self._rollback_release_queue = queue
@@ -1129,6 +1142,9 @@ class LocalDiskBackend(StorageBackendInterface):
 
     def _release_disk_buffer(self, key, memory_obj: MemoryObj) -> None:
         self._disk_release_queue().add([(key, memory_obj, True)])
+
+    def _release_disk_reference(self, key, memory_obj: MemoryObj) -> None:
+        self._disk_release_queue().add([(key, memory_obj, False)])
 
     def release_lookup_pin_lease(self, leases: list[DiskLookupPinLease]) -> None:
         with self.disk_lock:
@@ -1226,14 +1242,16 @@ class LocalDiskBackend(StorageBackendInterface):
                         self.cache_policy.update_on_force_evict(key)
             cleanup_staging()
             try:
-                memory_obj.ref_count_down()
+                self._release_disk_reference(key, memory_obj)
             finally:
                 self.disk_worker.remove_put_task(key)
             return
 
         cleanup_staging()
-        memory_obj.ref_count_down()
-        self.disk_worker.remove_put_task(key)
+        try:
+            self._release_disk_reference(key, memory_obj)
+        finally:
+            self.disk_worker.remove_put_task(key)
 
         # Call the completion callback if provided
         if on_complete_callback is not None:
@@ -1507,6 +1525,10 @@ class LocalDiskBackend(StorageBackendInterface):
                 raise RuntimeError("Cannot close with failed disk pin releases")
             self._read_thread_pool.shutdown(wait=True)
             self.disk_worker.close()
+            # A put may have handed off a failed release while close waited.
+            queue = getattr(self, "_rollback_release_queue", None)
+            if queue is not None and not queue.retry():
+                raise RuntimeError("Cannot close with failed disk pin releases")
             if self.batched_msg_sender is not None:
                 self.batched_msg_sender.close()
         except BaseException:

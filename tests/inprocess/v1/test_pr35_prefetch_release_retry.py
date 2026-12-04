@@ -953,3 +953,27 @@ def test_dynamic_backend_close_failure_keeps_backend_for_retry(operation, monkey
         assert manager.storage_backends["LocalCPUBackend"] is replacement
         assert manager.local_cpu_backend is replacement
         factory.assert_called_once()
+
+
+def test_storage_close_keeps_cpu_allocator_until_dependent_backend_closes():
+    manager = _manager(True, _Backend(0))
+    cpu, disk = MagicMock(), MagicMock()
+    order = []
+    attempts = {"count": 0}
+
+    def close_disk():
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("disk busy")
+        order.append("disk")
+
+    disk.close.side_effect = close_disk
+    cpu.close.side_effect = lambda: order.append("cpu")
+    manager.storage_backends = {"LocalCPUBackend": cpu, "LocalDiskBackend": disk}
+    manager.thread = MagicMock()
+    manager.thread.is_alive.return_value = False
+    with pytest.raises(RuntimeError, match="disk busy"):
+        manager.close()
+    cpu.close.assert_not_called()
+    manager.close()
+    assert order == ["disk", "cpu"]

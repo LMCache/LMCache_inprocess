@@ -189,7 +189,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   the engine-to-storage-manager repeat-read path. Failed CPU lookup pin rollbacks
   are retained for retry without affecting independently held pins; disk lookup
   pin rollbacks and failed disk prefetch buffer releases use the same retry
-  mechanism, including preparation failures and cancelled reads. Empty layerwise
+  mechanism, including preparation failures and cancelled reads. Failed disk
+  write reference releases are retried after capacity and task rollback; the
+  shared CPU allocator closes after dependent backends. Empty layerwise
   lookups return an empty mask without starting a device transfer. Layerwise
   reads retain references through device synchronization and preserve pins
   owned by other requests; abandoned reads hand their results to cleanup.

@@ -1243,3 +1243,91 @@ def test_failed_write_drops_ref_and_put_task(patch_review_method) -> None:
     assert key not in backend.cache_policy.key_to_freq
     assert not backend.cache_policy.freq_to_keys
     memory_obj.ref_count_down.assert_called_once_with()
+
+
+def test_submit_failure_keeps_failed_reference_for_retry(patch_review_method):
+    key = _create_key(800)
+    backend = _create_backend(
+        patch_review_method, current_cache_size=7, max_cache_size=100, entries={}
+    )
+    backend._read_thread_pool = MagicMock()
+    backend.disk_worker.close = MagicMock()
+    backend.batched_msg_sender = None
+    obj = _create_memory_obj(10)
+    obj.is_pinned = True
+    obj.ref_count_down.side_effect = RuntimeError("release")
+    backend.disk_worker.submit_put.side_effect = RuntimeError("submit")
+
+    backend.submit_put_task(key, obj)
+
+    assert backend.current_cache_size == 7
+    assert key not in backend.disk_worker.put_tasks
+    assert backend._rollback_release_queue.pending_count() == 1
+    obj.unpin.assert_not_called()
+    with pytest.raises(RuntimeError, match="failed disk pin releases"):
+        backend.close()
+    backend.disk_worker.close.assert_not_called()
+    obj.ref_count_down.side_effect = None
+    backend.close()
+    assert backend._rollback_release_queue.pending_count() == 0
+    obj.unpin.assert_not_called()
+
+
+def test_disk_put_policy_failure_rolls_back_capacity(patch_review_method):
+    key = _create_key(801)
+    backend = _create_backend(
+        patch_review_method, current_cache_size=7, max_cache_size=100, entries={}
+    )
+    obj = _create_memory_obj(10)
+    backend.cache_policy.update_on_put.side_effect = RuntimeError("policy")
+    backend.cache_policy.update_on_force_evict.side_effect = RuntimeError("rollback")
+    with pytest.raises(RuntimeError, match="policy"):
+        backend.submit_put_task(key, obj)
+    assert backend.current_cache_size == 7
+    assert key not in backend.disk_worker.put_tasks
+    obj.ref_count_up.assert_not_called()
+
+
+def test_disk_close_rechecks_releases_after_put_worker_stops(patch_review_method):
+    key = _create_key(802)
+    backend = _create_backend(
+        patch_review_method, current_cache_size=0, max_cache_size=100, entries={}
+    )
+    backend._read_thread_pool = MagicMock()
+    backend.batched_msg_sender = None
+    obj = _create_memory_obj(10)
+    obj.ref_count_down.side_effect = RuntimeError("release")
+    backend.disk_worker.close = MagicMock(
+        side_effect=lambda: backend._release_disk_reference(key, obj)
+    )
+    with pytest.raises(RuntimeError, match="failed disk pin releases"):
+        backend.close()
+    assert not backend._closed
+    assert backend._rollback_release_queue.pending_count() == 1
+    obj.ref_count_down.side_effect = None
+    backend.disk_worker.close.side_effect = None
+    backend.close()
+    assert backend._closed
+    assert backend._rollback_release_queue.pending_count() == 0
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_completed_disk_put_retains_failed_reference(patch_review_method, write_fails):
+    worker = _create_worker(patch_review_method)
+    backend = _save_backend(worker)
+    backend.current_cache_size = 10
+    key = _create_key(803)
+    worker.put_tasks.add(key)
+    obj = _save_memory_obj(10)
+    obj.ref_count_down.side_effect = RuntimeError("release")
+    with patch.object(
+        backend,
+        "write_file",
+        side_effect=RuntimeError("write") if write_fails else None,
+    ):
+        backend.async_save_bytes_to_disk(key, obj)
+    assert key not in worker.put_tasks
+    assert (key in backend.dict) is (not write_fails)
+    assert backend._rollback_release_queue.pending_count() == 1
+    obj.ref_count_down.side_effect = None
+    assert backend._rollback_release_queue.retry()
