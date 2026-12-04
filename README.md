@@ -5,11 +5,12 @@
 ### Disk prefetch prefix split candidate
 
 A second standalone local candidate at `.git/pr35-disk-prefix-candidate`
-uses upstream `15b228d` and commit `7034094`. It isolates preparation-stage
-missing-key, staging-allocation and rollback handling; 91 isolated WSL storage
-tests passed with 23 disk-worker teardown warnings. Ruff, Python compilation,
-source/wheel builds and package checks passed. Read-time exceptions and
-metadata replacement require further work; the candidate is not pushed.
+uses upstream `15b228d` and is now at `d333baf`. It handles preparation-stage
+misses as well as missing files, short reads and metadata replacement during
+reading. Its 99 isolated WSL storage tests passed with 23 disk-worker teardown
+warnings; Ruff, Python compilation, source/wheel builds and package checks
+passed. Task submission/cancellation and lookup-pin ownership remain outside
+the candidate, which has not been pushed.
 
 ### Failed transfer device identity
 
