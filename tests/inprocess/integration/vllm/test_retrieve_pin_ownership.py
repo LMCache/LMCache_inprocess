@@ -1288,6 +1288,33 @@ def test_engine_close_retires_injected_lease(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+def test_engine_close_rejects_ongoing_prefetch_and_retries(cache_case):
+    engine = cache_case.engine
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.storage_manager = MagicMock()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        assert engine.event_manager.add_event(EventType.LOADING, "A", future)[0]
+        with pytest.raises(RuntimeError, match="prefetch events are ongoing"):
+            engine.close()
+        engine.storage_manager.close.assert_not_called()
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.ONGOING
+        )
+        future.set_result([])
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "A", EventStatus.DONE
+        )
+        engine.close()
+        engine.storage_manager.close.assert_called_once()
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.NOT_FOUND
+        )
+    finally:
+        loop.close()
+
+
 def test_engine_close_reclaims_unclaimed_event_and_existing_lease(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     engine._repeat_retrieval_leases = RetrievalLeases()

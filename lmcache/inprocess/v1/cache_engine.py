@@ -38,6 +38,7 @@ from lmcache.inprocess.v1.event_manager import (
     LOADING_EPOCH_ATTR,
     PREFETCH_PIN_OWNERSHIP_ATTR,
     EventManager,
+    EventStatus,
     EventType,
     prefetch_owns_pin,
     prefetch_pin_owner,
@@ -1999,6 +2000,10 @@ class LMCacheEngine:
                 raise RuntimeError("Cannot close engine from the storage event loop")
             timeout = getattr(self.config, "blocking_timeout_secs", None)
             leases.stop_and_wait(timeout=timeout)
+            if self.event_manager.get_events_count_by_status(
+                EventType.LOADING, EventStatus.ONGOING
+            ):
+                raise RuntimeError("Cannot close while prefetch events are ongoing")
 
         if not self._reclaim_failed_transfers():
             raise RuntimeError(
