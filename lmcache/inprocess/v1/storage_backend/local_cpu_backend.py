@@ -221,6 +221,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # (only one worker per cache engine)
         self.keys_in_request: List[CacheEngineKey] = []
         self._lookup_pin_leases: dict[int, list[CpuLookupPinLease]] = {}
+        self._deferred_removals: dict[CacheEngineKey, MemoryObj] = {}
 
         # Batched message sender for controller communication
         self.batched_msg_sender: Optional[BatchedMessageSender] = None
@@ -485,7 +486,42 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 return False
             memory_obj = self.hot_cache[key]
             memory_obj.unpin()
+            self._finish_deferred_removal_locked(key, memory_obj)
             return True
+
+    def _finish_deferred_removal_locked(self, key, memory_obj) -> bool:
+        pending = getattr(self, "_deferred_removals", {})
+        if pending.get(key) is not memory_obj:
+            return False
+        if self.hot_cache.get(key) is not memory_obj:
+            pending.pop(key, None)
+            return False
+        if memory_obj.is_pinned:
+            return False
+        pending.pop(key, None)
+        try:
+            return self.remove(key, force=False)
+        finally:
+            self.cache_policy.update_on_force_evict(key)
+
+    def request_remove_if_owned(
+        self, key: CacheEngineKey, memory_obj: MemoryObj
+    ) -> bool:
+        """Request removal without clearing other holders' pins."""
+        with self.cpu_lock:
+            if self.hot_cache.get(key) is not memory_obj:
+                return False
+            if not hasattr(self, "_deferred_removals"):
+                self._deferred_removals = {}
+            self._deferred_removals[key] = memory_obj
+            self._finish_deferred_removal_locked(key, memory_obj)
+            return True
+
+    def reap_deferred_removals(self) -> None:
+        """Recheck requests after direct object unpins outside this backend."""
+        with self.cpu_lock:
+            for key, obj in list(getattr(self, "_deferred_removals", {}).items()):
+                self._finish_deferred_removal_locked(key, obj)
 
     def remove(self, key: CacheEngineKey, force: bool = True) -> bool:
         """
@@ -508,6 +544,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 return False
 
             memory_obj = self.hot_cache.pop(key)
+            pending = getattr(self, "_deferred_removals", {})
+            if pending.get(key) is memory_obj:
+                pending.pop(key, None)
             if force:
                 for lease in self._lookup_pin_leases.pop(id(memory_obj), []):
                     lease.active = False

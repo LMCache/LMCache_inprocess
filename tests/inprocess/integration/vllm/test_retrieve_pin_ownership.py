@@ -918,10 +918,6 @@ def test_repeatable_lease_respects_new_mask(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CPU-tier deferred removal after independent unpin is not implemented",
-)
 def test_repeatable_lease_preserves_independent_pins_with_remove_after(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     engine.async_loading = True
@@ -943,6 +939,53 @@ def test_repeatable_lease_preserves_independent_pins_with_remove_after(cache_cas
     for key in cache_case.keys:
         assert backend.unpin(key)
         assert not backend.contains(key)
+
+
+def test_repeatable_lease_removes_cpu_entries_without_other_pins(cache_case):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.async_loading = True
+    engine.config.enable_pd = True
+    engine.remove_after_retrieve = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", cache_case.keys))
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    assert engine.retrieve(cache_case.tokens, req_id="A").all()
+    engine.lookup_unpin("A")
+    assert all(not backend.contains(key) for key in cache_case.keys)
+    _assert_counts(cache_case.memory_objs, [0, 0, 0], refs=0)
+
+
+def test_cpu_deferred_removal_reaps_after_direct_unpin(cache_case):
+    backend = cache_case.backend
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)
+    assert backend.request_remove_if_owned(key, obj)
+    assert backend.contains(key)
+    obj.unpin()
+    backend.reap_deferred_removals()
+    assert not backend.contains(key)
+    assert obj.get_ref_count() == 0
+
+
+def test_cpu_deferred_removal_does_not_remove_replacement(cache_case):
+    backend = cache_case.backend
+    key, old = cache_case.keys[0], cache_case.memory_objs[0]
+    new = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    assert backend.pin(key)
+    old.ref_count_up()
+    assert backend.request_remove_if_owned(key, old)
+    with backend.cpu_lock:
+        assert backend.hot_cache.pop(key) is old
+        old.ref_count_down()  # The old cache entry gives up its reference.
+        backend.hot_cache[key] = new
+    backend.reap_deferred_removals()
+    assert backend.hot_cache[key] is new and new.get_ref_count() == 1
+    old.unpin()
+    old.ref_count_down()
+    assert backend.remove(key)
+    assert new.get_ref_count() == 0
 
 
 @pytest.mark.parametrize("backend_type", [PDBackend, PDBackendAsync])

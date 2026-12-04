@@ -1887,18 +1887,32 @@ class StorageManager:
             if backend_name == "LocalCPUBackend" or backend_name == "LocalDiskBackend":
                 backend.touch_cache()
 
-    def remove_pd_if_owned(
+    def remove_retrieved_if_owned(
         self,
         key: CacheEngineKey,
         memory_obj: MemoryObj,
         locations: Optional[List[str]] = None,
     ) -> bool:
-        """Remove a matching PD object without touching other storage tiers."""
-        if locations is not None and "PDBackend" not in locations:
-            return False
-        backend = self.storage_backends.get("PDBackend")
-        remove = getattr(backend, "remove_if_owned", None)
-        return bool(remove(key, memory_obj)) if callable(remove) else False
+        """Remove matching PD/CPU objects without clearing unrelated pins."""
+        removed = False
+        for name, method in (
+            ("PDBackend", "remove_if_owned"),
+            ("LocalCPUBackend", "request_remove_if_owned"),
+        ):
+            if locations is not None and name not in locations:
+                continue
+            backend = self.storage_backends.get(name)
+            remove = getattr(backend, method, None)
+            if callable(remove):
+                removed = bool(remove(key, memory_obj)) or removed
+        return removed
+
+    def reap_deferred_cpu_removals(self) -> None:
+        """Recheck CPU removals after objects are unpinned directly."""
+        backend = self.storage_backends.get("LocalCPUBackend")
+        reap = getattr(backend, "reap_deferred_removals", None)
+        if callable(reap):
+            reap()
 
     def remove(
         self,

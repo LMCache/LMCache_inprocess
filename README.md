@@ -36,8 +36,8 @@ The experimental close path rejects calls from the storage event-loop thread
 to avoid waiting on work that only that thread can complete.
 Waiting for tracked work uses `blocking_timeout_secs`; a timeout keeps storage
 open and allows close to be retried after the work finishes.
-The remove-after-retrieve combination has a documented expected-failure test:
-CPU-tier deletion after independent pins are released is not implemented.
+In the test path, CPU-tier removal waits for independent pins; direct object
+unpins outside the engine/backend may delay removal until the next recheck.
 Controlled tests of the actual PD remove methods show different sync/async
 reference ownership and a possible stale async dictionary entry after the
 last external reference is released; transport was not exercised.
