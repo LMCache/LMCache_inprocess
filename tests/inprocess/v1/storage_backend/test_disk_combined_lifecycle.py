@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Disk writes and prefetches share backend shutdown ownership."""
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import asyncio
 import threading
 
@@ -453,6 +454,141 @@ def test_sync_batch_prepare_failure_reclaims_allocations(tmp_path, stage, failed
         finally:
             release.set()
             await asyncio.gather(task, return_exceptions=True)
+            await asyncio.to_thread(disk.close)
+            for obj in allocated:
+                while obj.get_ref_count():
+                    obj.ref_count_down()
+            cpu.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "fatal", "interrupt"])
+def test_sync_batch_cancel_or_fatal_waits_and_reclaims(tmp_path, outcome):
+    class WorkerAbort(BaseException):
+        pass
+
+    async def run():
+        config = create_test_config(str(tmp_path))
+        cpu = LocalCPUBackend(
+            config, memory_allocator=AdHocMemoryAllocator(device="cpu")
+        )
+        disk = LocalDiskBackend(
+            config, asyncio.get_running_loop(), cpu, dst_device="cpu"
+        )
+        disk._read_thread_pool.shutdown(wait=True)
+        disk._read_thread_pool = ThreadPoolExecutor(
+            max_workers=1 if outcome == "cancel" else 2
+        )
+        keys = [create_test_key(940), create_test_key(941)]
+        shape = torch.Size([2, 4, 1, 1])
+        payload = bytes([4]) * (shape.numel() * 2)
+        for key in keys:
+            with open(disk._key_to_path(key), "wb") as stream:
+                stream.write(payload)
+            disk.insert_key(
+                key,
+                size=len(payload),
+                shape=shape,
+                dtype=torch.bfloat16,
+                fmt=MemoryFormat.KV_T2D,
+            )
+        entered, release, failed = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        original_allocate, original_submit, original_read = (
+            cpu.allocate,
+            disk._read_thread_pool.submit,
+            disk.read_file,
+        )
+        allocated, seen, errors = [], [], []
+        submitted = 0
+
+        def allocate(*args, **kwargs):
+            obj = original_allocate(*args, **kwargs)
+            obj.ref_count_up()  # Independent holder.
+            allocated.append(obj)
+            return obj
+
+        def read(key, *args):
+            seen.append(key)
+            if key == keys[0]:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("read gate")
+            else:
+                if not entered.wait(5):
+                    raise TimeoutError("first read did not start")
+                if outcome == "fatal":
+                    failed.set()
+                    raise WorkerAbort("injected worker failure")
+            return original_read(key, *args)
+
+        def submit(*args, **kwargs):
+            nonlocal submitted
+            index = submitted
+            submitted += 1
+            future = original_submit(*args, **kwargs)
+            if index == 0:
+                assert entered.wait(5)
+                if outcome == "interrupt":
+
+                    class InterruptedFuture:
+                        def __init__(self, wrapped):
+                            self.wrapped = wrapped
+                            self.interrupted = False
+
+                        def result(self):
+                            if not self.interrupted:
+                                self.interrupted = True
+                                failed.set()
+                                raise WorkerAbort("injected interrupted wait")
+                            return self.wrapped.result()
+
+                        def done(self):
+                            return self.wrapped.done()
+
+                        def cancelled(self):
+                            return self.wrapped.cancelled()
+
+                        def exception(self):
+                            return self.wrapped.exception()
+
+                    return InterruptedFuture(future)
+            elif outcome == "cancel":
+                assert future.cancel()
+                failed.set()
+            return future
+
+        cpu.allocate = allocate
+        disk.read_file = read
+        disk._read_thread_pool.submit = submit
+
+        def invoke():
+            try:
+                disk.batched_get_blocking(keys)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=invoke)
+        try:
+            thread.start()
+            assert await asyncio.to_thread(failed.wait, 5)
+            assert thread.is_alive()
+            assert allocated[0].get_ref_count() == 2
+            release.set()
+            await asyncio.to_thread(thread.join, 5)
+            assert not thread.is_alive() and len(errors) == 1
+            assert isinstance(
+                errors[0], CancelledError if outcome == "cancel" else WorkerAbort
+            )
+            assert seen == (keys[:1] if outcome == "cancel" else keys)
+            assert [obj.get_ref_count() for obj in allocated] == [1, 1]
+        finally:
+            release.set()
+            await asyncio.to_thread(thread.join, 5)
             await asyncio.to_thread(disk.close)
             for obj in allocated:
                 while obj.get_ref_count():

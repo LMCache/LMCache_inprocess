@@ -763,14 +763,25 @@ class LocalDiskBackend(StorageBackendInterface):
 
         results: List[Optional[MemoryObj]] = []
         for index, future in enumerate(futures):
-            try:
-                results.append(future.result())
-            except BaseException as exc:
-                if future.cancelled():
-                    release(memory_objs[index])
-                results.append(None)
-                if error is None:
-                    error = exc
+            while True:
+                try:
+                    results.append(future.result())
+                    break
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+                    if not future.done():
+                        continue
+                    if future.cancelled():
+                        release(memory_objs[index])
+                        results.append(None)
+                    elif future.exception() is None:
+                        # The wait was interrupted as the task completed.
+                        results.append(future.result())
+                    else:
+                        # The worker reclaims its own buffer on failure.
+                        results.append(None)
+                    break
 
         if error is not None:
             # All submitted work has stopped before any successful buffer is freed.
@@ -815,19 +826,20 @@ class LocalDiskBackend(StorageBackendInterface):
         try:
             buffer = memory_obj.byte_array
             self.read_file(key, buffer, path)
-
-            # Recover metadata (mirrors load_bytes_from_disk).
             with self.disk_lock:
                 disk_meta = self.dict.get(key)
                 if disk_meta is None:
-                    memory_obj.ref_count_down()
-                    return None
+                    raise KeyError(f"Disk metadata disappeared for {key}")
                 memory_obj.metadata.cached_positions = disk_meta.cached_positions
-
             return memory_obj
-        except Exception as e:
-            logger.error("Failed to load chunk from disk for key %s: %s", key, e)
-            memory_obj.ref_count_down()
+        except BaseException as exc:
+            try:
+                memory_obj.ref_count_down()
+            except Exception:
+                logger.warning("Failed to release disk read buffer", exc_info=True)
+            if not isinstance(exc, Exception):
+                raise
+            logger.error("Failed to load chunk from disk for key %s: %s", key, exc)
             return None
 
     async def batched_get_non_blocking(
