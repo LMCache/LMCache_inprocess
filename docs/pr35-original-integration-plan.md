@@ -477,3 +477,9 @@ vLLM v0.33.0 的 `KVConnectorBase_V1.bind_kv_cache_manager` 会由调度器调�
 审查意见指出读取外部分配器私有字段。固定依赖源码中的 AddressManager 提供公开 `compute_aligned_size`；当 allocator 和 pin allocator 未公开对齐值时调用该方法计算整块大小，移除 `_align` 读取。若既无公开对齐值也无公开方法，返回未知而非猜测对齐为 1；异常及无效结果按未知处理并记录 warning。测试单池/分池、不同对齐来源、方法缺失或失败，以及存储和预取回退；运行相关回归、Ruff、编译构建，README 记录并本地提交。私有空闲块列表依赖仍未消除，此步不声称完全解决审查意见。
 
 结果：使用 [固定版本 AddressManager 的公开对齐方法](https://github.com/LMCache/LMCache/blob/05fdc2013b41484f0d834ec2d30b019fd426a56c/lmcache/v1/memory_management.py)，未知或无效对齐不再读取 `_align` 或假定为 1。CPU、分层及保存相关回归共 131 项通过，Ruff 通过。`_explicit_list` 和 `_lock` 仍是私有依赖，真实 GPU 未验证。
+
+## 重复读取的资源所有权设计待办
+
+邮件要求同一请求连续两次 `retrieve` 返回相同命中。当前第一次从事件管理器领取 future，GPU 复制后解除该次 pin 和引用；第二次找不到 future 并返回空 mask。现有测试只证实一次释放，不能证明邮件要求已实现。vLLM 的非逐层加载在 `start_load_kv` 调用 retrieve，异步场景稍后由 `wait_for_save` 调用 `lookup_unpin`；但也必须处理 abort、清理先于读取、引擎关闭以及非 vLLM 调用者。
+
+候选方案是按请求 ID 和 epoch 持有可重读的预取结果，读取期间获得独立的临时引用，按每次调用的 tokens、mask 和目标重新复制；`lookup_unpin`、取消及关闭统一退休记录，等待在途传输安全结束后恰好一次释放租约。必须处理同 ID 新 epoch、同时读取/清理、部分复制或同步失败、读取失败重试、不同目标或 mask、从未收到结束通知、内存压力和 `remove_after_retrieve`；不能只缓存返回 mask，不能因等待重试永久保留缓冲，也不能允许旧代清理新代。具体超时/结束契约及跨后端 pin 身份需要先与现有调用路径对齐，然后在独立候选内实现并测试。本节是设计待办，不代表已实现或已验证。
