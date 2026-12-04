@@ -901,7 +901,14 @@ class LMCacheConnectorV1Impl:
                         kvcaches=kvcaches,
                         slot_mapping=slot_mapping[:lmcache_cached_tokens],
                         vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
+                        request_configs=request.request_configs,
+                        req_id=request.req_id,
                         sync=sync,
+                        **(
+                            {"lookup_epoch": request.load_spec.lookup_epoch}
+                            if getattr(request.load_spec, "lookup_epoch", 0)
+                            else {}
+                        ),
                     )
                     # NOTE: retrieve for two layers at the first layer
                     next(layerwise_retriever)
