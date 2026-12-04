@@ -273,3 +273,71 @@ def test_p2p_task_creation_failure_releases_lookup_lease(monkeypatch):
         assert not leases[0].active
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "stage", ["none_first", "none_second", "raise_second", "index", "key"]
+)
+def test_p2p_preparation_failure_releases_only_acquired_buffers(stage):
+    peer = make_peer()
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in (1, 2)]
+    objects = [create_test_memory_obj() for _ in keys]
+    for obj in objects:
+        obj.ref_count_up()  # Independent owner.
+    peer.config = SimpleNamespace(save_unfull_chunk=False)
+    peer.full_size_shapes = [torch.Size([1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.BINARY
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+    peer.target_peer_info_mapping = {}
+    values = {
+        "none_first": [None],
+        "none_second": [objects[0], None],
+        "raise_second": [objects[0], RuntimeError("allocation failed")],
+        "index": objects,
+        "key": objects,
+    }[stage]
+    peer.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=values))
+    indices = MagicMock(
+        side_effect=RuntimeError("index failed") if stage == "index" else None
+    )
+    peer.transfer_channel = SimpleNamespace(get_local_mem_indices=indices)
+
+    class BrokenKey:
+        chunk_hash = 2
+
+        def to_string(self):
+            raise RuntimeError("key encoding failed")
+
+    if stage == "key":
+        keys[1] = BrokenKey()
+
+    async def run():
+        _, leases = await peer.batched_async_contains_with_pin_lease("r", keys)
+        spec = {"lookup_pin_lease": leases, "cum_chunk_lengths": [0, 4, 8]}
+        if stage.startswith("none"):
+            assert await peer.batched_get_non_blocking("r", keys, spec) == []
+        else:
+            with pytest.raises(RuntimeError, match="failed"):
+                await peer.batched_get_non_blocking("r", keys, spec)
+        expected = {
+            "none_first": [2, 2],
+            "none_second": [1, 2],
+            "raise_second": [1, 2],
+            "index": [1, 1],
+            "key": [1, 1],
+        }[stage]
+        assert [obj.get_ref_count() for obj in objects] == expected
+        assert not leases[0].active
+        if stage != "index":
+            indices.assert_not_called()
+
+    try:
+        asyncio.run(run())
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()

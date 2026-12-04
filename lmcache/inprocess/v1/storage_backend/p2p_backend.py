@@ -655,29 +655,38 @@ class P2PBackend(StorageBackendInterface):
         assert cum_chunk_lengths is not None, "cum_chunk_lengths must be provided"
         assert isinstance(cum_chunk_lengths, list), "cum_chunk_lengths must be a list"
 
-        mem_objs = []
+        mem_objs: list[MemoryObj] = []
         str_keys = []
         keys_len = len(keys)
-        for idx, key in enumerate(keys):
-            if not self.config.save_unfull_chunk or idx < keys_len - 1:
-                shapes = self.full_size_shapes
-            else:
-                shapes = self._get_unfull_chunk_shapes(
-                    cum_chunk_lengths[idx + 1] - cum_chunk_lengths[idx]
-                )
-            mem_obj = self.local_cpu_backend.allocate(shapes, self.dtypes, self.fmt)
-            mem_objs.append(mem_obj)
-            str_keys.append(key.to_string())
+        try:
+            for idx, key in enumerate(keys):
+                if not self.config.save_unfull_chunk or idx < keys_len - 1:
+                    shapes = self.full_size_shapes
+                else:
+                    shapes = self._get_unfull_chunk_shapes(
+                        cum_chunk_lengths[idx + 1] - cum_chunk_lengths[idx]
+                    )
+                mem_obj = self.local_cpu_backend.allocate(shapes, self.dtypes, self.fmt)
+                if mem_obj is None:
+                    logger.warning(
+                        "P2P staging allocation failed for lookup %s", lookup_id
+                    )
+                    self._cleanup_memory_objects(mem_objs)
+                    return []
+                mem_objs.append(mem_obj)
+                str_keys.append(key.to_string())
 
-        local_indexes = self.transfer_channel.get_local_mem_indices(mem_objs)
-
-        # NOTE(Jiayi): Tier 3 lookup is batched with retrieval.
-        msg = BatchedLookupAndGetMsg(
-            lookup_id=lookup_id,
-            receiver_id=self.peer_init_url,
-            keys=str_keys,
-            mem_indexes=local_indexes,
-        )
+            local_indexes = self.transfer_channel.get_local_mem_indices(mem_objs)
+            # No request has been sent while preparing these buffers and indexes.
+            msg = BatchedLookupAndGetMsg(
+                lookup_id=lookup_id,
+                receiver_id=self.peer_init_url,
+                keys=str_keys,
+                mem_indexes=local_indexes,
+            )
+        except BaseException:
+            self._cleanup_memory_objects(mem_objs)
+            raise
 
         retry_count = 0
         while retry_count < self.max_retry_count:
