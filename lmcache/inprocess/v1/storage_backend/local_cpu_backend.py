@@ -2,6 +2,7 @@
 # Standard
 from concurrent.futures import Future
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
 import math
 import threading
@@ -43,6 +44,12 @@ if TYPE_CHECKING:
     from lmcache.inprocess.v1.cache_controller.worker import LMCacheWorker
 
 logger = init_logger(__name__)
+
+
+@dataclass(eq=False)
+class CpuLookupPinLease:
+    memory_obj: MemoryObj
+    active: bool = True
 
 def _configured_preload_gib(config: LMCacheEngineConfig) -> float:
     value = float(config.preload_pool_size)
@@ -235,6 +242,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # assumption: only one request is looked up at a time
         # (only one worker per cache engine)
         self.keys_in_request: List[CacheEngineKey] = []
+        self._lookup_pin_leases: dict[int, list[CpuLookupPinLease]] = {}
 
         # Batched message sender for controller communication
         self.batched_msg_sender: Optional[BatchedMessageSender] = None
@@ -375,12 +383,96 @@ class LocalCPUBackend(AllocatorBackendInterface):
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
         mem_objs = []
+        leases = (
+            transfer_spec.get("lookup_pin_lease")
+            if isinstance(transfer_spec, dict)
+            else None
+        )
         with self.cpu_lock:
-            for key in keys:
-                mem_obj = self.hot_cache[key]
-                mem_obj.ref_count_up()
-                mem_objs.append(mem_obj)
+            try:
+                for index, key in enumerate(keys):
+                    mem_obj = self.hot_cache[key]
+                    if leases is not None and (
+                        not leases[index].active
+                        or leases[index].memory_obj is not mem_obj
+                    ):
+                        raise KeyError(
+                            f"CPU cache entry changed before prefetch: {key}"
+                        )
+                    mem_obj.ref_count_up()
+                    mem_objs.append(mem_obj)
+            except BaseException as error:
+                for mem_obj in mem_objs:
+                    try:
+                        mem_obj.ref_count_down()
+                    except Exception:
+                        logger.warning(
+                            "Failed to roll back CPU reference", exc_info=True
+                        )
+                if leases is not None:
+                    for lease in leases:
+                        try:
+                            self._finish_lookup_lease_locked(lease, release_pin=True)
+                        except Exception:
+                            logger.warning(
+                                "Failed to release CPU lookup pin", exc_info=True
+                            )
+                if leases is not None and isinstance(error, KeyError):
+                    return []
+                raise
+            if leases is not None:
+                for lease in leases:
+                    self._finish_lookup_lease_locked(lease, release_pin=False)
         return mem_objs
+
+    def _finish_lookup_lease_locked(
+        self, lease: CpuLookupPinLease, *, release_pin: bool
+    ) -> None:
+        if not lease.active:
+            return
+        lease.active = False
+        owner_id = id(lease.memory_obj)
+        leases = self._lookup_pin_leases[owner_id]
+        leases.remove(lease)
+        if not leases:
+            del self._lookup_pin_leases[owner_id]
+        if release_pin:
+            lease.memory_obj.unpin()
+
+    def release_lookup_pin_lease(self, leases: list[CpuLookupPinLease]) -> None:
+        with self.cpu_lock:
+            for lease in leases:
+                try:
+                    self._finish_lookup_lease_locked(lease, release_pin=True)
+                except Exception:
+                    logger.warning("Failed to release CPU lookup pin", exc_info=True)
+
+    async def batched_async_contains_with_pin_lease(
+        self, lookup_id: str, keys: List[CacheEngineKey]
+    ) -> tuple[int, list[CpuLookupPinLease]]:
+        del lookup_id
+        leases: list[CpuLookupPinLease] = []
+        with self.cpu_lock:
+            initial_length = len(self.keys_in_request)
+            try:
+                for key in keys:
+                    if key not in self.hot_cache:
+                        break
+                    memory_obj = self.hot_cache[key]
+                    memory_obj.pin()
+                    lease = CpuLookupPinLease(memory_obj)
+                    self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
+                    leases.append(lease)
+                    self.keys_in_request.append(key)
+            except BaseException:
+                del self.keys_in_request[initial_length:]
+                for lease in reversed(leases):
+                    try:
+                        self._finish_lookup_lease_locked(lease, release_pin=True)
+                    except Exception:
+                        logger.warning("Failed to roll back CPU pin", exc_info=True)
+                raise
+        return len(leases), leases
 
     async def batched_async_contains(
         self,
@@ -439,6 +531,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
 
             memory_obj = self.hot_cache.pop(key)
             if force:
+                for lease in self._lookup_pin_leases.pop(id(memory_obj), []):
+                    lease.active = False
                 # Forced removal abandons the entry, so no later key-based
                 # unpin can reach it. Release the lookup pins it still holds.
                 while memory_obj.is_pinned:

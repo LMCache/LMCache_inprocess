@@ -220,8 +220,22 @@ owned by that lookup; other backend behavior is unchanged. Real CPU cache
 tests cover both lookup protocols, pin on/off, full and partial retrieval,
 abandonment and gaps. Related regressions passed 268 tests; Ruff, Python
 compilation, source/wheel builds and package checks passed. Key replacement,
-forced deletion, backend failures and real GPU execution remain unverified.
-Local only; not pushed.
+forced deletion and unstarted CPU GET cleanup are addressed below; other
+backend failures and real GPU execution remain unverified. Local only; not
+pushed.
+
+### CPU lookup pin leases
+
+CPU lookup pins are now tied to the actual cached object until GET takes
+ownership or the queued lookup is discarded. GET checks object identity under
+the CPU lock and returns a miss after rolling back if an entry changed; forced
+removal invalidates outstanding leases. Tests cover three replacement
+positions, both lookup modes, queue cleanup, unstarted GET cancellation and
+serializer startup failure with real CPU objects. Related regressions passed
+286 tests. Ruff, Python compilation, source/wheel builds and package checks
+passed. Other backends, later-tier failure after earlier GETs have started,
+cross-process faults and real GPU behavior remain unverified. Local only; not
+pushed.
 
 ### Unused asynchronous prefetch
 

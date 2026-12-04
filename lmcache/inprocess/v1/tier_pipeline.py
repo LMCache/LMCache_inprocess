@@ -13,7 +13,7 @@ A miss does not start a GET. A prefix that does not fit in host stays queued.
 """
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 import threading
 import time
@@ -124,6 +124,7 @@ class TierLoad:
     keys_per_chunk: int
     epoch: int = 0
     owns_lookup_pins: bool = True
+    cpu_pin_leases: dict[Any, list[Any]] = field(default_factory=dict)
 
 
 class TierWorkerQueue:

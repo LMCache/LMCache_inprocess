@@ -225,6 +225,205 @@ def test_single_request_retains_lookup_pins(cache_case: _CacheCase) -> None:
     assert not engine.lookup_pins
 
 
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("action", ["get", "cleanup"])
+@pytest.mark.parametrize("changed", [0, 1, 2])
+def test_cpu_lookup_replacement_does_not_unpin_new_object(
+    cache_case, split, action, changed
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine.async_loading = True
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=split, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager.tier_queue = TierWorkerQueue()
+    manager._schedule_tier_drain = lambda: None
+    for key in cache_case.keys:
+        assert backend.pin(key)
+    replacement = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    replacement.pin()
+
+    async def run():
+        waiting, gate, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def serialize(coro, _chunks):
+            waiting.set()
+            await gate.wait()
+            return await coro
+
+        responses = []
+
+        def respond(_lookup_id, tokens, kind="", *_args, **_kwargs):
+            if not split or kind == "preloaded":
+                responses.append(tokens)
+                done.set()
+
+        manager.async_serializer = SimpleNamespace(run=serialize)
+        manager.async_lookup_server = SimpleNamespace(
+            send_response_to_scheduler=respond
+        )
+        await manager.async_lookup_and_prefetch(
+            "A", cache_case.keys, [0, 4, 8, 12], pin=True, epoch=1
+        )
+        if split and action == "get":
+            item = manager.tier_queue.take_next_fitting(lambda _: True)
+            assert item is not None
+            manager._launch_tier_get(*item)
+        if not split or action == "get":
+            await asyncio.wait_for(waiting.wait(), 3)
+        with backend.cpu_lock:
+            backend.hot_cache[cache_case.keys[changed]] = replacement
+        try:
+            if split and action == "cleanup":
+                engine.cleanup_memory_objs("A", epoch=1)
+            else:
+                if action == "cleanup":
+                    engine.cleanup_memory_objs("A", epoch=1)
+                gate.set()
+                await asyncio.wait_for(done.wait(), 3)
+                assert responses == [0]
+                engine.cleanup_memory_objs("A", epoch=1)
+            _assert_counts(cache_case.memory_objs, [1, 1, 1])
+            assert replacement.metadata.pin_count == 1
+        finally:
+            gate.set()
+            with backend.cpu_lock:
+                backend.hot_cache[cache_case.keys[changed]] = cache_case.memory_objs[
+                    changed
+                ]
+
+    try:
+        asyncio.run(run())
+        for key in cache_case.keys:
+            assert backend.unpin(key)
+    finally:
+        while replacement.is_pinned:
+            replacement.unpin()
+        while replacement.get_ref_count():
+            replacement.ref_count_down()
+
+
+def test_cpu_unstarted_get_cancellation_releases_lookup_lease(cache_case):
+    backend = cache_case.backend
+    manager = cache_case.engine.storage_manager
+    for key in cache_case.keys:
+        assert backend.pin(key)
+
+    async def run():
+        waiting = asyncio.Event()
+        gate = asyncio.Event()
+        count, leases = await backend.batched_async_contains_with_pin_lease(
+            "req", cache_case.keys
+        )
+        assert count == 3
+
+        async def serialize(coro, _chunks):
+            waiting.set()
+            await gate.wait()
+            return await coro
+
+        manager.async_serializer = SimpleNamespace(run=serialize)
+        task = manager._schedule_prefetch_get(
+            backend, "req", cache_case.keys, {"lookup_pin_lease": leases}, 3, leases
+        )
+        await asyncio.wait_for(waiting.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+        _assert_counts(cache_case.memory_objs, [1, 1, 1])
+        assert not backend._lookup_pin_leases
+
+    asyncio.run(run())
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+
+
+def test_forced_remove_invalidates_cpu_lease_before_key_reuse(cache_case):
+    backend = cache_case.backend
+    key = cache_case.keys[0]
+    count, leases = asyncio.run(
+        backend.batched_async_contains_with_pin_lease("req", [key])
+    )
+    assert count == 1
+    assert backend.remove(key, force=True)
+    replacement = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    backend.submit_put_task(key, replacement)
+    replacement.ref_count_down()
+    assert backend.pin(key)
+    try:
+        backend.release_lookup_pin_lease(leases)
+        assert replacement.metadata.pin_count == 1
+        assert not backend._lookup_pin_leases
+    finally:
+        backend.unpin(key)
+        backend.remove(key, force=True)
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("failure", ["missing", "raises"])
+def test_cpu_get_startup_failure_rolls_back_lookup_lease(cache_case, split, failure):
+    backend = cache_case.backend
+    manager = cache_case.engine.storage_manager
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=split, enable_async_loading=True
+    )
+    manager.event_manager = cache_case.engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager._tier_active_epochs = {}
+    manager.tier_queue = TierWorkerQueue()
+    manager._schedule_tier_drain = lambda: None
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    for key in cache_case.keys:
+        assert backend.pin(key)
+
+    def fail(*_args):
+        raise RuntimeError("injected serializer failure")
+
+    manager.async_serializer = (
+        None if failure == "missing" else SimpleNamespace(run=fail)
+    )
+
+    async def run():
+        with pytest.raises(RuntimeError):
+            if split:
+                await start_split()
+            else:
+                await manager.async_lookup_and_prefetch(
+                    "req", cache_case.keys, [0, 4, 8, 12], pin=True, epoch=1
+                )
+
+    async def start_split():
+        await manager.async_lookup_and_prefetch(
+            "req", cache_case.keys, [0, 4, 8, 12], pin=True, epoch=1
+        )
+        item = manager.tier_queue.take_next_fitting(lambda _: True)
+        assert item is not None
+        manager._launch_tier_get(*item)
+
+    asyncio.run(run())
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    assert not backend._lookup_pin_leases
+    if split:
+        assert not manager.tier_queue.is_reading("req")
+    for key in cache_case.keys:
+        assert backend.unpin(key)
+
+
 def test_shared_chunk_keeps_other_request_pinned(cache_case: _CacheCase) -> None:
     """A's retrieve and cleanup must not steal B's pin on their shared chunk.
 
