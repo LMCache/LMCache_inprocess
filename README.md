@@ -140,7 +140,8 @@ The CPU backend provides an opt-in handoff that keeps a lookup pin lease
 registered after prefetch obtains references. In the test-injected legacy
 lookup and split lookup paths, each CPU prefetch result carries its own lease
 through retrieval, cancellation and close, including repeated keys; forced
-removal invalidates the original leases. Unclaimed-event cancellation preserves failed releases for retry. A close attempt
+removal invalidates the original leases. A controlled duplicate-key cancellation
+test also verifies that a failed pin release can be retried independently. Unclaimed-event cancellation preserves failed releases for retry. A close attempt
 refuses to close storage when a registered prefetch event is still ongoing;
 it also waits for a split metadata lookup that has not yet queued its GET.
 Queued tier jobs with verifiable pin leases are released before close, with

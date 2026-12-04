@@ -1554,6 +1554,46 @@ def test_duplicate_cpu_prefetch_pins_keep_per_result_identity(
     obj.ref_count_down()
 
 
+def test_duplicate_prefetch_pin_failure_retries_each_entry(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)  # Separate request.
+    count, pins = asyncio.run(
+        backend.batched_async_contains_with_pin_lease("A", [key, key])
+    )
+    assert count == 2
+    objects = asyncio.run(
+        backend.batched_get_non_blocking(
+            "A", [key, key], {"lookup_pin_lease": pins, "retain_lookup_pin_lease": True}
+        )
+    )
+    entries = [
+        PrefetchEntry(key, value, pin) for value, pin in zip(objects, pins, strict=True)
+    ]
+    _complete_prefetch(engine, entries)
+    original = obj.unpin
+    calls = 0
+
+    def fail_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("injected duplicate pin release failure")
+        original()
+
+    monkeypatch.setattr(obj, "unpin", fail_once)
+    engine.cleanup_memory_objs("A")
+    assert [pin.active for pin in pins] == [True, False]
+    assert obj.metadata.pin_count == 2 and obj.get_ref_count() == 2
+    engine.cleanup_memory_objs("A")
+    assert [pin.active for pin in pins] == [False, False]
+    assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 1
+    engine.cleanup_memory_objs("A")
+    assert calls == 3
+    assert backend.unpin(key)
+
+
 def test_duplicate_prefetch_tail_releases_only_its_own_pin(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     manager = engine.storage_manager
