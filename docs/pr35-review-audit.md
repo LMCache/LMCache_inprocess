@@ -4,7 +4,7 @@
 
 本表用于定位证据，不代表对应问题已解决。候选测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、完整部署和远端 PR 状态需另行核验。候选尚未完整拆分；调度 hook、重复读取与磁盘候选已在本地组合并经受控测试，真实 vLLM/GPU 和完整运行时尚未验证。
 
-“候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的重复读取目前仅有实验注入路径，生产未启用。编号 6 的部分包装组合目前被拒绝，并非已支持。所有条目都需要按当前最终 diff 和适用场景重新核验。
+“候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的本地异步 CPU/磁盘重复读取已在本地默认启用；其他后端和逐层模式尚未实现或验证。编号 6 的部分包装组合目前被拒绝，并非已支持。所有条目都需要按当前最终 diff 和适用场景重新核验。
 
 | 序号 | 邮件级别 | 原评审主题 | 线索与下一步 |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求代次记录回收计划；请求结束后的调度状态清理计划 |
 | 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
-| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；另见 repeat-retrieve 计划 |
+| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，其他后端仍未完成 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | 保存中途分配失败回滚与事件计划 |
 | 19 | minor | Other in-flight containers need the same safeguard | 请求结束后的调度状态清理计划；仍需逐容器核对 |
 | 20 | minor | Exceptions are swallowed without a warning log | 审查中的异常回退日志计划；仍需逐处核对 |

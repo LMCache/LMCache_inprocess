@@ -3130,7 +3130,7 @@ def test_repeat_retrieval_rejects_nonboolean_config(cache_case, value):
         )
 
 
-def test_repeat_retrieval_remains_disabled_by_default(cache_case):
+def test_repeat_retrieval_remains_disabled_for_synchronous_config(cache_case):
     assert cache_case.engine._repeat_retrieval_leases is None
 
 
@@ -3419,8 +3419,9 @@ def test_repeat_retrieval_with_real_disk_prefetch(
 
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("use_default", [False, True])
 def test_configured_repeat_retrieval_initializes_real_disk_manager(
-    cache_case, monkeypatch, tmp_path, split, short
+    cache_case, monkeypatch, tmp_path, split, short, use_default
 ):
     original = cache_case.engine
     config = copy.copy(original.config)
@@ -3428,7 +3429,7 @@ def test_configured_repeat_retrieval_initializes_real_disk_manager(
     config.split_metadata_lookup = split
     config.local_disk = str(tmp_path)
     config.max_local_disk_size = 1.0
-    config.extra_config = {"experimental_repeat_retrieval": True}
+    config.extra_config = {} if use_default else {"experimental_repeat_retrieval": True}
     monkeypatch.setattr(
         LocalCPUBackend,
         "initialize_allocator",
@@ -3636,3 +3637,44 @@ def test_cpu_async_leases_do_not_accumulate_sync_lookup_keys(cache_case):
         assert not backend._lookup_pin_leases
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("selection", ["default", "explicit_false"])
+def test_local_async_repeat_default_and_explicit_opt_out(cache_case, selection):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.extra_config = (
+        {} if selection == "default" else {"experimental_repeat_retrieval": False}
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    assert (engine._repeat_retrieval_leases is not None) is (selection == "default")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("local_cpu", False),
+        ("use_layerwise", True),
+        ("enable_blending", True),
+        ("enable_pd", True),
+        ("enable_p2p", True),
+        ("remote_url", "redis://localhost"),
+    ],
+)
+def test_unvalidated_backends_do_not_auto_enable_repeat(cache_case, field, value):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.extra_config = {}
+    setattr(config, field, value)
+    from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
+
+    assert validate_repeat_retrieval_config(config) is False

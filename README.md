@@ -120,10 +120,12 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 
 Completed locally: split lookup, prefetch ownership, disk write and prefetch
 changes have been combined and tested with CPU objects and local files.
-Experimental repeated retrieval is disabled by default; to enable it, set
-`extra_config.experimental_repeat_retrieval` to the Boolean `true` with
-asynchronous local CPU storage. Local disk is supported experimentally;
-layerwise, blending, PD, P2P, remote, NIXL and plugin storage are rejected.
+Repeated retrieval is enabled by default for asynchronous local CPU storage
+with optional local disk. Set `extra_config.experimental_repeat_retrieval` to
+Boolean `false` to retain single-use behavior. Layerwise, blending, PD, P2P,
+remote, NIXL and plugin storage do not auto-enable repeated retrieval; explicitly
+enabling it in those configurations is rejected. Those configurations still
+need repeated-retrieval support and verification.
 
 The scheduler integration uses connector hooks instead of a class-level scheduler
 patch. Host-memory return now uses a public storage-manager notification. CPU

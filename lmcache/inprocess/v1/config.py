@@ -688,28 +688,31 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
 
 
 def validate_repeat_retrieval_config(config) -> bool:
-    """Validate the experimental repeated-retrieval mode and return its state."""
+    """Select repeated retrieval for supported local async configurations."""
     extra = getattr(config, "extra_config", None) or {}
-    enabled = extra.get("experimental_repeat_retrieval", False)
-    if not isinstance(enabled, bool):
+    requested = extra.get("experimental_repeat_retrieval")
+    if "experimental_repeat_retrieval" in extra and not isinstance(requested, bool):
         raise ValueError("experimental_repeat_retrieval must be a boolean")
-    if enabled and (
-        not config.enable_async_loading
-        or not config.local_cpu
-        or config.use_layerwise
-        or config.enable_blending
-        or config.enable_pd
-        or config.enable_p2p
-        or config.remote_url
-        or config.storage_plugins
-        or config.remote_storage_plugins
-        or extra.get("enable_nixl_storage", False)
-    ):
+    supported = (
+        getattr(config, "enable_async_loading", False)
+        and getattr(config, "local_cpu", False)
+        and not getattr(config, "use_layerwise", False)
+        and not getattr(config, "enable_blending", False)
+        and not getattr(config, "enable_pd", False)
+        and not getattr(config, "enable_p2p", False)
+        and not getattr(config, "remote_url", None)
+        and not getattr(config, "storage_plugins", None)
+        and not getattr(config, "remote_storage_plugins", None)
+        and not extra.get("enable_nixl_storage", False)
+    )
+    if requested is True and not supported:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
             "storage with only a local disk backend, without layerwise or blending"
         )
-    return enabled
+    if requested is False:
+        return False
+    return bool(supported)
 
 
 def validate_split_lookup_config(config) -> None:
