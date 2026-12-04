@@ -244,3 +244,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 验证限制：本次变更文件通过全部适用 pre-commit 检查；全仓 `pre-commit run --all-files` 因既有 legacy 文档末尾/行尾空白及多份既有测试的导入排序未通过，尚需整理。当前上游还包含 TensorRT-LLM 兼容 shim，与仓库 AGENTS.md 所述包边界不一致，需维护者确认并同步指导文件。
 
 - 本次完成：整理既有 legacy 文档空白及测试文件导入顺序，完整 `pre-commit run --all-files` 已通过。真实 S3、GPU/vLLM、RDMA 及极端并发场景仍待验证；AGENTS.md 的包边界描述与已合入上游的 TensorRT-LLM shim 仍需同步。
+
+- 本次完成：邮件评审点名的分层调度、磁盘写入和缓冲释放测试改用 `patch.object`，由测试结束回调恢复；相关 92 项测试通过。其他测试文件仍有方法直接赋值，尚未逐项清理。`get_event_future` 为上游已有公开接口且被测试用于检查事件，暂保留以避免兼容性变化。真实设备与外部服务验证仍未完成。

@@ -34,8 +34,8 @@
 | 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | 分池淘汰遵循缓存策略计划；仍需检查 unpin 去重 |
 | 25 | minor | _tier_hbm_free goes stale within a schedule pass | 调度期间 HBM 空闲状态刷新计划；另见 vllm-hook 计划 |
 | 26 | minor | The submit_put failure branch has no test | 拆分候选：独立磁盘写线程池计划；另见 disk-put 候选 |
-| 27 | minor | Tests replace methods by attribute assignment | 未核实所有测试，需逐处检查 |
-| 28 | minor | get_event_future may have no remaining callers | 需核实当前调用及接口兼容性 |
+| 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；其他测试仍有直接赋值，需要继续逐处检查 |
+| 28 | minor | get_event_future may have no remaining callers | 项目内生产代码已无调用，但上游已有公开接口且测试用于检查事件；保留以免破坏外部使用者，不能证明仓库外无调用 |
 | 29 | minor | Contains pins keys that are then unpinned when a GET is already reading | 读取进行中避免重复查询 pin 计划 |
 | 30 | minor | TierLoad.tiers uses positional tuples | 分层加载条目命名和类型计划 |
 | 31 | minor | Public APIs lack precise types and docstrings | 分配用途类型与运行时校验计划；异步响应 kind 类型与消息兼容计划，仍需逐项检查 |

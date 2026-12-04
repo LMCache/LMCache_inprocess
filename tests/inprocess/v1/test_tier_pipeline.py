@@ -792,7 +792,7 @@ def test_stale_cleanup_does_not_cancel_a_newer_contains():
     assert "r" in manager._tier_open
 
 
-def test_empty_drain_does_not_rescan_when_rearmed():
+def test_empty_drain_does_not_rescan_when_rearmed(patch_review_method):
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 0
     manager._tier_drain_again = False
@@ -805,8 +805,8 @@ def test_empty_drain_does_not_rescan_when_rearmed():
         manager._tier_drain_again = True
         return original(fits)
 
-    manager.tier_queue.take_next_fitting = counting
-    manager._aligned_chunk_bytes = lambda: 100
+    patch_review_method(manager.tier_queue, "take_next_fitting", counting)
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
     manager._preload_allocatable_bytes = lambda: 50
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 1
@@ -815,7 +815,7 @@ def test_empty_drain_does_not_rescan_when_rearmed():
     assert manager.tier_queue.has_waiting() is True
 
 
-def test_empty_drain_takes_the_prefix_when_net_free_appears():
+def test_empty_drain_takes_the_prefix_when_net_free_appears(patch_review_method):
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 0
     manager._tier_drain_again = False
@@ -826,18 +826,20 @@ def test_empty_drain_takes_the_prefix_when_net_free_appears():
         seen["n"] += 1
         return 50 if seen["n"] == 1 else 800
 
-    manager._aligned_chunk_bytes = lambda: 100
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
     manager._preload_allocatable_bytes = free
     launched: list[str] = []
     manager._send_tier_ack = lambda *args, **kwargs: None
-    manager._launch_tier_get = lambda lookup_id, load: launched.append(lookup_id)
+    patch_review_method(
+        manager, "_launch_tier_get", lambda lookup_id, load: launched.append(lookup_id)
+    )
     asyncio.run(manager._tier_drain_once())
     assert launched == ["r"]
     assert manager._tier_release_hold == 0
     assert manager.tier_queue.is_reading("r") is True
 
 
-def test_empty_queue_does_not_retry_when_free_is_large():
+def test_empty_queue_does_not_retry_when_free_is_large(patch_review_method):
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 0
     manager._tier_drain_again = False
@@ -848,15 +850,15 @@ def test_empty_queue_does_not_retry_when_free_is_large():
         passes["n"] += 1
         return original(fits)
 
-    manager.tier_queue.take_next_fitting = counting
-    manager._aligned_chunk_bytes = lambda: 100
+    patch_review_method(manager.tier_queue, "take_next_fitting", counting)
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
     manager._preload_allocatable_bytes = lambda: 10_000
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 1
     assert manager._tier_release_hold == 0
 
 
-def test_net_free_retry_does_not_loop_when_nothing_can_start():
+def test_net_free_retry_does_not_loop_when_nothing_can_start(patch_review_method):
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 0
     manager._tier_drain_again = False
@@ -867,8 +869,8 @@ def test_net_free_retry_does_not_loop_when_nothing_can_start():
         passes["n"] += 1
         return None
 
-    manager.tier_queue.take_next_fitting = never
-    manager._aligned_chunk_bytes = lambda: 100
+    patch_review_method(manager.tier_queue, "take_next_fitting", never)
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
     manager._preload_allocatable_bytes = lambda: 800
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 2
@@ -876,17 +878,19 @@ def test_net_free_retry_does_not_loop_when_nothing_can_start():
     assert manager.tier_queue.has_waiting() is True
 
 
-def test_net_free_drains_only_when_the_prefix_still_fits():
+def test_net_free_drains_only_when_the_prefix_still_fits(patch_review_method):
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 0
     manager._tier_drain_again = False
     manager.tier_queue.note_lookup("r", 32, _load(8))
     free = {"n": 50}
-    manager._aligned_chunk_bytes = lambda: 100
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
     manager._preload_allocatable_bytes = lambda: free["n"]
     launched: list[str] = []
     manager._send_tier_ack = lambda *args, **kwargs: None
-    manager._launch_tier_get = lambda lookup_id, load: launched.append(lookup_id)
+    patch_review_method(
+        manager, "_launch_tier_get", lambda lookup_id, load: launched.append(lookup_id)
+    )
     schedules = {"n": 0}
 
     def schedule():

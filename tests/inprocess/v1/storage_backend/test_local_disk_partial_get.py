@@ -141,7 +141,7 @@ def test_first_key_alloc_failure_skips_disk_read() -> None:
     backend._read_thread_pool.shutdown(wait=True)
 
 
-def test_async_load_reads_on_the_pool_and_keeps_order() -> None:
+def test_async_load_reads_on_the_pool_and_keeps_order(patch_review_method) -> None:
     """Several chunks are read at once. A hole ends the returned prefix."""
     width = 4
     keys = [_key(i) for i in range(8)]
@@ -173,7 +173,7 @@ def test_async_load_reads_on_the_pool_and_keeps_order() -> None:
         def _down(obj=memory_obj):
             released.append(obj)
 
-        memory_obj.ref_count_down = _down
+        patch_review_method(memory_obj, "ref_count_down", _down, create=True)
         mems.append(memory_obj)
     backend, _worker = _backend(metas, [])
     backend.read_file = read_file

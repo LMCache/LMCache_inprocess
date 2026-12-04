@@ -36,7 +36,7 @@ def _create_key(key_id: int) -> CacheEngineKey:
     )
 
 
-def _create_worker() -> LocalDiskWorker:
+def _create_worker(patch_review_method) -> LocalDiskWorker:
     worker = object.__new__(LocalDiskWorker)
     worker._put_thread = threading.local()
     worker.check_close_context = MagicMock()
@@ -45,11 +45,12 @@ def _create_worker() -> LocalDiskWorker:
     worker.submit_task = MagicMock(  # type: ignore[method-assign]
         return_value=object()
     )
-    worker.submit_put = MagicMock()  # type: ignore[method-assign]
+    patch_review_method(worker, "submit_put", MagicMock())
     return worker
 
 
 def _create_backend(
+    patch_review_method,
     *,
     current_cache_size: int,
     max_cache_size: int,
@@ -62,7 +63,9 @@ def _create_backend(
     backend._close_started = False
     backend._closing = False
     backend._closed = False
-    backend.disk_worker = _create_worker()
+    backend.disk_worker = _create_worker(
+        patch_review_method,
+    )
     backend.current_cache_size = current_cache_size
     backend.max_cache_size = max_cache_size
     backend.dict = entries
@@ -84,8 +87,10 @@ def _metadata(size: int, *, can_evict: bool) -> SimpleNamespace:
     return SimpleNamespace(size=size, can_evict=can_evict)
 
 
-def test_try_insert_put_task_is_atomic() -> None:
-    worker = _create_worker()
+def test_try_insert_put_task_is_atomic(patch_review_method) -> None:
+    worker = _create_worker(
+        patch_review_method,
+    )
     key = _create_key(1)
     num_threads = 8
     barrier = threading.Barrier(num_threads)
@@ -107,9 +112,11 @@ def test_try_insert_put_task_is_atomic() -> None:
     assert worker.put_tasks == {key}
 
 
-def test_submit_failure_releases_reservation_and_reference() -> None:
+def test_submit_failure_releases_reservation_and_reference(patch_review_method) -> None:
     key = _create_key(12)
-    backend = _create_backend(current_cache_size=7, max_cache_size=100, entries={})
+    backend = _create_backend(
+        patch_review_method, current_cache_size=7, max_cache_size=100, entries={}
+    )
     backend.cache_policy = get_cache_policy("LFU")
     memory_obj = _create_memory_obj(10)
     cast(MagicMock, backend.disk_worker.submit_put).side_effect = RuntimeError(
@@ -127,9 +134,13 @@ def test_submit_failure_releases_reservation_and_reference() -> None:
     cast(MagicMock, memory_obj.ref_count_down).assert_called_once_with()
 
 
-def test_ref_acquisition_failure_rolls_back_and_allows_retry() -> None:
+def test_ref_acquisition_failure_rolls_back_and_allows_retry(
+    patch_review_method,
+) -> None:
     key = _create_key(13)
-    backend = _create_backend(current_cache_size=7, max_cache_size=100, entries={})
+    backend = _create_backend(
+        patch_review_method, current_cache_size=7, max_cache_size=100, entries={}
+    )
     backend.cache_policy = get_cache_policy("LFU")
     memory_obj = _create_memory_obj(10)
     cast(MagicMock, memory_obj.ref_count_up).side_effect = RuntimeError("ref failed")
@@ -148,10 +159,13 @@ def test_ref_acquisition_failure_rolls_back_and_allows_retry() -> None:
     cast(MagicMock, backend.disk_worker.submit_put).assert_called_once()
 
 
-def test_rejected_put_can_be_retried_after_capacity_is_released() -> None:
+def test_rejected_put_can_be_retried_after_capacity_is_released(
+    patch_review_method,
+) -> None:
     blocker = _create_key(1)
     key = _create_key(2)
     backend = _create_backend(
+        patch_review_method,
         current_cache_size=100,
         max_cache_size=100,
         entries={blocker: _metadata(100, can_evict=False)},
@@ -185,7 +199,9 @@ def test_rejected_put_can_be_retried_after_capacity_is_released() -> None:
     cast(MagicMock, backend.disk_worker.submit_put).assert_called_once()
 
 
-def test_insufficient_evictable_capacity_does_not_remove_resident_keys() -> None:
+def test_insufficient_evictable_capacity_does_not_remove_resident_keys(
+    patch_review_method,
+) -> None:
     evictable = _create_key(1)
     pinned = _create_key(2)
     key = _create_key(3)
@@ -195,6 +211,7 @@ def test_insufficient_evictable_capacity_does_not_remove_resident_keys() -> None
     }
     original_entries = entries.copy()
     backend = _create_backend(
+        patch_review_method,
         current_cache_size=100,
         max_cache_size=100,
         entries=entries,
@@ -217,12 +234,15 @@ def test_insufficient_evictable_capacity_does_not_remove_resident_keys() -> None
     cast(MagicMock, backend.disk_worker.submit_put).assert_not_called()
 
 
-def test_oversized_put_fails_before_registering_or_evicting() -> None:
+def test_oversized_put_fails_before_registering_or_evicting(
+    patch_review_method,
+) -> None:
     resident = _create_key(1)
     key = _create_key(2)
     entries = {resident: _metadata(80, can_evict=True)}
     original_entries = entries.copy()
     backend = _create_backend(
+        patch_review_method,
         current_cache_size=80,
         max_cache_size=100,
         entries=entries,
@@ -245,10 +265,13 @@ def test_oversized_put_fails_before_registering_or_evicting() -> None:
     cast(MagicMock, backend.disk_worker.submit_put).assert_not_called()
 
 
-def test_put_completion_handoff_does_not_reregister_resident_key() -> None:
+def test_put_completion_handoff_does_not_reregister_resident_key(
+    patch_review_method,
+) -> None:
     key = _create_key(4)
     entries: dict[CacheEngineKey, SimpleNamespace] = {}
     backend = _create_backend(
+        patch_review_method,
         current_cache_size=10,
         max_cache_size=100,
         entries=entries,
@@ -331,8 +354,12 @@ def _wait_until(predicate, timeout: float = 5.0) -> None:
 
 
 @pytest.mark.parametrize("failure", ["buffer", "path", "monitor"])
-def test_put_preparation_failure_releases_reservation(failure: str) -> None:
-    worker = _create_worker()
+def test_put_preparation_failure_releases_reservation(
+    patch_review_method, failure: str
+) -> None:
+    worker = _create_worker(
+        patch_review_method,
+    )
     backend = _save_backend(worker)
     backend.current_cache_size = 10
     backend.usage = 4
@@ -362,8 +389,12 @@ def test_put_preparation_failure_releases_reservation(failure: str) -> None:
     write_file.assert_not_called()
 
 
-def test_admit_notification_failure_keeps_completed_put(caplog) -> None:
-    worker = _create_worker()
+def test_admit_notification_failure_keeps_completed_put(
+    patch_review_method, caplog
+) -> None:
+    worker = _create_worker(
+        patch_review_method,
+    )
     backend = _save_backend(worker)
     backend.current_cache_size = 10
     backend.batched_msg_sender = MagicMock()
@@ -518,7 +549,9 @@ def test_direct_disk_write_reads_back_on_supported_filesystem(tmp_path):
         mapping.close()
 
 
-def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:
+def test_put_failure_before_open_preserves_preexisting_file(
+    patch_review_method, tmp_path
+) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -534,7 +567,7 @@ def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:
     def fail_before_open(_buffer, _path):
         raise OSError("injected failure before file open")
 
-    backend.write_file = fail_before_open
+    patch_review_method(backend, "write_file", fail_before_open)
     try:
         backend.submit_put_task(key, obj)
         _wait_until(lambda: not worker.put_tasks)
@@ -551,7 +584,7 @@ def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:
 
 @pytest.mark.parametrize("appears_during_write", [False, True])
 def test_disk_put_does_not_overwrite_existing_destination(
-    tmp_path, appears_during_write
+    patch_review_method, tmp_path, appears_during_write
 ):
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -571,7 +604,7 @@ def test_disk_put_does_not_overwrite_existing_destination(
         if appears_during_write:
             final_path.write_bytes(b"existing")
 
-    backend.write_file = write_file
+    patch_review_method(backend, "write_file", write_file)
     try:
         backend.submit_put_task(key, obj)
         _wait_until(lambda: not worker.put_tasks)
@@ -587,7 +620,9 @@ def test_disk_put_does_not_overwrite_existing_destination(
         loop.close()
 
 
-def test_unsupported_hardlink_rolls_back_without_publishing(tmp_path, monkeypatch):
+def test_unsupported_hardlink_rolls_back_without_publishing(
+    patch_review_method, tmp_path, monkeypatch
+):
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -597,7 +632,9 @@ def test_unsupported_hardlink_rolls_back_without_publishing(tmp_path, monkeypatc
     backend.max_cache_size = 4096
     key = _create_key(511)
     obj = _save_memory_obj(4096)
-    backend.write_file = lambda buffer, path: Path(path).write_bytes(buffer)
+    patch_review_method(
+        backend, "write_file", lambda buffer, path: Path(path).write_bytes(buffer)
+    )
 
     def fail_link(*_args):
         raise OSError("hard links unavailable")
@@ -617,7 +654,7 @@ def test_unsupported_hardlink_rolls_back_without_publishing(tmp_path, monkeypatc
         loop.close()
 
 
-def test_failed_metadata_insertion_removes_only_new_link(tmp_path):
+def test_failed_metadata_insertion_removes_only_new_link(patch_review_method, tmp_path):
     class FailingDict(dict):
         def __setitem__(self, key, value):
             raise RuntimeError("injected metadata insertion failure")
@@ -632,7 +669,9 @@ def test_failed_metadata_insertion_removes_only_new_link(tmp_path):
     backend.dict = FailingDict()
     key = _create_key(510)
     obj = _save_memory_obj(4096)
-    backend.write_file = lambda buffer, path: Path(path).write_bytes(buffer)
+    patch_review_method(
+        backend, "write_file", lambda buffer, path: Path(path).write_bytes(buffer)
+    )
     try:
         backend.submit_put_task(key, obj)
         _wait_until(lambda: not worker.put_tasks)
@@ -647,7 +686,9 @@ def test_failed_metadata_insertion_removes_only_new_link(tmp_path):
         loop.close()
 
 
-def test_partial_disk_write_is_removed_and_same_key_can_retry(tmp_path) -> None:
+def test_partial_disk_write_is_removed_and_same_key_can_retry(
+    patch_review_method, tmp_path
+) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -667,7 +708,7 @@ def test_partial_disk_write_is_removed_and_same_key_can_retry(tmp_path) -> None:
             raise OSError("injected partial write")
         Path(path).write_bytes(buffer)
 
-    backend.write_file = write_file
+    patch_review_method(backend, "write_file", write_file)
     try:
         backend.submit_put_task(key, obj)
         _wait_until(lambda: not worker.put_tasks)
@@ -691,7 +732,7 @@ def test_partial_disk_write_is_removed_and_same_key_can_retry(tmp_path) -> None:
 
 @pytest.mark.parametrize("after_publish", [False, True])
 def test_disk_publish_failure_preserves_correct_file_and_accounting(
-    tmp_path, monkeypatch, after_publish: bool
+    patch_review_method, tmp_path, monkeypatch, after_publish: bool
 ) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -713,7 +754,7 @@ def test_disk_publish_failure_preserves_correct_file_and_accounting(
             original_insert(*args, **kwargs)
         raise RuntimeError("injected publication failure")
 
-    backend.write_file = write_file
+    patch_review_method(backend, "write_file", write_file)
     monkeypatch.setattr(backend, "insert_key", fail_publish)
     try:
         backend.submit_put_task(key, obj, on_complete_callback=callback)
@@ -743,7 +784,7 @@ def test_disk_publish_failure_preserves_correct_file_and_accounting(
         loop.close()
 
 
-def test_close_waits_for_put_before_closing_sender() -> None:
+def test_close_waits_for_put_before_closing_sender(patch_review_method) -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
@@ -767,7 +808,7 @@ def test_close_waits_for_put_before_closing_sender() -> None:
         write_started.set()
         assert finish_write.wait(5)
 
-    backend.write_file = write_file  # type: ignore[method-assign]
+    patch_review_method(backend, "write_file", write_file)  # type: ignore[method-assign]
     key = _create_key(110)
     obj = _save_memory_obj(4096)
     closer = None
@@ -795,7 +836,9 @@ def test_close_waits_for_put_before_closing_sender() -> None:
         loop.close()
 
 
-def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
+def test_close_waits_for_submission_and_rejects_callback_reentry(
+    patch_review_method,
+) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -803,7 +846,7 @@ def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
     backend = _save_backend(worker)
     backend.max_cache_size = 4096
     backend._read_thread_pool = MagicMock()
-    backend.write_file = MagicMock()
+    patch_review_method(backend, "write_file", MagicMock())
     backend.batched_msg_sender = None
     first, later, callback_obj = (_save_memory_obj(4096) for _ in range(3))
     entered, proceed, callback_done = (
@@ -874,7 +917,7 @@ def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
         loop.close()
 
 
-def test_close_rejected_from_active_submission_thread() -> None:
+def test_close_rejected_from_active_submission_thread(patch_review_method) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -882,7 +925,7 @@ def test_close_rejected_from_active_submission_thread() -> None:
     backend = _save_backend(worker)
     backend.max_cache_size = 4096
     backend._read_thread_pool = MagicMock()
-    backend.write_file = MagicMock()
+    patch_review_method(backend, "write_file", MagicMock())
     obj = _save_memory_obj(4096)
     errors = []
 
@@ -915,7 +958,9 @@ def test_close_rejected_from_active_submission_thread() -> None:
 
 
 @pytest.mark.parametrize("close_concurrently", [False, True])
-def test_put_callback_cannot_close_its_own_backend(close_concurrently: bool) -> None:
+def test_put_callback_cannot_close_its_own_backend(
+    patch_review_method, close_concurrently: bool
+) -> None:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -929,7 +974,9 @@ def test_put_callback_cannot_close_its_own_backend(close_concurrently: bool) -> 
         threading.Event(),
     )
     failures = []
-    backend.write_file = lambda *_args: (started.set(), proceed.wait(5))
+    patch_review_method(
+        backend, "write_file", lambda *_args: (started.set(), proceed.wait(5))
+    )
 
     def callback(_key):
         for close_method in (backend.close, worker.close):
@@ -1034,8 +1081,10 @@ def test_disk_worker_retries_partial_shutdown(monkeypatch) -> None:
         loop.close()
 
 
-def test_close_failure_can_be_retried() -> None:
-    backend = _create_backend(current_cache_size=0, max_cache_size=100, entries={})
+def test_close_failure_can_be_retried(patch_review_method) -> None:
+    backend = _create_backend(
+        patch_review_method, current_cache_size=0, max_cache_size=100, entries={}
+    )
     backend._read_thread_pool = MagicMock()
     backend._read_thread_pool.shutdown.side_effect = [
         RuntimeError("shutdown failed"),
@@ -1057,7 +1106,7 @@ def test_close_failure_can_be_retried() -> None:
     backend.batched_msg_sender.close.assert_called_once()
 
 
-def test_four_puts_overlap_inside_write_file() -> None:
+def test_four_puts_overlap_inside_write_file(patch_review_method) -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
@@ -1079,7 +1128,7 @@ def test_four_puts_overlap_inside_write_file() -> None:
             with count_lock:
                 inside -= 1
 
-    backend.write_file = overlapping_write  # type: ignore[method-assign]
+    patch_review_method(backend, "write_file", overlapping_write)  # type: ignore[method-assign]
     keys = [_create_key(index) for index in range(4)]
     objs = [_save_memory_obj(4096) for _ in keys]
     for key in keys:
@@ -1104,7 +1153,9 @@ def test_four_puts_overlap_inside_write_file() -> None:
         memory_obj.ref_count_down.assert_called_once_with()
 
 
-def test_concurrent_writes_keep_usage_and_failed_rollback_consistent() -> None:
+def test_concurrent_writes_keep_usage_and_failed_rollback_consistent(
+    patch_review_method,
+) -> None:
     class SlowCounter(int):
         def __add__(self, value):
             time.sleep(0.01)
@@ -1132,7 +1183,7 @@ def test_concurrent_writes_keep_usage_and_failed_rollback_consistent() -> None:
         if any(path.startswith(target + ".") for target in failed):
             raise OSError("injected disk failure")
 
-    backend.write_file = write  # type: ignore[method-assign]
+    patch_review_method(backend, "write_file", write)  # type: ignore[method-assign]
     for key in keys:
         backend.cache_policy.update_on_put(key)
         assert worker.try_insert_put_task(key)
@@ -1157,7 +1208,7 @@ def test_concurrent_writes_keep_usage_and_failed_rollback_consistent() -> None:
         obj.ref_count_down.assert_called_once_with()
 
 
-def test_failed_write_drops_ref_and_put_task() -> None:
+def test_failed_write_drops_ref_and_put_task(patch_review_method) -> None:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
@@ -1172,7 +1223,7 @@ def test_failed_write_drops_ref_and_put_task() -> None:
     def failing_write(buffer, path) -> None:
         raise OSError("disk full")
 
-    backend.write_file = failing_write  # type: ignore[method-assign]
+    patch_review_method(backend, "write_file", failing_write)  # type: ignore[method-assign]
     assert worker.try_insert_put_task(key)
     try:
         worker.submit_put(
