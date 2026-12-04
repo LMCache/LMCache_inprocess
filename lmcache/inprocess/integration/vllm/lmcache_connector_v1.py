@@ -148,6 +148,10 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
     # ==============================
     # Scheduler-side methods
     # ==============================
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        """Receive vLLM's scheduler block pool through its public hook."""
+        self._lmcache_engine.bind_gpu_block_pool(gpu_block_pool)
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",

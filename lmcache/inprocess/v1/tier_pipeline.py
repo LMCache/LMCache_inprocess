@@ -317,6 +317,13 @@ class TierAdmission:
             self._phase[key] = PHASE_MISS
             self._offered_at.pop(key, None)
 
+    def mark_unoffered_miss(self, req_id: str) -> None:
+        """Keep a locally decided miss stable until request state is cleared."""
+        key = str(req_id)
+        with self._lock:
+            if self._phase.get(key, PHASE_ABSENT) == PHASE_ABSENT:
+                self._phase[key] = PHASE_MISS
+
     def phase(self, req_id: str) -> str:
         with self._lock:
             return self._phase.get(str(req_id), PHASE_ABSENT)

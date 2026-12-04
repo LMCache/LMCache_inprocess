@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
+from lmcache.inprocess.integration.vllm.lmcache_connector_v1 import (
+    LMCacheConnectorV1Dynamic,
+)
+from lmcache.inprocess.integration.vllm.vllm_v1_adapter import LMCacheConnectorV1Impl
+from lmcache.inprocess.v1.tier_pipeline import TierAdmission
+
+
+class Client:
+    def __init__(self):
+        self.tier_admission = TierAdmission()
+        self.sent = []
+        self.retired = []
+        self.cancelled = []
+
+    def submit_lookup(self, _tokens, lookup_id, request_configs=None):
+        if not self.tier_admission.offer(lookup_id):
+            return False
+        self.sent.append(lookup_id)
+        return True
+
+    def retire_lookup(self, request_id):
+        self.retired.append(request_id)
+        self.tier_admission.retire(request_id)
+
+    def cancel_lookup(self, request_id):
+        self.cancelled.append(request_id)
+        self.tier_admission.mark_miss(request_id)
+
+    def lookup_phase(self, request_id):
+        return self.tier_admission.phase(request_id)
+
+    def lookup_offered_at(self, request_id):
+        return self.tier_admission.offered_at(request_id)
+
+    def preloaded_tokens(self, request_id):
+        return self.tier_admission.preloaded_tokens(request_id)
+
+
+def make_impl(client, max_num_seqs=2):
+    impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    impl._manager = SimpleNamespace(lookup_client=client)
+    impl.config = SimpleNamespace(
+        split_metadata_lookup=True,
+        enable_async_loading=True,
+        lookup_timeout_ms=0,
+        min_retrieve_tokens=0,
+    )
+    impl._vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs)
+    )
+    impl._tier_preempt_seen = {}
+    impl._tier_block_pool = None
+    impl._prepare_lookup_tokens = lambda request: (request.all_token_ids, None)
+    impl.kv_role = "kv_both"
+    impl._max_tokens_per_load = 0
+    impl.load_specs = {}
+    return impl
+
+
+def request(name):
+    return SimpleNamespace(
+        request_id=name,
+        all_token_ids=list(range(12)),
+        num_tokens=12,
+        num_preemptions=0,
+    )
+
+
+def test_request_hook_starts_once_and_admits_ready():
+    client = Client()
+    impl = make_impl(client)
+    req = request("a")
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    assert client.sent == ["a"]
+    client.tier_admission.note("a", "preloaded", 8)
+    assert impl.get_num_new_matched_tokens(req, 0) == 8
+    assert client.sent == ["a"]
+
+
+def test_binding_and_window_are_per_connector():
+    first, second = Client(), Client()
+    impl = make_impl(first, max_num_seqs=1)
+    other = make_impl(second)
+    first_req, blocked = request("first"), request("blocked")
+    assert impl.get_num_new_matched_tokens(first_req, 0) is None
+    assert impl.get_num_new_matched_tokens(blocked, 0) is None
+    assert first.sent == ["first"]
+    pool = SimpleNamespace(get_num_free_blocks=lambda: 1)
+    connector = LMCacheConnectorV1Dynamic.__new__(LMCacheConnectorV1Dynamic)
+    connector._lmcache_engine = impl
+    connector.bind_gpu_block_pool(pool)
+    assert impl._tier_block_pool is pool and other._tier_block_pool is None
+    assert impl.get_num_new_matched_tokens(first_req, 0) == 0
+    assert first.cancelled == ["first"]
+    assert other.get_num_new_matched_tokens(request("first"), 0) is None
+    assert second.sent == ["first"]
+
+
+def test_preemption_retires_old_generation_and_reoffers():
+    client = Client()
+    impl = make_impl(client, max_num_seqs=1)
+    req = request("a")
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    epoch = client.tier_admission.generation("a")
+    req.num_preemptions = 1
+    assert impl.get_num_new_matched_tokens(req, 0) is None
+    assert client.retired == ["a"] and client.sent == ["a", "a"]
+    assert client.tier_admission.generation("a") > epoch
+
+
+def test_unoffered_miss_remains_stable_when_window_later_opens():
+    client = Client()
+    impl = make_impl(client, max_num_seqs=1)
+    first, blocked = request("first"), request("blocked")
+    assert impl.get_num_new_matched_tokens(first, 0) is None
+    impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
+    assert impl.get_num_new_matched_tokens(blocked, 0) == 0
+    client.cancel_lookup("first")
+    assert impl.get_num_new_matched_tokens(blocked, 0) == 0
+    assert client.sent == ["first"]

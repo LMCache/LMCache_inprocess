@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from lmcache.inprocess.integration.vllm.tier_scheduler import (
-    scheduler_hbm_has_free_block,
+    block_pool_has_free_block,
 )
 from lmcache.inprocess.integration.vllm.vllm_v1_adapter import LMCacheConnectorV1Impl
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
@@ -57,7 +57,7 @@ def test_scheduler_and_abort_fallbacks_log_errors(caplog):
             block_pool=SimpleNamespace(get_num_free_blocks=fail)
         )
     )
-    assert not scheduler_hbm_has_free_block(scheduler)
+    assert not block_pool_has_free_block(scheduler.kv_cache_manager.block_pool)
     assert "Failed to read free HBM block count" in caplog.text
 
     manager = StorageManager.__new__(StorageManager)

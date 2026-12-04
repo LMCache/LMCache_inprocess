@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import threading
 import time
-import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -54,7 +53,8 @@ def test_repeated_lookup_does_not_repeat_cleanup(state):
             get_num_free_blocks=lambda: int(state in ("pending", "queued"))
         )
     )
-    impl._tier_scheduler_ref = weakref.ref(scheduler)
+    impl._tier_block_pool = scheduler.kv_cache_manager.block_pool
+    impl._tier_preempt_seen = {}
     impl._max_tokens_per_load = 0
     impl.load_specs = {}
     request = SimpleNamespace(request_id="request", num_tokens=12)
@@ -112,7 +112,7 @@ def test_same_schedule_pass_uses_current_hbm_availability(missing):
     scheduler.kv_cache_manager = SimpleNamespace(
         block_pool=SimpleNamespace(get_num_free_blocks=free_blocks)
     )
-    impl.on_vllm_schedule(scheduler)
+    impl._tier_block_pool = scheduler.kv_cache_manager.block_pool
     assert (
         impl.get_num_new_matched_tokens(
             SimpleNamespace(request_id="first", num_tokens=12), 0
@@ -120,7 +120,7 @@ def test_same_schedule_pass_uses_current_hbm_availability(missing):
         == 0
     )
     if missing == "gone":
-        del scheduler
+        impl._tier_block_pool = None
     else:
         free[0] = None if missing == "error" else 0
     assert (

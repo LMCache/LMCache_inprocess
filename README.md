@@ -17,6 +17,12 @@ the accelerator pipelines install and test against.
 
 ## Local PR #35 integration status
 
+This local experiment replaces the scheduler class patch with per-request
+lookup and vLLM's block-pool binding hook. It passes controlled connector and
+ownership regressions; real vLLM/GPU performance and fairness are unverified.
+It is not yet merged into the integration branch or submitted upstream. See
+`docs/pr35-vllm-hook-plan.md` for scope and remaining work.
+
 Completed in the local integration branch: compatibility with the upstream
 module layout; opt-in preload pool configuration; store admission fallback and
 cache-policy fixes; prefetch ownership, cancellation and error-path changes;
