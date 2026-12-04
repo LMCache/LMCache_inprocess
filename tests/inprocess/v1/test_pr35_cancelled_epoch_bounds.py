@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded unmatched cancellation tracking, preserving active attempts."""
 
-import multiprocessing
 import os
+import subprocess
+import sys
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -111,56 +113,78 @@ def test_invalid_bounds_fail_before_storage_thread(monkeypatch, field, value):
     thread.assert_not_called()
 
 
-def _multiprocess_metric_writer(directory, connection):
-    # The child inherits imports from the test runner. Select the multiprocess
-    # value class before constructing its gauges, as a fresh process would.
-    from prometheus_client import Gauge, values
+_METRIC_WRITER = r"""
+from pathlib import Path
+import sys
+import time
+import threading
+from prometheus_client import Gauge
+from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 
-    os.environ["PROMETHEUS_MULTIPROC_DIR"] = str(directory)
-    values.ValueClass = values.MultiProcessValue()
-    manager = manager_with_limits()
-    names = ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts")
-    manager._tier_metrics = {
-        name: Gauge(f"pr35_test_{name}", "test", multiprocess_mode="sum")
-        for name in names
-    }
-    manager._remember_cancelled_epoch("request", 1)
-    connection.send("created")
-    if connection.recv() == "clear":
-        manager._consume_cancelled_epoch("request", 1)
-        connection.send("cleared")
-    connection.close()
+directory = Path(sys.argv[1])
+m = StorageManager.__new__(StorageManager)
+m._tier_state_lock = threading.RLock()
+m._tier_cancelled = {}
+m._tier_open = set()
+m._tier_epoch_inflight = {}
+m._tier_active_epochs = {}
+m._tier_abort = {}
+m._cancelled_epoch_limit = 2
+m._cancelled_epoch_ttl_seconds = 30
+names = ("cancelled_epochs", "open_lookups", "inflight_lookups", "aborts")
+m._tier_metrics = {
+    name: Gauge(f"pr35_test_{name}", "test", multiprocess_mode="sum")
+    for name in names
+}
+m._remember_cancelled_epoch("request", 1)
+(directory / "ready").touch()
+end = time.monotonic() + 20
+while not (directory / "clear").exists():
+    if time.monotonic() > end:
+        raise TimeoutError("parent did not request cleanup")
+    time.sleep(0.01)
+m._consume_cancelled_epoch("request", 1)
+(directory / "cleared").touch()
+"""
 
 
-@pytest.mark.skipif(
-    "fork" not in multiprocessing.get_all_start_methods(), reason="requires fork"
-)
 def test_tier_gauge_across_processes(tmp_path):
     from prometheus_client import CollectorRegistry, multiprocess
 
-    context = multiprocessing.get_context("fork")
-    reader, writer = context.Pipe()
-    process = context.Process(
-        target=_multiprocess_metric_writer, args=(tmp_path, writer)
+    metric_dir = tmp_path / "metrics"
+    metric_dir.mkdir()
+    env = dict(os.environ, PROMETHEUS_MULTIPROC_DIR=str(metric_dir))
+    process = subprocess.Popen(
+        [sys.executable, "-c", _METRIC_WRITER, str(tmp_path)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
-    process.start()
-    writer.close()
+
+    def wait_for(name):
+        end = time.monotonic() + 20
+        while not (tmp_path / name).exists():
+            if process.poll() is not None:
+                raise AssertionError(process.stderr.read().decode(errors="replace"))
+            if time.monotonic() > end:
+                raise AssertionError(f"timed out waiting for {name}")
+            time.sleep(0.01)
+
+    def value():
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry, path=str(metric_dir))
+        return registry.get_sample_value("pr35_test_cancelled_epochs")
+
     try:
-        assert reader.poll(15) and reader.recv() == "created"
-
-        def value():
-            registry = CollectorRegistry()
-            multiprocess.MultiProcessCollector(registry, path=str(tmp_path))
-            return registry.get_sample_value("pr35_test_cancelled_epochs")
-
+        wait_for("ready")
         assert value() == 1
-        reader.send("clear")
-        assert reader.poll(15) and reader.recv() == "cleared"
+        (tmp_path / "clear").touch()
+        wait_for("cleared")
         assert value() == 0
+        assert process.wait(timeout=20) == 0
     finally:
-        reader.close()
-        process.join(timeout=15)
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=5)
-    assert process.exitcode == 0
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stderr is not None:
+            process.stderr.close()
