@@ -67,8 +67,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Type
      - Description
    * - **Core Request Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:num_retrieve_requests``
      - Counter
      - Total number of retrieve requests
@@ -94,8 +94,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Counter
      - Number of hit tokens in vLLM
    * - **Hit Rate Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:retrieve_hit_rate``
      - Gauge
      - The hit rate for retrieve requests
@@ -103,8 +103,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Gauge
      - The hit rate for lookup requests
    * - **Cache Usage Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:local_cache_usage``
      - Gauge
      - Local cache usage in bytes
@@ -115,8 +115,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Gauge
      - Local storage usage in bytes
    * - **Performance Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:time_to_retrieve``
      - Histogram
      - Time taken to retrieve from the cache (seconds)
@@ -130,8 +130,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Histogram
      - Storage speed (tokens per second)
    * - **Remote Backend Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:num_remote_read_requests``
      - Counter
      - Total number of read requests to remote backends
@@ -154,8 +154,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Histogram
      - Time taken to get data from remote backends synchronously (milliseconds)
    * - **Network Monitoring Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:remote_ping_latency``
      - Gauge
      - Latest ping latency to remote backends (milliseconds)
@@ -169,8 +169,8 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Gauge
      - Latest ping error code to remote backends
    * - **Local CPU Backend Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:local_cpu_evict_count``
      - Counter
      - Total number of evictions in local CPU backend
@@ -187,13 +187,11 @@ LMCache exposes a variety of metrics to monitor its performance. The following t
      - Gauge
      - The size of the keys in request
    * - **Memory Management Metrics**
-     - 
-     - 
+     -
+     -
    * - ``lmcache:active_memory_objs_count``
      - Gauge
      - The number of active memory objects
    * - ``lmcache:pinned_memory_objs_count``
      - Gauge
      - The number of pinned memory objects
-
-

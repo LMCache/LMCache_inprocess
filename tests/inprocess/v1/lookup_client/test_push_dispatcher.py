@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
+# Standard
 import threading
 import time
 import uuid
 
+# Third Party
 import msgspec
 import pytest
 import torch
 import zmq
 
-from lmcache.inprocess.v1.lookup_client.push_dispatcher import PushDispatcher
+# First Party
+from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
     LookupRequestMsg,
@@ -16,7 +19,7 @@ from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupClient,
 )
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.lookup_client.push_dispatcher import PushDispatcher
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.rpc_utils import get_zmq_rpc_path_lmcache
 
@@ -159,6 +162,7 @@ def test_client_rejects_invalid_send_timeout(timeout):
 def test_actual_client_send_timeout_and_close_when_worker_unreachable(
     monkeypatch, split
 ):
+    # First Party
     import lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client as module
 
     original_get_socket = module.get_zmq_socket
@@ -196,6 +200,7 @@ def test_actual_client_send_timeout_and_close_when_worker_unreachable(
     start = time.monotonic()
     try:
         if split:
+            # First Party
             from tests.inprocess.integration.vllm import (
                 test_pr35_public_schedule_hook as hooks,
             )

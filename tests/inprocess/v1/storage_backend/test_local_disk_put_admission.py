@@ -8,13 +8,13 @@ import asyncio
 import errno
 import mmap
 import os
+import tempfile
 import threading
 import time
-import tempfile
 
 # Third Party
-import torch
 import pytest
+import torch
 
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey

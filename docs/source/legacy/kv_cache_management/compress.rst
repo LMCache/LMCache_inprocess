@@ -121,4 +121,3 @@ The controller responds with a message similar to:
     {"event_id": "xxx", "num_tokens": 12}
 
 This indicates that 12 tokens are being decompressed. The ``event_id`` can be used to query the status of the operation.
-

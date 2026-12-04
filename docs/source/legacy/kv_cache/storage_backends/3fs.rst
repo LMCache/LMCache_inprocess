@@ -11,10 +11,10 @@
 Overview
 --------
 
-3FS (Fire-Flyer File System) is an AI native distributed file-system which provides high performance and 
-low latency. It is a supported option for KV Cache offloading in LMCache. Even though the FSConnector 
+3FS (Fire-Flyer File System) is an AI native distributed file-system which provides high performance and
+low latency. It is a supported option for KV Cache offloading in LMCache. Even though the FSConnector
 backend can work with 3FS storage cluster, but it access data in 3FS storage cluster by FUSE interfaces.
-It can't leverage 3FS high performance. This particular backend uses 3FS native USRBIO(User Space Ring 
+It can't leverage 3FS high performance. This particular backend uses 3FS native USRBIO(User Space Ring
 Based IO) interfaces to access 3FS storage cluster which get high performance.
 
 Configure LMCache 3FS Offloading
@@ -29,10 +29,10 @@ Example ``config.yaml``:
     # 256 Tokens per KV Chunk
     chunk_size: 256
     local_cpu: False
-    
+
     # Plugin name mode, obtain base_path in extra_config session
     remote_storage_plugins: ["hf3fs.primary"]
-    
+
     # URL mode, obtain base_path from the URL
     #remote_url: "hf3fs:///3fs/stage/hello, /3fs/stage/world"
 
@@ -40,14 +40,14 @@ Example ``config.yaml``:
 
         # base_path, for a plugin instance
         remote_storage_plugin.hf3fs.primary.base_path: "/3fs/stage/dir1,/3fs/stage/dir2"
-        
-        # base_path, for all plugin instances 
+
+        # base_path, for all plugin instances
         #hf3fs_base_path: "/3fs/stage/dir1,/3fs/stage/dir2"
 
         # Mount point of 3FS
         hf3fs_mount_point: "/3fs/stage"
 
-        # Shared memory size for Iov in hf3fs client, 
+        # Shared memory size for Iov in hf3fs client,
         # range in [104857600(100MB), 2147483648(2GB)], default:209715200
         hf3fs_iov_size: 209715200 #200MB
 
@@ -111,7 +111,7 @@ Installation
 
 **Step 3. Deploy 3FS FUSE client in inference server**
 
-    The inference server must deploy 3FS FUSE client(a fuse daemon process provided by 3FS), 
+    The inference server must deploy 3FS FUSE client(a fuse daemon process provided by 3FS),
     otherwise, it can't access 3FS storage cluster
 
     `Setup 3FS FUSE Client <https://github.com/deepseek-ai/3FS/blob/main/deploy/README.md#step-8-fuse-client>`_
@@ -136,9 +136,9 @@ Installation
             # Mount point of 3FS
             hf3fs_mount_point: "/3fs/stage"
 
-            # Shared memory size for Iov in hf3fs client, 
+            # Shared memory size for Iov in hf3fs client,
             # range in [104857600(100MB), 2147483648(2GB)], default:209715200 (200MB)
-            hf3fs_iov_size: 209715200 
+            hf3fs_iov_size: 209715200
 
             # Max num of concurrent requests that can be submitted in Ior
             # range in [128,1024], default: 256

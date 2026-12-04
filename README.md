@@ -242,3 +242,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：修复优先队列等待关闭时取消工作协程导致队列无法清空的问题；异步连接器改为等待异步关闭，远程后端传播关闭错误。覆盖排队任务、请求取消、并发关闭、非等待关闭及 S3 关闭；相关存储回归 140 项通过。非等待关闭无法强制中止已进入线程池的同步函数；真实 S3、GPU/vLLM 和 RDMA 仍未验证，极端并发与旧协议迟到消息边界仍需进一步验证。
 
 - 验证限制：本次变更文件通过全部适用 pre-commit 检查；全仓 `pre-commit run --all-files` 因既有 legacy 文档末尾/行尾空白及多份既有测试的导入排序未通过，尚需整理。当前上游还包含 TensorRT-LLM 兼容 shim，与仓库 AGENTS.md 所述包边界不一致，需维护者确认并同步指导文件。
+
+- 本次完成：整理既有 legacy 文档空白及测试文件导入顺序，完整 `pre-commit run --all-files` 已通过。真实 S3、GPU/vLLM、RDMA 及极端并发场景仍待验证；AGENTS.md 的包边界描述与已合入上游的 TensorRT-LLM shim 仍需同步。

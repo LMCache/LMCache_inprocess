@@ -11,7 +11,7 @@ Mooncake
 Overview
 --------
 
-`Mooncake <https://github.com/kvcache-ai/Mooncake>`_ is an open-source distributed KV cache storage system designed specifically for LLM inference scenarios. 
+`Mooncake <https://github.com/kvcache-ai/Mooncake>`_ is an open-source distributed KV cache storage system designed specifically for LLM inference scenarios.
 The system creates a distributed memory pool by aggregating memory space contributed by various client nodes, enabling efficient resource utilization across clusters.
 
 By pooling underutilized DRAM and SSD resources from multiple nodes, the system forms a unified distributed storage service that maximizes resource efficiency.
@@ -232,9 +232,9 @@ Configuration
      - Prefer allocating on the local segment when possible.
 
 .. important::
-   **Understanding global_segment_size**: This parameter defines the amount of memory each vLLM worker contributes to the distributed memory pool. 
+   **Understanding global_segment_size**: This parameter defines the amount of memory each vLLM worker contributes to the distributed memory pool.
    The total cluster memory available for KV cache storage will be: ``number_of_vllm_workers × global_segment_size``.
-   
+
    Adjust this value based on your available system memory and expected cache requirements.
 
 .. tip::

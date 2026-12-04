@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-import asyncio
+# Standard
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+import asyncio
 
+# Third Party
 import pytest
 
 pytest.importorskip("awscrt")
 
-from lmcache.inprocess.v1.storage_backend.connector.s3_connector import S3Connector
+# First Party
 from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
+from lmcache.inprocess.v1.storage_backend.connector.s3_connector import S3Connector
 
 
 def make_connector():
@@ -45,6 +48,7 @@ def test_s3_multiple_gaps_release_each_returned_suffix_reference():
 
 
 def test_s3_suffix_release_error_does_not_skip_other_objects(caplog):
+    # Standard
     import logging
 
     connector = make_connector()
@@ -63,6 +67,7 @@ def test_s3_suffix_release_error_does_not_skip_other_objects(caplog):
 
 
 def test_cpu_backend_close_retries_shared_s3_suffix():
+    # First Party
     from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 
     connector = make_connector()

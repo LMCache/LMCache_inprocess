@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-import asyncio
+# Standard
 from types import SimpleNamespace
+import asyncio
 
+# Third Party
 import pytest
 
-from tests.inprocess.v1.test_tier_pipeline import _Backend, _manager
+# First Party
 from lmcache.inprocess.v1.tier_pipeline import TierLoad
+from tests.inprocess.v1.test_tier_pipeline import _Backend, _manager
 
 
 @pytest.mark.parametrize("hits", [0, 1])
@@ -253,6 +256,7 @@ def test_cancel_new_lookup_while_old_generation_is_waiting():
 def test_engine_rolls_back_only_new_registration_on_schedule_failure(
     other_epoch, failure, monkeypatch
 ):
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 
     manager = _manager(True, _Backend(0))
@@ -293,6 +297,7 @@ def test_duplicate_tier_registration_is_not_claimed_twice():
 
 
 def test_failed_newer_schedule_does_not_revive_older_lookup(monkeypatch):
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 
     class Backend:

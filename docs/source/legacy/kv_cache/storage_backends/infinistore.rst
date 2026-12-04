@@ -37,7 +37,7 @@ Install InfiniStore via pip:
 
 This package includes the InfiniStore server and the Python bindings.
 
-To build InfiniStore from source, follow the instructions in the `GitHub repository <https://github.com/bytedance/InfiniStore>`_. 
+To build InfiniStore from source, follow the instructions in the `GitHub repository <https://github.com/bytedance/InfiniStore>`_.
 
 Setup and Deployment
 ~~~~~~~~~~~~~~~~~~~~
@@ -195,7 +195,7 @@ For the second run, you should see a significant reduction in TTFT:
 
 TTFT Improvement: 33.323 seconds (12.6x faster).
 
-**Tips:** 
+**Tips:**
 
 - If you want to run vLLM's serving benchmark multiple times, you'll need to either restart the vLLM LMCache server and the InfiniStore server, or change the ``--seed`` parameter to a different value each time, since you've already warmed up LMCache.
 - The benchmark result here was produced by running an L40 with 48GB of GPU memory with ``--gpu-memory-utilization 0.8``. You can adjust the GPU memory utilization and increase the max model length to use more of the long context. LMCache TTFT improvement becomes more pronounced as the context length increases!

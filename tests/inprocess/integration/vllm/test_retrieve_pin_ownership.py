@@ -3676,6 +3676,7 @@ def test_unvalidated_backends_do_not_auto_enable_repeat(cache_case, field, value
     config.enable_async_loading = True
     config.extra_config = {}
     setattr(config, field, value)
+    # First Party
     from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
 
     assert validate_repeat_retrieval_config(config) is False
@@ -3683,8 +3684,10 @@ def test_unvalidated_backends_do_not_auto_enable_repeat(cache_case, field, value
 
 @pytest.mark.parametrize("hits", [1, 2])
 def test_p2p_real_get_objects_are_repeatable_under_controlled_peer(cache_case, hits):
+    # Third Party
     import msgspec
 
+    # First Party
     from lmcache.inprocess.v1.storage_backend.p2p_backend import (
         BatchedLookupAndGetRetMsg,
         P2PBackend,
@@ -3759,8 +3762,10 @@ def test_p2p_real_get_objects_are_repeatable_under_controlled_peer(cache_case, h
 
 @pytest.mark.parametrize("failure", ["socket", "remote"])
 def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
+    # Third Party
     import msgspec
 
+    # First Party
     from lmcache.inprocess.v1.storage_backend.p2p_backend import (
         P2PBackend,
         P2PErrorCode,
@@ -3819,8 +3824,10 @@ def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
 def test_repeat_p2p_through_engine_and_storage_manager(
     cache_case, monkeypatch, hits, timing
 ):
+    # Third Party
     import msgspec
 
+    # First Party
     from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
     from lmcache.inprocess.v1.storage_backend.p2p_backend import (
         BatchedLookupAndGetRetMsg,

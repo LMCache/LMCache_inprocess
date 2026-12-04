@@ -2,16 +2,17 @@
 """Hot-cache slots are freed once for a store batch, before per-chunk allocate."""
 
 # Standard
-import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+import logging
 
 # Third Party
-import torch
 import pytest
+import torch
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
+from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
@@ -20,7 +21,6 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
     aligned_savable_tokens,
     chunks_for_save_batch,
 )
-from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 _SHAPE = torch.Size([2, 16, 8, 128])
@@ -55,6 +55,7 @@ def test_preload_and_store_use_their_allocator_alignment(split, source):
     assert backend.aligned_store_slot_bytes() == 128
     assert backend.aligned_preload_slot_bytes() == (256 if split else 128)
 
+    # First Party
     from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 
     manager = StorageManager.__new__(StorageManager)
@@ -128,6 +129,7 @@ def test_unknown_allocation_purpose_never_allocates(split, batched):
 
 @pytest.mark.parametrize("batched", [False, True])
 def test_manager_rejects_unknown_purpose_before_calling_backend(batched):
+    # First Party
     from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 
     backend = SimpleNamespace(allocate=MagicMock(), batched_allocate=MagicMock())

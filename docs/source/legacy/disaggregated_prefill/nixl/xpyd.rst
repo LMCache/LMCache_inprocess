@@ -17,7 +17,7 @@ Architecture Overview
 The XpYd setup consists of multiple components that can be scaled independently:
 
 1. **Multiple Prefiller Servers** - Handle the prefill phase of inference (initial prompt processing)
-2. **Multiple Decoder Servers** - Handle the decode phase of inference (token generation) 
+2. **Multiple Decoder Servers** - Handle the decode phase of inference (token generation)
 3. **Proxy Server** - Coordinates requests between prefillers and decoders using round-robin load balancing
 
 Example 2p2d Architecture:
@@ -310,7 +310,7 @@ Log Files and Monitoring
 The example generates multiple log files for comprehensive monitoring:
 
 - ``prefiller1.log`` - First prefiller server logs and errors
-- ``prefiller2.log`` - Second prefiller server logs and errors  
+- ``prefiller2.log`` - Second prefiller server logs and errors
 - ``decoder1.log`` - First decoder server logs and errors
 - ``decoder1.log`` - First decoder server logs and errors
 - ``proxy.log`` - Proxy server logs and TTFT statistics
@@ -352,6 +352,3 @@ Multi-Instance Specific Issues
 2. **Resource Contention**: Watch for GPU memory pressure with multiple instances
 3. **Network Bottlenecks**: Monitor NIXL transfer performance between instances
 4. **Startup Timing**: Stagger prefiller launches to avoid resource conflicts
-
-
-

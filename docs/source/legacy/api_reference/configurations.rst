@@ -9,7 +9,7 @@ Configuring LMCache
 LMCache supports two types of configurations:
 
 1. **Configuration file**: a YAML (recommended) or JSON file that contains the configuration items.
-2. **Environment variables**: environment variables that start with ``LMCACHE_``. 
+2. **Environment variables**: environment variables that start with ``LMCACHE_``.
 
 To use a configuration file, you can set the ``LMCACHE_CONFIG_FILE`` environment variable to the path of the configuration file.
 
@@ -114,9 +114,9 @@ Settings for the lazy memory allocator that enables gradual memory allocation to
 .. note::
 
     The lazy memory allocator is designed for scenarios with large CPU memory configurations. It starts with a small initial allocation and gradually expands as needed, reducing startup wait time and avoiding unnecessary memory consumption when the full capacity is not required.
-    
+
     **Key characteristics:**
-    
+
     - **One-time expansion**: Memory expands until target size is reached, then stops
     - **No shrinking**: Once allocated, memory is never released back to the system
     - **Automatic activation**: Only activates when ``max_local_cpu_size`` exceeds ``lazy_memory_safe_size``
@@ -146,7 +146,7 @@ Settings for the lazy memory allocator that enables gradual memory allocation to
    * - reserve_local_cpu_size
      - LMCACHE_RESERVE_LOCAL_CPU_SIZE
      - Reserved system memory in GB that should not be allocated by LMCache. Used to prevent out-of-memory conditions. Default: 0.0
-     
+
 Cache Blending Configurations
 -----------------------------
 
@@ -241,7 +241,7 @@ Settings for disaggregated prefill functionality. The latest/default PD is imple
 .. note::
 
     When PD is enabled, the following restrictions apply (welcome contributions to remove these restrictions):
-    
+
     - remote_url must be null
     - save_decode_cache must be false
     - enable_p2p must be false
@@ -376,8 +376,8 @@ Settings for using Nixl as a storage backend instead of disaggregated prefill. T
 
 .. code-block:: yaml
 
-  
-    extra_config: 
+
+    extra_config:
       # enable_nixl_storage will disable disaggregated prefill mode.
       enable_nixl_storage: true
       nixl_backend: "POSIX"  # Options: "GDS", "GDS_MT", "POSIX", "HF3FS", "OBJ"
@@ -502,8 +502,8 @@ Settings for the internal API server that provides management and debugging APIs
 .. note::
 
     The internal API server provides endpoints for:
-    
-    - **Metrics**: Performance and cache statistics 
+
+    - **Metrics**: Performance and cache statistics
     - **Configuration**: Runtime configuration inspection
     - **Metadata**: Engine and model metadata
     - **Threads**: Thread debugging information
@@ -573,4 +573,3 @@ These configurations are deprecated and may be removed in future versions.
    * - plugin_locations
      - LMCACHE_PLUGIN_LOCATIONS
      - Deprecated alias for ``runtime_plugin_locations``
-     

@@ -85,4 +85,3 @@ Similarly, we build another prompt using the same chunks but with different orde
     llm.generate(prompts={"prompt_token_ids": second_prompt})
 
 Even though the second prompt has a different order of chunks, LMCache can still reuse the KV caches of chunk1, chunk2, and chunk3.
-

@@ -22,15 +22,15 @@ Architecture
 The health monitoring system consists of three main components:
 
 1. **HealthCheck (Abstract Base Class)**
-   
+
    Base class for individual health checks. Each health check represents one aspect of system health.
 
 2. **HealthMonitor**
-   
+
    The central monitor that orchestrates all health checks. It runs in a background thread and periodically executes all registered health checks.
 
 3. **RemoteBackendHealthCheck**
-   
+
    Built-in health check for remote storage backends. It pings the remote connector to verify connectivity.
 
 Auto-Discovery

@@ -113,10 +113,10 @@ Create an ``lmcache_config_compressed.yaml`` file:
    local_cpu: true
    max_local_cpu_size: 10.0
    remote_url: "bigtable://your-gcp-project-id/lmcache-bt-instance"
-   
+
    # Enable CacheGen quantization compression
    remote_serde: "cachegen"
-   
+
    extra_config:
      bigtable_project_id: "your-gcp-project-id"
      bigtable_instance_id: "lmcache-bt-instance"
@@ -145,7 +145,7 @@ For low-latency hot caching, you can place a Redis instance in front of Bigtable
    extra_config:
      # Redis L2 Configuration
      remote_storage_plugin.redis.redis_url: "redis://your-redis-host:6379"
-     
+
      # Bigtable L3 Configuration
      remote_storage_plugin.bigtable.bigtable_project_id: "your-gcp-project-id"
      remote_storage_plugin.bigtable.bigtable_instance_id: "lmcache-bt-instance"

@@ -17,7 +17,7 @@ Architecture Overview
 The 1p1d setup consists of three main components:
 
 1. **Prefiller Server** - Handles the prefill phase of inference (initial prompt processing)
-2. **Decoder Server** - Handles the decode phase of inference (token generation) 
+2. **Decoder Server** - Handles the decode phase of inference (token generation)
 3. **Proxy Server** - Coordinates requests between the prefiller and decoder
 
 .. code-block::
@@ -73,7 +73,7 @@ Quick Start
 The script will automatically:
 
 - Launch a prefiller instance on port 7100 (GPU 0)
-- Launch a decoder instance on port 7200 (GPU 1)  
+- Launch a decoder instance on port 7200 (GPU 1)
 - Launch a proxy server on port 9100
 - Wait for all servers to be ready
 
@@ -236,7 +236,7 @@ Log Files and Monitoring
 The example generates three log files for monitoring:
 
 - ``prefiller.log`` - Prefiller server logs and errors
-- ``decoder.log`` - Decoder server logs and errors  
+- ``decoder.log`` - Decoder server logs and errors
 - ``proxy.log`` - Proxy server logs and TTFT statistics
 
 The proxy server automatically calculates and displays TTFT statistics every 5 seconds:

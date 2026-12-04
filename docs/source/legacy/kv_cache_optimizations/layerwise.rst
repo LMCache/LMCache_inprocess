@@ -31,20 +31,20 @@ Architecture Overview
 
 **CacheEngine**
   The main orchestrator containing two primary generators:
-  
+
   * **Retrieval Generator** (N + 2 yields): Handles layer-by-layer KV cache loading with on-demand memory allocation
   * **Storage Generator** (N + 1 yields): Manages layer-by-layer KV cache saving with upfront CPU memory allocation
 
-**LayerwiseGPUConnector** 
+**LayerwiseGPUConnector**
   Manages GPU-CPU memory transfers with dedicated CUDA streams:
-  
+
   * **Load GPU Buffer**: Temporary GPU memory for CPU→GPU transfers (``use_gpu: true``)
   * **Store GPU Buffer**: Temporary GPU memory for GPU→CPU transfers (``use_gpu: true``)
   * **Nested Generators**: ``batched_to_gpu()`` and ``batched_from_gpu()`` handle actual memory operations
 
 **StorageManager**
   Handles persistent storage operations:
-  
+
   * ``layerwise_batched_get()``: Asynchronous retrieval with ``.result()`` for request-level concurrency
   * ``batched_put()``: Stores memory objects to persistent backends
 
@@ -83,14 +83,14 @@ Key Optimizations
 
 **Stream Synchronization**
   Three CUDA streams coordinate operations:
-  
+
   * ``current_stream``: vLLM's forward pass computation
-  * ``load_stream``: KV cache loading operations  
+  * ``load_stream``: KV cache loading operations
   * ``store_stream``: KV cache storing operations
 
 **Batch-Level Coordination**
   Multiple requests are processed together with specialized synchronization:
-  
+
   * **First request**: Provides store stream synchronization to prevent GPU buffer corruption
   * **Last request**: Provides load stream synchronization to ensure KV cache availability
 
@@ -112,5 +112,5 @@ Enable layerwise caching by setting:
 
 The system automatically selects appropriate layerwise GPU connectors based on configuration:
 
-* ``VLLMPagedMemLayerwiseGPUConnector``: For standard layerwise operations  
+* ``VLLMPagedMemLayerwiseGPUConnector``: For standard layerwise operations
 * ``VLLMBufferLayerwiseGPUConnector``: When blending is enabled

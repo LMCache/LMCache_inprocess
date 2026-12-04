@@ -12,11 +12,11 @@ import threading
 import pytest
 
 # First Party
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.integration.vllm.tier_scheduler import (
     block_pool_has_free_block,
     offer_request_lookup,
 )
+from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
     PHASE_MISS,

@@ -7,7 +7,7 @@ EIC
 
 
 EIC(Elastic Instant Cache) is a distributed database designed for LLM KV Cache. It supports RDMA, GDR and has the capabilities of distributed disaster tolerance and expansion.
-You can understand the principles and architecture of EIC through these articles: 
+You can understand the principles and architecture of EIC through these articles:
 
 * https://mp.weixin.qq.com/s/tasDqXf0Gxr3o_WCJ2IJUQ
 * https://mp.weixin.qq.com/s/b_4YhTa96Zeklh23lv8qBw

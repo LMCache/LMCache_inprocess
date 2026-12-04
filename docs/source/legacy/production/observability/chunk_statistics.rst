@@ -319,27 +319,27 @@ Best Practices
 --------------
 
 1. **Choose the Right Strategy:**
-   
+
    - Use **memory_bloom_filter** for real-time monitoring with minimal overhead
    - Use **file_hash** when exact tracking is required or for offline analysis
 
 2. **Tune Bloom Filter Parameters:**
-   
+
    - Set ``expected_chunks`` based on your workload size
    - Lower ``false_positive_rate`` increases memory usage but improves accuracy
 
 3. **Monitor Memory Usage:**
-   
+
    - Track ``bloom_filter_size_mb`` metric to ensure it fits in available memory
    - Adjust ``expected_chunks`` if memory usage is too high
 
 4. **File Rotation:**
-   
+
    - Configure appropriate ``file_rotation_size`` to balance file size and count
    - Set ``file_max_count`` to prevent unlimited disk usage
 
 5. **Production Deployment:**
-   
+
    - Enable auto-stop to prevent indefinite data collection
    - Use internal API server for centralized metrics collection
    - Integrate with your monitoring stack (Prometheus, Grafana, etc.)

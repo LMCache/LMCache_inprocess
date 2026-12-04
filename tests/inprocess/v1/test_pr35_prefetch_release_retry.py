@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-import threading
+# Standard
 from unittest.mock import MagicMock
+import threading
 
+# Third Party
 import pytest
 
+# First Party
 from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from tests.inprocess.v1.test_tier_pipeline import _Backend, _manager
 
@@ -64,7 +67,10 @@ def test_storage_close_refuses_pending_release_and_can_retry():
 
 
 def test_engine_cleanup_retains_failed_release_for_retry():
+    # Standard
     import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
     from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
 
@@ -120,7 +126,10 @@ def test_pending_gauge_tracks_retry_and_metric_failure():
 
 
 def test_engine_propagates_storage_close_failure_after_precheck():
+    # Standard
     from types import SimpleNamespace
+
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 
     engine = LMCacheEngine.__new__(LMCacheEngine)
@@ -206,6 +215,7 @@ def test_concurrent_close_does_not_repeat_backend_close():
 
 
 def test_close_does_not_close_backend_during_active_lookup():
+    # Standard
     import asyncio
 
     class Backend:
@@ -257,9 +267,12 @@ def test_close_does_not_close_backend_during_active_lookup():
 
 
 def test_engine_tracks_query_before_coroutine_starts(monkeypatch):
-    import asyncio
+    # Standard
     from concurrent.futures import Future
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
     from lmcache.inprocess.v1.event_manager import EventManager
 
@@ -291,8 +304,11 @@ def test_engine_tracks_query_before_coroutine_starts(monkeypatch):
 
 
 def test_close_waits_for_legacy_background_read_and_completion_callback():
-    import asyncio
+    # Standard
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.event_manager import EventManager
 
     class Backend:
@@ -338,8 +354,11 @@ def test_close_waits_for_legacy_background_read_and_completion_callback():
 
 
 def test_cancelled_aggregate_keeps_backend_open_until_child_reclaimed():
-    import asyncio
+    # Standard
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
 
     class Backend:
@@ -403,8 +422,11 @@ def test_cancelled_aggregate_keeps_backend_open_until_child_reclaimed():
 
 
 def test_split_read_keeps_backend_open_until_callback():
-    import asyncio
+    # Standard
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.event_manager import EventManager
     from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
 
@@ -461,6 +483,7 @@ def test_split_read_keeps_backend_open_until_callback():
 
 
 def test_close_discards_unpinned_queued_split_load():
+    # First Party
     from lmcache.inprocess.v1.tier_pipeline import TierLoad
 
     manager = _manager(True, _Backend(0))
@@ -484,8 +507,11 @@ def test_close_discards_unpinned_queued_split_load():
 
 
 def test_close_blocks_while_split_drain_is_queued():
-    import asyncio
+    # Standard
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.tier_pipeline import TierLoad
 
     async def run():
@@ -531,8 +557,11 @@ def test_close_blocks_while_split_drain_is_queued():
 
 
 def test_cancelled_split_aggregate_waits_for_child_reclaim():
-    import asyncio
+    # Standard
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
     from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
 
@@ -602,8 +631,11 @@ def test_cancelled_split_aggregate_waits_for_child_reclaim():
 
 
 def test_split_partial_launch_failure_releases_close_count():
-    import asyncio
+    # Standard
     from types import SimpleNamespace
+    import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.event_manager import EventManager
     from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
 
@@ -661,7 +693,10 @@ def test_split_partial_launch_failure_releases_close_count():
 
 
 def test_engine_close_retries_unconsumed_legacy_prefetch():
+    # Standard
     import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
     from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
 
@@ -704,7 +739,10 @@ def test_engine_close_retries_unconsumed_legacy_prefetch():
 
 
 def test_engine_close_preserves_done_prefetch_while_query_is_active():
+    # Standard
     import asyncio
+
+    # First Party
     from lmcache.inprocess.v1.cache_engine import LMCacheEngine
     from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
 
