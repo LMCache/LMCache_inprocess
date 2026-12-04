@@ -127,7 +127,6 @@ class LMCacheEngine:
             or config.enable_blending
             or config.enable_pd
             or config.enable_p2p
-            or config.local_disk
             or config.remote_url
             or config.storage_plugins
             or config.remote_storage_plugins
@@ -135,7 +134,7 @@ class LMCacheEngine:
         ):
             raise ValueError(
                 "experimental_repeat_retrieval requires asynchronous local CPU "
-                "storage without other backends, layerwise, or blending"
+                "storage with only a local disk backend, without layerwise or blending"
             )
         self._repeat_retrieval_leases = RetrievalLeases() if repeat_retrieval else None
         self.config = config

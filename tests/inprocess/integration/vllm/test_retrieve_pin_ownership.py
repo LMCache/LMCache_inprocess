@@ -3088,7 +3088,6 @@ def test_configured_repeat_retrieval_uses_engine_constructor(cache_case, monkeyp
         ("enable_blending", True),
         ("enable_pd", True),
         ("enable_p2p", True),
-        ("local_disk", "file:///tmp/test"),
         ("remote_url", "redis://localhost"),
         ("storage_plugins", ["plugin"]),
         ("remote_storage_plugins", ["plugin"]),
@@ -3412,3 +3411,111 @@ def test_repeat_retrieval_with_real_disk_prefetch(
         manager.loop.call_soon_threadsafe(manager.loop.stop)
         thread.join(5)
         manager.loop.close()
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("short", [False, True])
+def test_configured_repeat_retrieval_initializes_real_disk_manager(
+    cache_case, monkeypatch, tmp_path, split, short
+):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.split_metadata_lookup = split
+    config.local_disk = str(tmp_path)
+    config.max_local_disk_size = 1.0
+    config.extra_config = {"experimental_repeat_retrieval": True}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    response = SimpleNamespace(send_response_to_scheduler=MagicMock())
+    manager = None
+    closed = False
+    try:
+        engine.post_init(async_lookup_server=response)
+        manager = engine.storage_manager
+        assert manager is not None
+        disk = manager.storage_backends["LocalDiskBackend"]
+        cpu = manager.storage_backends["LocalCPUBackend"]
+        assert isinstance(disk, LocalDiskBackend)
+        assert isinstance(cpu, LocalCPUBackend)
+        shape = torch.Size([2, CHUNK_SIZE, 1, 1])
+        payloads = []
+        for index, key in enumerate(cache_case.keys):
+            payload = bytes([index + 1]) * (shape.numel() * torch.bfloat16.itemsize)
+            payloads.append(payload)
+            with open(disk._key_to_path(key), "wb") as stream:
+                stream.write(payload[:-1] if short and index == 1 else payload)
+            disk.insert_key(
+                key,
+                size=len(payload),
+                shape=shape,
+                dtype=torch.bfloat16,
+                fmt=MemoryFormat.KV_T2D,
+            )
+        allocated, copies = [], []
+        original_allocate = cpu.allocate
+
+        def allocate(*args, **kwargs):
+            obj = original_allocate(*args, **kwargs)
+            if obj is not None:
+                allocated.append(obj)
+            return obj
+
+        def record_copy(objects, *_args, **_kwargs):
+            copies.append([bytes(obj.byte_array) for obj in objects])
+
+        monkeypatch.setattr(cpu, "allocate", allocate)
+        cache_case.connector.batched_to_gpu.side_effect = record_copy
+        epoch = 9 if split else 0
+        engine.async_lookup_and_prefetch(
+            "A", tokens=cache_case.tokens, pin=True, epoch=epoch
+        )
+        for _ in range(500):
+            if engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+                EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert engine.event_manager.get_event_status(EventType.LOADING, "A") == (
+            EventStatus.DONE
+        )
+        expected_chunks = 1 if short else 3
+        expected_tokens = expected_chunks * CHUNK_SIZE
+        for _ in range(2):
+            mask = engine.retrieve(cache_case.tokens, req_id="A", lookup_epoch=epoch)
+            assert mask.tolist() == [True] * expected_tokens + [False] * (
+                len(cache_case.tokens) - expected_tokens
+            )
+        assert copies == [payloads[:expected_chunks]] * 2
+        engine.lookup_unpin("A", epoch=epoch)
+        assert len(allocated) == 3
+        assert [obj.get_ref_count() for obj in allocated] == [0, 0, 0]
+        assert [obj.metadata.pin_count for obj in allocated] == [0, 0, 0]
+        assert [disk.dict[key].pin_count for key in cache_case.keys] == [0, 0, 0]
+        engine.close()
+        closed = True
+        assert not manager.thread.is_alive()
+        if split:
+            assert response.send_response_to_scheduler.call_args_list == [
+                call("A", len(cache_case.tokens), "lookup", epoch),
+                call("A", 0, "reading", epoch),
+                call("A", expected_tokens, "preloaded", epoch),
+            ]
+        else:
+            response.send_response_to_scheduler.assert_called_once_with(
+                "A", expected_tokens, epoch=epoch
+            )
+    finally:
+        if manager is not None and not closed:
+            engine.close()

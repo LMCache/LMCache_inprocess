@@ -21,17 +21,20 @@ This separate candidate adds an experimental request-generation retrieval
 lease, tested with CPU objects. It is disabled by default. To enable it, set
 `extra_config.experimental_repeat_retrieval` to the Boolean `true` with
 asynchronous loading and local CPU storage enabled. This experimental option
-rejects layerwise, blending, PD, P2P, disk, remote, NIXL and plugin storage.
+allows local disk, but rejects layerwise, blending, PD, P2P, remote, NIXL and
+plugin storage.
 The engine creates the lease at initialization and retires it at request cleanup
 or close; the vLLM integration passes the lookup epoch at cleanup. Actual vLLM
 and GPU operation have not been validated, so this is not ready for production.
+Changing backends dynamically after engine initialization is unverified.
 Event claims and cleanup use one lock. A local test runs legacy CPU lookup
 and prefetch on a separate event-loop thread before two reads and cleanup. A
 split-lookup test also exercises automatic queue draining and epoch-tagged
 responses. The storage manager is partially constructed, and capacity, GPU and
-response delivery are mocked. Separate legacy and split tests attach a real local disk backend after engine
-construction and verify bytes across two reads, including missing and truncated
-files; the experimental configuration still rejects disk storage.
+response delivery are mocked. Additional legacy and split tests construct a
+real storage manager and disk backend from configuration, verify two reads
+and short-read cleanup, and close the manager. Their CPU allocator is a
+test allocator; GPU copies and response delivery are mocked.
 The lease-enabled path accounts for duplicate keys and repeated token positions;
 its exception handling assumes failed reference operations have no side effect.
 A controlled two-tier test also covers one key backed by two CPU objects,

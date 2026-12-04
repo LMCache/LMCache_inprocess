@@ -250,3 +250,9 @@ PD receiver 使用 `remove_after_retrieve`，其清理路径与普通读取的�
 在真实文件与实际 LocalDiskBackend 的旧协议及分层测试中，保留第二块 metadata 但删除文件或截短文件，验证两次 retrieve 均只返回第一块、复制字节一致，所有暂存对象引用/内存 pin 和磁盘 metadata pin 最终释放；分层 lookup 的 metadata 命中与 preloaded 的实际长度分别核对。使用配置启用租约后手动接入磁盘，GPU 和响应为替身；如失败则修复并回归，不以此解除磁盘配置限制。运行关联测试、Ruff、编译构建、README 更新和本地提交。
 
 结果：真实文件正常、第二块缺失及短读各在旧协议/分层协议下测试；两次读取均返回并复制同一完整前缀，分层 metadata 和 preloaded 长度分别正确，所有暂存对象引用/内存 pin 与磁盘 metadata pin 归零。关联回归 208 项通过。引擎通过测试手动接入磁盘，响应和 GPU 为替身；真实 vLLM/GPU、多进程及其他故障仍待验证，磁盘配置限制保持不变。
+
+## 实验配置接入本地磁盘计划
+
+旧协议和分层已使用真实文件验证正常、缺失及短读的重复读取。将实验开关的限制从仅 CPU 放宽到本地 CPU 加本地磁盘，继续拒绝远程、PD、P2P、NIXL、插件、逐层及 blending。以真实磁盘配置调用实际引擎构造和 post_init，创建实际 StorageManager、LocalCPUBackend、LocalDiskBackend 和事件循环；仅将 CPU 底层分配器替换为小型 AdHoc CPU 分配器、GPU 复制及响应发送替身。针对旧协议/分层、正常/短读执行真实文件查询、两次读取、按代次清理与实际关闭，核对字节、pin、引用和 worker 线程退出。运行关联回归、Ruff、编译构建、更新 README 并本地提交。真实 vLLM/GPU、其他后端和大规模负载仍未验证，默认保持关闭。
+
+结果：实际实验配置通过引擎 post_init 构造 StorageManager、CPU 和磁盘后端；旧/分层协议的完整和短读四组均以真实文件验证两次字节、按代次清理、pin/引用和 manager 线程退出。关联回归 211 项通过。CPU 分配器、GPU 复制和响应发送为替身；实际 vLLM/GPU、动态增删后端、远程/PD 和规模负载尚未验证，默认关闭。
