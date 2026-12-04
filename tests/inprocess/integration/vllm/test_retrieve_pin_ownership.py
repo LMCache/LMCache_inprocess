@@ -36,6 +36,7 @@ from lmcache.inprocess.v1.event_manager import (
 )
 from lmcache.inprocess.v1.gpu_connector import GPUConnectorInterface
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
+from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
@@ -856,6 +857,62 @@ def test_async_retrieve_twice_consumes_prefetch_only_once(cache_case):
     assert first.tolist() == [True] * len(cache_case.tokens)
     assert second.tolist() == [False] * len(cache_case.tokens)
     cache_case.connector.batched_to_gpu.assert_called_once()
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_repeatable_lease_copies_to_each_target_and_preserves_other_pins(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+
+    first = engine.retrieve(cache_case.tokens, req_id="A", target="first")
+    second = engine.retrieve(cache_case.tokens, req_id="A", target="second")
+    assert first.tolist() == second.tolist() == [True] * len(cache_case.tokens)
+    assert cache_case.connector.batched_to_gpu.call_count == 2
+    assert (
+        cache_case.connector.batched_to_gpu.call_args_list[0].kwargs["target"]
+        == "first"
+    )
+    assert (
+        cache_case.connector.batched_to_gpu.call_args_list[1].kwargs["target"]
+        == "second"
+    )
+    _assert_counts(cache_case.memory_objs, [2, 2, 2], refs=2)
+    assert engine._repeat_retrieval_leases.retire("A", 0)
+    _assert_counts(cache_case.memory_objs, [1, 1, 1])
+    for key in cache_case.keys:
+        assert cache_case.backend.unpin(key)
+    _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+def test_repeatable_lease_respects_new_mask(cache_case):
+    engine = cache_case.engine
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    for key in cache_case.keys:
+        assert cache_case.backend.pin(key)
+    prefetched = asyncio.run(
+        cache_case.backend.batched_get_non_blocking("A", cache_case.keys)
+    )
+    _complete_prefetch(engine, list(zip(cache_case.keys, prefetched, strict=True)))
+    first = engine.retrieve(cache_case.tokens, req_id="A")
+    mask = torch.tensor([False] * CHUNK_SIZE + [True] * (2 * CHUNK_SIZE))
+    second = engine.retrieve(cache_case.tokens, mask=mask, req_id="A")
+    assert first.tolist() == [True] * len(cache_case.tokens)
+    assert second.tolist() == mask.tolist()
+    assert cache_case.connector.batched_to_gpu.call_count == 2
+    assert cache_case.connector.batched_to_gpu.call_args.args[1:3] == (
+        [CHUNK_SIZE, 2 * CHUNK_SIZE],
+        [2 * CHUNK_SIZE, 3 * CHUNK_SIZE],
+    )
+    assert engine._repeat_retrieval_leases.retire("A", 0)
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 

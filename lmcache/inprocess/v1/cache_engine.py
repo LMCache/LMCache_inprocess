@@ -1929,25 +1929,41 @@ class LMCacheEngine:
         # Take the future before reading it. Cleanup of another epoch, or a
         # cleanup that already popped it, must not free these buffers while
         # H2D still uses them. A missing event is an empty hit.
-        future = self.event_manager.pop_event_if_done(
-            EventType.LOADING,
-            kwargs["req_id"],
-            epoch=kwargs.get("lookup_epoch") or None,
-        )
-        if future is None:
-            logger.warning("No completed prefetch for request %s", kwargs["req_id"])
-            return [], 0
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        future = None
+        if leases is None:
+            future = self.event_manager.pop_event_if_done(
+                EventType.LOADING,
+                kwargs["req_id"],
+                epoch=kwargs.get("lookup_epoch") or None,
+            )
+            if future is None:
+                logger.warning("No completed prefetch for request %s", kwargs["req_id"])
+                return [], 0
         # As mentioned in async_lookup_and_prefetch(), the future.result()
         # is key data pair for each chunk in each tier. So extract the key
         # and memory object pairs to memory_obj_map
         try:
-            keyed_memory_objs = future.result()
+            if leases is None:
+                keyed_memory_objs = future.result()
+            else:
+                borrowed = leases.take_or_borrow(
+                    self.event_manager,
+                    kwargs["req_id"],
+                    int(kwargs.get("lookup_epoch") or 0),
+                )
+                if borrowed is None:
+                    return [], 0
+                keyed_memory_objs = [borrowed]
             memory_obj_map: dict[CacheEngineKey, MemoryObj] = {}
             pin_ownership_out = kwargs.get("pin_ownership_out")
             if isinstance(pin_ownership_out, dict):
-                pin_ownership_out.update(
-                    getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
-                )
+                if leases is None:
+                    pin_ownership_out.update(
+                        getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
+                    )
+                else:
+                    pin_ownership_out.update({key: False for key, _ in borrowed})
         except Exception as e:
             logger.error("Error popping event for request %s: %s", kwargs["req_id"], e)
             return [], 0
@@ -1980,7 +1996,11 @@ class LMCacheEngine:
             for tier in keyed_memory_objs:
                 for key, mem_obj in tier:
                     try:
-                        if prefetch_owns_pin(future, key) and mem_obj.is_pinned:
+                        if (
+                            leases is None
+                            and prefetch_owns_pin(future, key)
+                            and mem_obj.is_pinned
+                        ):
                             mem_obj.unpin()
                     except Exception:
                         logger.warning("Failed to release prefetch pin", exc_info=True)
@@ -1999,7 +2019,11 @@ class LMCacheEngine:
         # NOTE: free the memory objects that are not hit.
         for key, mem_obj in memory_obj_map.items():
             if key not in used_keys:
-                if prefetch_owns_pin(future, key) and mem_obj.is_pinned:
+                if (
+                    leases is None
+                    and prefetch_owns_pin(future, key)
+                    and mem_obj.is_pinned
+                ):
                     mem_obj.unpin()
                 mem_obj.ref_count_down()
 

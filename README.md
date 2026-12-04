@@ -18,9 +18,10 @@ the accelerator pipelines install and test against.
 ## Local PR #35 integration status
 
 This separate candidate adds an experimental request-generation retrieval
-lease, tested with CPU objects. It is not connected to the retrieval or
-cleanup paths and does not yet make repeated retrieval work. A prototype
-hands completed events to leases and coordinates cleanup through one lock.
+lease, tested with CPU objects. Tests can explicitly inject the lease into
+the retrieval path; production does not enable it and automatic cleanup is not
+connected. A prototype hands completed events to leases and coordinates
+cleanup through one lock.
 Failed retirement can be retried if a failed release did not change its count.
 Stale publication
 prevention, GPU synchronization and bounded cleanup remain open; see
