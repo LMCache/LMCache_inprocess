@@ -501,25 +501,42 @@ class LocalCPUBackend(AllocatorBackendInterface):
     async def batched_async_contains_with_pin_lease(
         self, lookup_id: str, keys: List[CacheEngineKey]
     ) -> tuple[int, list[CpuLookupPinLease]]:
-        del lookup_id
         leases: list[CpuLookupPinLease] = []
-        with self.cpu_lock:
-            try:
-                for key in keys:
-                    if key not in self.hot_cache:
-                        break
-                    memory_obj = self.hot_cache[key]
-                    memory_obj.pin()
-                    lease = CpuLookupPinLease(self, memory_obj)
-                    self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
-                    leases.append(lease)
-            except BaseException:
-                for lease in reversed(leases):
-                    try:
-                        self._finish_lookup_lease_locked(lease, release_pin=True)
-                    except Exception:
-                        logger.warning("Failed to roll back CPU pin", exc_info=True)
-                raise
+        failed_pins = []
+        try:
+            with self.cpu_lock:
+                try:
+                    for key in keys:
+                        if key not in self.hot_cache:
+                            break
+                        memory_obj = self.hot_cache[key]
+                        memory_obj.pin()
+                        lease = CpuLookupPinLease(self, memory_obj)
+                        self._lookup_pin_leases.setdefault(id(memory_obj), []).append(
+                            lease
+                        )
+                        leases.append(lease)
+                except BaseException:
+                    for lease in reversed(leases):
+                        try:
+                            self._finish_lookup_lease_locked(lease, release_pin=True)
+                        except Exception:
+                            logger.warning("Failed to roll back CPU pin", exc_info=True)
+                            failed_pins.append(lease)
+                    if failed_pins:
+                        self._rollback_release_inflight = (
+                            getattr(self, "_rollback_release_inflight", 0) + 1
+                        )
+                    raise
+        finally:
+            # Queue retries acquire cpu_lock; hand off after releasing it.
+            if failed_pins:
+                self.prefetch_release_queue.add(
+                    ((lookup_id, lease.memory_obj, lease) for lease in failed_pins),
+                    release_references=False,
+                )
+                with self.cpu_lock:
+                    self._rollback_release_inflight -= 1
         return len(leases), leases
 
     async def batched_async_contains(
