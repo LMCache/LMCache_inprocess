@@ -1879,8 +1879,10 @@ class LMCacheEngine:
                 # Broadcast tensor data
                 raw_tensor = memory_obj.raw_tensor
                 assert raw_tensor is not None
+                # worker_id is 0 on every DP rank, and PD/NIXL init can reset the
+                # current device; local_worker_id is where the KV cache lives.
                 tensor_to_broadcast = raw_tensor.to(
-                    f"{torch_device_type}:{self.metadata.worker_id}"
+                    f"{torch_device_type}:{self.metadata.local_worker_id}"
                 )
                 self.broadcast_fn(tensor_to_broadcast, self.metadata.first_rank)
 
@@ -1919,11 +1921,10 @@ class LMCacheEngine:
 
                 # Create tensor and receive data
                 metadata = MemoryObjMetadata.from_dict(metadata_dict)
-                local_rank = self.metadata.worker_id % torch_dev.device_count()
                 raw_tensor = torch.empty(
                     torch.Size([metadata.get_size()]),
                     dtype=torch.uint8,
-                    device=f"{torch_device_type}:{local_rank}",
+                    device=f"{torch_device_type}:{self.metadata.local_worker_id}",
                 )
                 self.broadcast_fn(raw_tensor, self.metadata.first_rank)
 
