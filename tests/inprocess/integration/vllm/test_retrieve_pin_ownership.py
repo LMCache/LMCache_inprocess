@@ -5232,3 +5232,139 @@ def test_layerwise_manager_marks_backend_pin_ownership(
         assert future.lmcache_pin_owner is expected
     finally:
         manager.storage_backends.pop("test")
+
+
+def test_layerwise_cpu_repeats_actual_reads_without_losing_pins(
+    cache_case, monkeypatch
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine.num_layers = 2
+    manager = engine.storage_manager
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    manager.loop = loop
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    thread.start()
+    keys = cache_case.keys[0].split_layers(2)
+    objects = [create_test_memory_obj() for _ in keys]
+    payloads, copied = [], []
+    try:
+        for index, (key, obj) in enumerate(zip(keys, objects, strict=True)):
+            data = bytes([70 + index]) * len(obj.byte_array)
+            obj.byte_array.cast("B")[:] = data
+            payloads.append(data)
+            backend.submit_put_task(key, obj)
+            obj.ref_count_down()  # The cache owns its reference.
+            assert backend.pin(key)  # Independent request owns this pin.
+
+        def consumer(*_args, **_kwargs):
+            layers = []
+            copied.append(layers)
+            for _ in keys:
+                mem_objs = yield
+                layers.append([bytes(obj.byte_array) for obj in mem_objs])
+            yield
+            yield
+
+        cache_case.connector.batched_to_gpu.side_effect = consumer
+        for _ in range(2):
+            steps = list(
+                engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A")
+            )
+            assert steps[-1].tolist() == [True] * CHUNK_SIZE
+            assert [obj.get_ref_count() for obj in objects] == [1, 1]
+            assert [obj.metadata.pin_count for obj in objects] == [1, 1]
+        assert copied == [[[payloads[0]], [payloads[1]]]] * 2
+    finally:
+        for key, obj in zip(keys, objects, strict=True):
+            if obj.is_pinned:
+                backend.unpin(key)
+            backend.remove(key)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        assert not thread.is_alive()
+        loop.close()
+
+
+def test_layerwise_disk_repeats_actual_reads_and_reclaims_buffers(
+    cache_case, monkeypatch, tmp_path
+):
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.use_layerwise = True
+    config.local_disk = str(tmp_path)
+    config.max_local_disk_size = 1.0
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    engine.num_layers = 2
+    engine.post_init(
+        async_lookup_server=SimpleNamespace(send_response_to_scheduler=MagicMock())
+    )
+    manager = engine.storage_manager
+    disk = manager.storage_backends["LocalDiskBackend"]
+    cpu = manager.storage_backends["LocalCPUBackend"]
+    keys = cache_case.keys[0].split_layers(2)
+    shape = torch.Size([2, CHUNK_SIZE, 1, 1])
+    payloads, copied, allocated = [], [], []
+    allocate = cpu.allocate
+
+    def recording_allocate(*args, **kwargs):
+        obj = allocate(*args, **kwargs)
+        if obj is not None:
+            allocated.append(obj)
+        return obj
+
+    monkeypatch.setattr(cpu, "allocate", recording_allocate)
+    try:
+        for index, key in enumerate(keys):
+            data = bytes([80 + index]) * (shape.numel() * torch.bfloat16.itemsize)
+            payloads.append(data)
+            with open(disk._key_to_path(key), "wb") as stream:
+                stream.write(data)
+            disk.insert_key(key, len(data), shape, torch.bfloat16, MemoryFormat.KV_T2D)
+            assert disk.pin(key)  # Independent lookup owner.
+
+        def consumer(*_args, **_kwargs):
+            layers = []
+            copied.append(layers)
+            for _ in keys:
+                mem_objs = yield
+                layers.append([bytes(obj.byte_array) for obj in mem_objs])
+            yield
+            yield
+
+        cache_case.connector.batched_to_gpu.side_effect = consumer
+        for _ in range(2):
+            steps = list(
+                engine.retrieve_layer(cache_case.tokens[:CHUNK_SIZE], req_id="A")
+            )
+            assert steps[-1].tolist() == [True] * CHUNK_SIZE
+            assert [disk.dict[key].pin_count for key in keys] == [1, 1]
+        assert copied == [[[payloads[0]], [payloads[1]]]] * 2
+        assert len(allocated) == 4
+        assert [obj.get_ref_count() for obj in allocated] == [0, 0, 0, 0]
+        assert [obj.metadata.pin_count for obj in allocated] == [0, 0, 0, 0]
+    finally:
+        for key in keys:
+            if key in disk.dict and disk.dict[key].pin_count:
+                disk.unpin(key)
+        engine.close()

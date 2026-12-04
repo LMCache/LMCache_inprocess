@@ -186,6 +186,7 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   lookups return an empty mask without starting a device transfer. Layerwise
   reads retain references through device synchronization and preserve pins
   owned by other requests; abandoned reads hand their results to cleanup.
+  Consecutive direct layerwise reads are tested with local CPU and disk.
   Remote prefetch
   cleanup preserves pins owned by other holders. Redis prefetch returns a
   contiguous prefix and retries release of discarded buffers. A backend
