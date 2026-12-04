@@ -140,6 +140,7 @@ The CPU backend provides an opt-in handoff that keeps a lookup pin lease
 registered after prefetch obtains references. In the test-injected legacy
 lookup path with unique keys, the original lease reaches the event and is used
 for retrieval, cancellation and close; forced removal invalidates it.
+Unclaimed-event cancellation in this path preserves failed releases for retry.
 **Not yet completed:** split lookup and duplicate-key ownership, cleanup
 failure retry in every path, production enablement, real GPU and PD network
 verification. The wheel also

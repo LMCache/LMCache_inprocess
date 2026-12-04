@@ -1708,8 +1708,9 @@ class LMCacheEngine:
         try:
             leases = getattr(self, "_repeat_retrieval_leases", None)
             future = None
+            handled = False
             if leases is not None:
-                future = leases.retire_or_abandon(
+                handled = leases.retire_or_adopt_event(
                     self.event_manager,
                     lookup_id,
                     int(epoch),
@@ -1725,7 +1726,7 @@ class LMCacheEngine:
             # event cleanup instead of leaving those pins held.
             if callable(abort):
                 try:
-                    if abort(lookup_id, epoch) and future is None:
+                    if abort(lookup_id, epoch) and not handled:
                         return
                 except Exception:
                     logger.warning(
@@ -1740,6 +1741,9 @@ class LMCacheEngine:
                 future = self.event_manager.abandon_or_take_done(
                     EventType.LOADING, lookup_id, epoch=int(epoch) or None
                 )
+            if handled:
+                self._drain_after_host_return()
+                return
             if future is None:
                 logger.debug(
                     "No completed event found for lookup_id=%s to clean up.", lookup_id

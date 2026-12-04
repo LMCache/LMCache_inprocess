@@ -1421,6 +1421,34 @@ def test_engine_close_retries_unclaimed_event_release(cache_case, monkeypatch):
     assert other_obj.get_ref_count() == 1 and other_obj.metadata.pin_count == 0
 
 
+def test_cancel_unclaimed_event_retries_failed_pin_release(cache_case, monkeypatch):
+    engine, backend = cache_case.engine, cache_case.backend
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert backend.pin(key)
+    prefetched = asyncio.run(backend.batched_get_non_blocking("A", [key]))
+    _complete_prefetch(engine, [(key, prefetched[0])])
+    original = obj.unpin
+    calls = 0
+
+    def fail_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("injected release failure")
+        original()
+
+    monkeypatch.setattr(obj, "unpin", fail_once)
+    engine.cleanup_memory_objs("A")
+    assert obj.metadata.pin_count == 1 and obj.get_ref_count() == 2
+    assert ("A", 0) in engine._repeat_retrieval_leases._retiring
+    engine.cleanup_memory_objs("A")
+    assert obj.metadata.pin_count == 0 and obj.get_ref_count() == 1
+    assert ("A", 0) not in engine._repeat_retrieval_leases._retiring
+    engine.cleanup_memory_objs("A")
+    assert calls == 2
+
+
 def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
     engine = cache_case.engine
     engine.async_loading = True

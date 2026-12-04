@@ -203,6 +203,32 @@ class RetrievalLeases:
                 EventType.LOADING, req_id, epoch=epoch or None
             )
 
+    def retire_or_adopt_event(
+        self, event_manager, req_id: str, epoch: int, remove=None
+    ):
+        """Retain unclaimed event ownership until all releases succeed."""
+        key = (req_id, epoch)
+        with self._lock:
+            pending = self._pending.get(key)
+            if pending is not None:
+                pending[0] = True
+            if key in self._entries or key in self._retiring:
+                self.retire(req_id, epoch, remove=remove)
+                return True
+            future = event_manager.abandon_or_take_done(
+                EventType.LOADING, req_id, epoch=epoch or None
+            )
+            if future is None:
+                return False
+            tiers = future.result()
+            self._retiring[key] = [
+                [obj, prefetch_pin_owner(future, item_key), True, item_key, False]
+                for tier in tiers
+                for item_key, obj in tier
+            ]
+            self.retire(req_id, epoch)
+            return True
+
     def retire(self, req_id: str, epoch: int, remove=None) -> bool:
         """Retire this generation; retry failed releases on a later call."""
         key = (req_id, epoch)
@@ -235,7 +261,7 @@ class RetrievalLeases:
                         release = getattr(owns_pin, "release", None)
                         if callable(release):
                             release()
-                        else:
+                        elif obj.is_pinned:
                             obj.unpin()
                         item[1] = False
                     except Exception as exc:

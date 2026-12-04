@@ -136,3 +136,5 @@ PD receiver 使用 `remove_after_retrieve`，其清理路径与普通读取的�
 阶段验证：新增两种交接情况通过；关联回归 268 项、CPU smoke 6 项通过，Ruff、compileall、wheel/sdist 构建及 twine 通过。wheel 包边界检查未通过：存在仓库已跟踪的 lmcache/integration/tensorrt_llm/tensorrt_adapter.py，需核对项目打包要求。测试为 CPU 平台和 vLLM 替身，未验证真实 GPU/PD；原取消清理缺口未关闭。
 
 阶段结果：仅显式注入重复读取租约的旧协议，且 CPU 预取键互不重复时，保留原始查找租约并经 future 传给读取、取消和关闭；测试真实 CPU 后端和真实存储预取调度，在强制删除后另一个持有者重新 pin 的三种结束场景通过。关联回归 271 项通过，Ruff、compileall、wheel/sdist 构建和 twine 通过；CPU 模拟设备。重复键仍走旧布尔归属，分层协议未接入，普通取消清理遇到释放异常尚不保证可重试；这些情况和真实 GPU/PD 未完成，生产仍未启用。包边界问题仍待核实。
+
+阶段结果：测试注入租约的取消清理在同一租约锁内领取已完成但未读取的事件，并先记录所有对象的 pin/引用所有权，再逐项释放；某项失败时保留待办供下次取消或关闭重试。真实 CPU 对象注入首次 unpin 失败，验证第二次成功且不重复释放；关联回归 272 项、Ruff、compileall、构建及 twine 通过。此前所述其他清理路径、重复键、分层、生产启用及真实 GPU/PD 仍未完成；释放失败假定异常发生前计数未改变。
