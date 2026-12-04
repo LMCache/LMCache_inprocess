@@ -32,6 +32,8 @@ controlled stand-ins. An earlier pending MultiConnector child delays LMCache
 lookup; full vLLM scheduling and its performance impact remain unverified.
 Requests marked to skip prefix-cache reads do not start a lookup; an existing
 split lookup is retired if that flag changes while the request is pending.
+IPC tests cover retiring pending and ready lookups, including late responses;
+the worker engine is a stand-in that records cleanup calls.
 It is not yet merged into the integration branch or submitted upstream. See
 `docs/pr35-vllm-hook-plan.md` for scope and remaining work.
 

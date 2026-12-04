@@ -44,7 +44,8 @@ class Engine:
         self.server.send_response_to_scheduler(lookup_id, 8, 'lookup', epoch)
         self.server.send_response_to_scheduler(lookup_id, 8, 'preloaded', epoch)
     def cleanup_memory_objs(self, lookup_id, epoch=0):
-        (directory / 'cleanup').write_text(f'{lookup_id}:{epoch}')
+        with (directory / 'cleanup').open('a') as f:
+            f.write(f'{lookup_id}:{epoch}\n')
 
 engine = Engine()
 metadata = SimpleNamespace(
@@ -69,7 +70,8 @@ def wait_for_file(path, process, timeout=30):
 
 
 @pytest.mark.parametrize("hbm_free", [False, True])
-def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free):
+@pytest.mark.parametrize("skip_phase", [None, "pending", "ready"])
+def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free, skip_phase):
     engine_id = "pr35_" + uuid.uuid4().hex[:12]
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
@@ -108,16 +110,28 @@ def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free):
         if not hbm_free:
             assert impl.get_num_new_matched_tokens(req, 0) is None
         epoch = client.tier_admission.generation("request")
+        if skip_phase == "pending":
+            req.skip_reading_prefix_cache = True
+            assert impl.get_num_new_matched_tokens(req, 0) == 0
+            assert impl.get_num_new_matched_tokens(req, 0) == 0
         for expected in ("lookup", "preloaded"):
             assert pull.poll(5000, zmq.POLLIN)
             response = msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
             assert response.kind == expected and response.epoch == epoch
             client._collect_tier_response(response)
-        assert impl.get_num_new_matched_tokens(req, 0) == 8
+        if skip_phase == "pending":
+            assert client.lookup_phase("request") == "absent"
+        else:
+            assert impl.get_num_new_matched_tokens(req, 0) == 8
+            if skip_phase == "ready":
+                req.skip_reading_prefix_cache = True
+                assert impl.get_num_new_matched_tokens(req, 0) == 0
+                assert impl.get_num_new_matched_tokens(req, 0) == 0
         assert (tmp_path / "requests").read_text().splitlines() == [f"request:{epoch}"]
-        client.retire_lookup("request")
+        if skip_phase is None:
+            client.retire_lookup("request")
         wait_for_file(tmp_path / "cleanup", process)
-        assert (tmp_path / "cleanup").read_text() == f"request:{epoch}"
+        assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
     finally:
         if process.stdin and process.poll() is None:
             try:
@@ -138,3 +152,4 @@ def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free):
         pull.close(linger=0)
         context.term()
     assert process.returncode == 0
+    assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
