@@ -8,6 +8,7 @@ from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.event_manager import (
     LOADING_EPOCH_ATTR,
     EventManager,
+    EventStatus,
     EventType,
 )
 from lmcache.inprocess.v1.tier_pipeline import TierLoad
@@ -66,6 +67,44 @@ def test_replacing_prefetch_keeps_one_owner_per_generation(order):
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("new_status", ["ongoing", "done"])
+def test_legacy_stale_cleanup_does_not_release_new_epoch(new_status):
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.pin()  # Independent holder.
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        setattr(future, LOADING_EPOCH_ATTR, 2)
+        manager = _manager(False, object())
+        manager.event_manager = EventManager()
+        manager.async_lookup_server = MagicMock()
+        assert manager._register_prefetch_event("r", future)
+        if new_status == "done":
+            future.set_result([[("key", obj)]])
+            manager.prefetch_all_done_callback(future, "r", [0, 4], [1], epoch=2)
+        engine = LMCacheEngine.__new__(LMCacheEngine)
+        engine.event_manager = manager.event_manager
+        engine.cleanup_memory_objs("r", epoch=1)
+        expected = EventStatus.ONGOING if new_status == "ongoing" else EventStatus.DONE
+        assert (
+            manager.event_manager.get_event_status(EventType.LOADING, "r") == expected
+        )
+        assert obj.get_ref_count() == 2 and obj.metadata.pin_count == 2
+        if new_status == "ongoing":
+            future.set_result([[("key", obj)]])
+            manager.prefetch_all_done_callback(future, "r", [0, 4], [1], epoch=2)
+        engine.cleanup_memory_objs("r", epoch=2)
+        assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
 
 
 @pytest.mark.parametrize("original_status", ["ongoing", "done"])

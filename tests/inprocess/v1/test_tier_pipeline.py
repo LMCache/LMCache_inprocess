@@ -14,10 +14,8 @@ import pytest
 # First Party
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.integration.vllm.tier_scheduler import (
-    detach_tier_schedule_bridge,
-    install_tier_schedule_bridge,
-    offer_waiting_lookups,
-    scheduler_hbm_has_free_block,
+    block_pool_has_free_block,
+    offer_request_lookup,
 )
 from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_ABSENT,
@@ -35,6 +33,17 @@ from lmcache.inprocess.v1.tier_pipeline import (
     forget_preempt,
     metadata_lookup_expired,
 )
+
+
+def offer_waiting_lookups(scheduler, client, prepare, window, preempt_seen):
+    # Simulate vLLM invoking the public hook for each waiting request.
+    for request in list(scheduler.waiting) + list(scheduler.skipped_waiting):
+        offer_request_lookup(request, client, prepare, window, preempt_seen)
+
+
+def scheduler_hbm_has_free_block(scheduler):
+    manager = getattr(scheduler, "kv_cache_manager", None)
+    return block_pool_has_free_block(getattr(manager, "block_pool", None))
 
 
 def _load(num_chunks: int = 1) -> TierLoad:
@@ -670,60 +679,19 @@ def test_failed_prefetch_acks_zero_for_both_protocols():
     assert off.async_lookup_server.epochs == [2]
 
 
-def test_detach_restores_schedule_after_the_last_impl():
-    seen: list[str] = []
-
+def test_request_hook_does_not_patch_scheduler():
     class Scheduler:
-        @staticmethod
-        def schedule(scheduler, *args, **kwargs):
-            del scheduler, args, kwargs
-            seen.append("original")
-            return "ok"
+        def schedule(self):
+            return "original"
 
-    class Impl:
-        def __init__(self, name: str):
-            self.name = name
-            self._parent = object()
-
-        def on_vllm_schedule(self, scheduler):
-            del scheduler
-            seen.append(self.name)
-
-    first, second = Impl("a"), Impl("b")
-    install_tier_schedule_bridge(Scheduler, first)
-    install_tier_schedule_bridge(Scheduler, second)
-    assert Scheduler.schedule._lmcache_tier_bridge is True
-    assert Scheduler.schedule(SimpleNamespace(connector=first._parent)) == "ok"
-    assert seen == ["a", "original"]
-
-    seen.clear()
-    Scheduler.schedule(SimpleNamespace(connector=second._parent))
-    assert seen == ["b", "original"]
-
-    seen.clear()
-    nested = SimpleNamespace(_connectors=[first._parent, second._parent])
-    nested._connectors.append(nested)
-    Scheduler.schedule(SimpleNamespace(connector=nested))
-    assert seen == ["a", "b", "original"]
-
-    seen.clear()
-    Scheduler.schedule(SimpleNamespace(connector=object()))
-    assert seen == ["original"]
-
-    seen.clear()
-    detach_tier_schedule_bridge(Scheduler, first)
-    assert Scheduler.schedule._lmcache_tier_bridge is True
-    Scheduler.schedule(SimpleNamespace(connector=second._parent))
-    assert seen == ["b", "original"]
-
-    original = Scheduler.schedule._lmcache_tier_original
-    detach_tier_schedule_bridge(Scheduler, second)
+    original = Scheduler.schedule
+    client = _Client()
+    offer_request_lookup(
+        _Request("a", [1]), client, lambda r: (r.all_token_ids, None), 2, {}
+    )
     assert Scheduler.schedule is original
-    seen.clear()
-    assert Scheduler.schedule(SimpleNamespace()) == "ok"
-    assert seen == ["original"]
-    detach_tier_schedule_bridge(Scheduler, second)
-    assert Scheduler.schedule is original
+    assert Scheduler().schedule() == "original"
+    assert client.sent == ["a"]
 
 
 @pytest.mark.parametrize("pin", [False, True])

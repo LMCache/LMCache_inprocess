@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: Apache-2.0
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import msgspec
+import pytest
+import torch
+import zmq
+from types import SimpleNamespace
+
+from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupClient,
+)
+from lmcache.inprocess.v1.rpc_utils import get_zmq_rpc_path_lmcache
+from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.metadata import LMCacheMetadata
+from lmcache.inprocess.v1.tier_pipeline import TierAdmission
+from tests.inprocess.integration.vllm.test_pr35_public_schedule_hook import (
+    make_impl,
+    request,
+)
+
+WORKER = r"""
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+import lmcache
+lmcache.__path__.insert(0, os.path.abspath('lmcache'))
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupServer,
+)
+
+engine_id, directory = sys.argv[1:]
+directory = Path(directory)
+class Engine:
+    def async_lookup_and_prefetch(
+        self, lookup_id, hashes, offsets, pin, request_configs, epoch
+    ):
+        with (directory / 'requests').open('a') as f:
+            f.write(f'{lookup_id}:{epoch}\n')
+        self.server.send_response_to_scheduler(lookup_id, 8, 'lookup', epoch)
+        self.server.send_response_to_scheduler(lookup_id, 8, 'preloaded', epoch)
+    def cleanup_memory_objs(self, lookup_id, epoch=0):
+        with (directory / 'cleanup').open('a') as f:
+            f.write(f'{lookup_id}:{epoch}\n')
+
+engine = Engine()
+metadata = SimpleNamespace(
+    kv_connector_extra_config={}, engine_id=engine_id, worker_id=0
+)
+server = LMCacheAsyncLookupServer(engine, metadata)
+engine.server = server
+(directory / 'ready').write_text('ready')
+sys.stdin.read(1)
+server.close()
+"""
+
+
+def wait_for_file(path, process, timeout=30):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if path.exists() and path.stat().st_size > 0:
+            return
+        assert process.poll() is None, "worker exited before producing expected file"
+        time.sleep(0.01)
+    raise AssertionError(f"worker did not produce {path.name}")
+
+
+@pytest.mark.parametrize("hbm_free", [False, True])
+@pytest.mark.parametrize("skip_phase", [None, "pending", "ready"])
+def test_request_hook_uses_real_ipc_across_processes(tmp_path, hbm_free, skip_phase):
+    engine_id = "pr35_" + uuid.uuid4().hex[:12]
+    context = zmq.Context()
+    pull = context.socket(zmq.PULL)
+    push = context.socket(zmq.PUSH)
+    scheduler_path = get_zmq_rpc_path_lmcache(engine_id, "lookup_scheduler", 0, 0)
+    worker_path = get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", 0, 0)
+    pull.bind("ipc://" + scheduler_path)
+    push.connect("ipc://" + worker_path)
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", WORKER, engine_id, str(tmp_path)],
+        cwd=Path.cwd(),
+        env=os.environ.copy(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        wait_for_file(tmp_path / "ready", process)
+        client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+        client.tier_admission = TierAdmission()
+        client._tier_epoch = {}
+        client._tier_parts = {}
+        client.lock = threading.Lock()
+        client.world_size = 1
+        client.push_sockets = [push]
+        client.token_database = type(
+            "Tokens",
+            (),
+            {"process_tokens": lambda self, tokens, make_key: [(0, 4, 123)]},
+        )()
+        impl = make_impl(client)
+        if hbm_free:
+            impl.bind_gpu_block_pool(SimpleNamespace(get_num_free_blocks=lambda: 1))
+        req = request("request")
+        assert impl.get_num_new_matched_tokens(req, 0) is None
+        if not hbm_free:
+            assert impl.get_num_new_matched_tokens(req, 0) is None
+        epoch = client.tier_admission.generation("request")
+        if skip_phase == "pending":
+            req.skip_reading_prefix_cache = True
+            assert impl.get_num_new_matched_tokens(req, 0) == 0
+            assert impl.get_num_new_matched_tokens(req, 0) == 0
+        for expected in ("lookup", "preloaded"):
+            assert pull.poll(5000, zmq.POLLIN)
+            response = msgspec.msgpack.decode(pull.recv(), type=LookupResponseMsg)
+            assert response.kind == expected and response.epoch == epoch
+            client._collect_tier_response(response)
+        if skip_phase == "pending":
+            assert client.lookup_phase("request") == "absent"
+        else:
+            assert impl.get_num_new_matched_tokens(req, 0) == 8
+            if skip_phase == "ready":
+                req.skip_reading_prefix_cache = True
+                assert impl.get_num_new_matched_tokens(req, 0) == 0
+                assert impl.get_num_new_matched_tokens(req, 0) == 0
+        assert (tmp_path / "requests").read_text().splitlines() == [f"request:{epoch}"]
+        if skip_phase is None:
+            client.retire_lookup("request")
+        wait_for_file(tmp_path / "cleanup", process)
+        assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
+    finally:
+        if process.stdin and process.poll() is None:
+            try:
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+            except BrokenPipeError:
+                pass
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        if process.stdin:
+            process.stdin.close()
+        worker_stderr = (
+            process.stderr.read().decode(errors="replace") if process.stderr else ""
+        )
+        if process.stderr:
+            process.stderr.close()
+        push.close(linger=0)
+        pull.close(linger=0)
+        context.term()
+    assert process.returncode == 0, worker_stderr
+    assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
+
+
+def test_real_client_dispatcher_with_worker_process(tmp_path):
+    engine_id = "pr35_actual_" + uuid.uuid4().hex[:12]
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", WORKER, engine_id, str(tmp_path)],
+        cwd=Path.cwd(),
+        env=os.environ.copy(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    client = None
+    try:
+        wait_for_file(tmp_path / "ready", process)
+        config = LMCacheEngineConfig.from_defaults(
+            chunk_size=4, enable_async_loading=True, split_metadata_lookup=True
+        )
+        metadata = LMCacheMetadata(
+            model_name="test_model",
+            world_size=1,
+            local_world_size=1,
+            worker_id=0,
+            local_worker_id=0,
+            kv_dtype=torch.bfloat16,
+            kv_shape=(1, 2, 4, 1, 1),
+            chunk_size=4,
+            engine_id=engine_id,
+        )
+        client = LMCacheAsyncLookupClient(config, metadata)
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        epoch = client.tier_admission.generation("request")
+        end = time.monotonic() + 10
+        while client.lookup_phase("request") != "ready" and time.monotonic() < end:
+            time.sleep(0.01)
+        assert client.lookup_phase("request") == "ready"
+        assert client.preloaded_tokens("request") == 8
+        client.retire_lookup("request")
+        wait_for_file(tmp_path / "cleanup", process)
+        assert (tmp_path / "requests").read_text().splitlines() == [f"request:{epoch}"]
+        assert (tmp_path / "cleanup").read_text().splitlines() == [f"request:{epoch}"]
+        sender = client._push_dispatcher._thread
+        client.close()
+        assert not sender.is_alive() and not client.thread.is_alive()
+    finally:
+        if client is not None and client._push_dispatcher._thread.is_alive():
+            client.close()
+        if process.stdin and process.poll() is None:
+            try:
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+            except BrokenPipeError:
+                pass
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        if process.stdin:
+            process.stdin.close()
+        worker_stderr = (
+            process.stderr.read().decode(errors="replace") if process.stderr else ""
+        )
+        if process.stderr:
+            process.stderr.close()
+    assert process.returncode == 0, worker_stderr
+
+
+LEGACY_WORKER = r"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import lmcache
+lmcache.__path__.insert(0, os.path.abspath('lmcache'))
+from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
+    LMCacheAsyncLookupServer,
+)
+engine_id, directory = sys.argv[1:]
+directory = Path(directory)
+class Engine:
+    def async_lookup_and_prefetch(
+        self, lookup_id, hashes, offsets, pin, request_configs, epoch
+    ):
+        with (directory / 'events').open('a') as f:
+            f.write('query\n')
+        while not (directory / 'release').exists():
+            time.sleep(0.01)
+        self.server.send_response_to_scheduler(lookup_id, 8, epoch=epoch)
+    def cleanup_memory_objs(self, lookup_id, epoch=0):
+        with (directory / 'events').open('a') as f:
+            f.write('cleanup\n')
+engine = Engine()
+metadata = SimpleNamespace(
+    kv_connector_extra_config={}, engine_id=engine_id, worker_id=0
+)
+server = LMCacheAsyncLookupServer(engine, metadata)
+engine.server = server
+(directory / 'ready').write_text('ready')
+sys.stdin.read(1)
+server.close()
+"""
+
+
+def test_legacy_late_response_cleanup_precedes_id_reuse(tmp_path):
+    engine_id = "pr35_legacy_" + uuid.uuid4().hex[:12]
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", LEGACY_WORKER, engine_id, str(tmp_path)],
+        cwd=Path.cwd(),
+        env=os.environ.copy(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    client = None
+    try:
+        wait_for_file(tmp_path / "ready", process)
+        config = LMCacheEngineConfig.from_defaults(
+            chunk_size=4, enable_async_loading=True, split_metadata_lookup=False
+        )
+        metadata = LMCacheMetadata(
+            model_name="test_model",
+            world_size=1,
+            local_world_size=1,
+            worker_id=0,
+            local_worker_id=0,
+            kv_dtype=torch.bfloat16,
+            kv_shape=(1, 2, 4, 1, 1),
+            chunk_size=4,
+            engine_id=engine_id,
+        )
+        client = LMCacheAsyncLookupClient(config, metadata)
+        assert client.lookup_cache("request") == -1
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        wait_for_file(tmp_path / "events", process)
+        assert client.abandon_pending_legacy_lookup("request")
+        client.clear_lookup_status("request")
+        (tmp_path / "release").write_text("ready")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with client.lock:
+                retired = "request" not in client.reqs_status
+            if retired:
+                break
+            time.sleep(0.01)
+        assert retired, "late response did not trigger automatic cleanup"
+        assert client.lookup_cache("request") == -1
+        assert client.submit_lookup([1, 2, 3, 4], "request")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            events = (tmp_path / "events").read_text().splitlines()
+            if len(events) >= 3:
+                break
+            time.sleep(0.01)
+        assert events[:3] == ["query", "cleanup", "query"]
+    finally:
+        if client is not None:
+            client.close()
+        if process.stdin and process.poll() is None:
+            process.stdin.write(b"\n")
+            process.stdin.flush()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        if process.stdin:
+            process.stdin.close()
+        worker_stderr = (
+            process.stderr.read().decode(errors="replace") if process.stderr else ""
+        )
+        if process.stderr:
+            process.stderr.close()
+    assert process.returncode == 0, worker_stderr

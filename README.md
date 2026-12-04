@@ -70,6 +70,36 @@ Install this distribution for that preset. The `lmcache-mp` adapter remains
 owned by LMCache. When upgrading across the extraction, upgrade LMCache first
 and then install or reinstall this distribution so the shim remains installed.
 
+## Experimental parallel disk prefetch failure handling
+
+Parallel reads wait for all submitted tasks before reclaiming buffers after an
+exception. Successful buffers beyond a failed chunk are released, and a
+non-standard worker exception is reported to the caller with its cause.
+If task submission fails partway through, already-submitted reads are awaited
+and undelivered buffers are reclaimed. A local test also covers cancellation
+of a queued read while another read is active. Ambiguous partial side effects
+in reference operations, production shutdown and GPU behavior remain unverified.
+
+## Experimental legacy lookup cleanup
+
+Completed locally: late legacy lookup responses trigger cleanup through the
+same worker socket dispatcher used by queries; request IDs remain reserved
+while cleanup sends are pending or retrying. Worker PUSH sends have a finite
+timeout (default 1000 ms), configurable with the positive integer extra config
+`lookup_zmq_send_timeout_ms`; split lookup send timeouts fall back to a cache
+miss for that request. Legacy lookup also returns a miss and retains the ID
+until the workers that received the partial lookup have replied and their
+cleanup messages have been queued. Lost or duplicate legacy replies can
+prevent or compromise safe ID reuse. CPU tests include a real client
+and a separate local ZeroMQ worker process with a stub storage engine.
+
+Not yet validated: actual vLLM and GPU execution, delivery after disconnect,
+sustained network failure and concurrent shutdown, mixed protocol versions and
+filesystem or multi-host behavior. Enqueueing a cleanup does not prove the
+worker executed it. This remains an experimental local candidate.
+
+The local review checklist is in the [PR #35 review audit](docs/pr35-review-audit.md).
+
 ## Development and validation
 
 ```bash
@@ -95,10 +125,12 @@ Experimental repeated retrieval is disabled by default; to enable it, set
 asynchronous local CPU storage. Local disk is supported experimentally;
 layerwise, blending, PD, P2P, remote, NIXL and plugin storage are rejected.
 
-Not yet verified: real vLLM/GPU and multi-process operation, all backend and
-shutdown races, and crash recovery. The scheduler class-level patch remains, and
-the original PR has not yet been split into reviewable PRs. This candidate is not ready for production
-or submitted as a PR. See the [combination plan](docs/pr35-repeat-disk-integration-plan.md),
+The scheduler integration uses connector hooks instead of a class-level scheduler
+patch. Not yet verified: real vLLM/GPU and multi-process operation, all backend
+and shutdown races, and crash recovery. One IPC test worker exited abnormally
+once; the cause remains unknown despite a subsequent passing run. The original
+PR has not yet been split into reviewable PRs. This candidate is not ready for
+production or submitted as a PR. See the [combination plan](docs/pr35-repeat-disk-integration-plan.md),
 [repeat retrieval plan](docs/pr35-repeat-retrieve-plan.md) and
 [disk plan](docs/pr35-disk-combination-plan.md) for validation and limitations.
 

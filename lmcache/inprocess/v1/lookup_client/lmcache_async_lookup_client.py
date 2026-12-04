@@ -13,6 +13,10 @@ import zmq
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
+from lmcache.inprocess.v1.lookup_client.push_dispatcher import (
+    PushDispatcher,
+    PushSocketProxy,
+)
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
     LookupRequestMsg,
@@ -30,6 +34,10 @@ from lmcache.inprocess.v1.tier_pipeline import TierAdmission
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
+
+
+class LegacyLookupSendTimeout(zmq.Again):
+    """A legacy socket send timed out after partial state was recorded."""
 
 
 # NOTE(Jiayi): Prefetch could load extra redundant cache if multiple
@@ -58,6 +66,15 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         # this helps us support timeout semantics
         self.first_lookup_time: dict[str, float] = {}
         self.config = config
+        send_timeout_ms = (config.extra_config or {}).get(
+            "lookup_zmq_send_timeout_ms", 1000
+        )
+        if (
+            isinstance(send_timeout_ms, bool)
+            or not isinstance(send_timeout_ms, int)
+            or not 0 < send_timeout_ms <= 2**31 - 1
+        ):
+            raise ValueError("lookup_zmq_send_timeout_ms must be a positive integer")
 
         self.ctx = get_zmq_context(use_asyncio=False)
         kv_connector_extra_config = metadata.kv_connector_extra_config or {}
@@ -69,33 +86,16 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             metadata.use_mla, metadata.world_size
         )
 
-        self.push_sockets = []
         if len(self.lookup_server_worker_ids) > 0:
             ranks = self.lookup_server_worker_ids
             self.world_size = len(self.lookup_server_worker_ids)
         else:
-            ranks = [i for i in range(self.world_size)]
+            ranks = list(range(self.world_size))
 
-        for rank in ranks:
-            worker_socket_path = get_zmq_rpc_path_lmcache(
-                engine_id, "lookup_worker", rpc_port, rank
-            )
-            logger.info(
-                "lmcache lookup client connect to rank %s with worker socket path %s",
-                rank,
-                worker_socket_path,
-            )
-
-            push_socket = get_zmq_socket(
-                self.ctx,
-                worker_socket_path,
-                "ipc",
-                zmq.PUSH,  # type: ignore[attr-defined]
-                "connect",
-            )
-
-            self.push_sockets.append(push_socket)
-
+        worker_paths = [
+            get_zmq_rpc_path_lmcache(engine_id, "lookup_worker", rpc_port, rank)
+            for rank in ranks
+        ]
         scheduler_socket_path = get_zmq_rpc_path_lmcache(
             engine_id, "lookup_scheduler", rpc_port, 0
         )
@@ -110,6 +110,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             "lmcache lookup client connect to scheduler with socket path %s",
             scheduler_socket_path,
         )
+        self.pull_socket.setsockopt(zmq.RCVTIMEO, 100)
 
         # First Party
         from lmcache.inprocess.v1.token_database import (
@@ -142,7 +143,30 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         # Track lookup_ids that have been aborted for cleanup
         self.aborted_lookups: set[str] = set()
+        self._legacy_retiring: set[str] = set()
+        self._legacy_partial_ranks: dict[str, tuple[int, ...]] = {}
+        self.tier_admission: Optional[TierAdmission] = None
+        self._tier_parts: dict[tuple[str, str], list[int]] = {}
+        self._tier_epoch: dict[str, int] = {}
+        if bool(getattr(config, "split_metadata_lookup", False)) and bool(
+            getattr(config, "enable_async_loading", False)
+        ):
+            self.tier_admission = TierAdmission()
 
+        def connect_worker(path):
+            socket = get_zmq_socket(self.ctx, path, "ipc", zmq.PUSH, "connect")
+            try:
+                socket.setsockopt(zmq.SNDTIMEO, send_timeout_ms)
+            except Exception:
+                socket.close(linger=0)
+                raise
+            return socket
+
+        self._push_dispatcher = PushDispatcher(worker_paths, connect_worker)
+        self.push_sockets = [
+            PushSocketProxy(self._push_dispatcher, index)
+            for index in range(self.world_size)
+        ]
         self.running = True
 
         self.thread = threading.Thread(
@@ -159,15 +183,6 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 config.extra_config.get("lookup_backoff_time", self.lookup_backoff_time)
             )
 
-        # None keeps the legacy one-response path. Set only when the split is on.
-        self.tier_admission: Optional[TierAdmission] = None
-        self._tier_parts: dict[tuple[str, str], list[int]] = {}
-        self._tier_epoch: dict[str, int] = {}
-        if bool(getattr(config, "split_metadata_lookup", False)) and bool(
-            getattr(config, "enable_async_loading", False)
-        ):
-            self.tier_admission = TierAdmission()
-
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
         """
         -1 means not found;
@@ -178,6 +193,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._cleanup_finished_aborted_lookups()
 
         with self.lock:
+            if (
+                lookup_id in getattr(self, "_legacy_retiring", ())
+                or lookup_id in self.aborted_lookups
+            ):
+                return None
             if (req_status := self.reqs_status.get(lookup_id, -1)) == -1:
                 self.reqs_status[lookup_id] = None
                 self.first_lookup_time[lookup_id] = time.time()
@@ -198,7 +218,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         lookup_id,
                         self.config.lookup_timeout_ms // 1000,
                     )
-                    self.cancel_lookup(lookup_id)
+                    self.aborted_lookups.add(lookup_id)
                     self.first_lookup_time.pop(lookup_id, None)
                     return 0
 
@@ -224,6 +244,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 self._tier_epoch[lookup_id] = epoch
 
         attempted_send = False
+        sent_ranks: list[int] = []
         try:
             hashes: list[int] = []
             offsets = []
@@ -244,7 +265,24 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             for i in range(self.world_size):
                 attempted_send = True
                 self.push_sockets[i].send(msg_buf, copy=False)
-        except Exception:
+                sent_ranks.append(i)
+        except Exception as exc:
+            if (
+                self.tier_admission is None
+                and attempted_send
+                and isinstance(exc, zmq.Again)
+            ):
+                with self.lock:
+                    if not hasattr(self, "_legacy_partial_ranks"):
+                        self._legacy_partial_ranks = {}
+                    self._legacy_partial_ranks[lookup_id] = tuple(sent_ranks)
+                    self.aborted_lookups.add(lookup_id)
+                    self.reqs_status.setdefault(lookup_id, None)
+                    replies = self.res_for_each_worker.get(lookup_id, [])
+                    if len(replies) >= len(sent_ranks):
+                        self.res_for_each_worker.pop(lookup_id, None)
+                        self.reqs_status[lookup_id] = min(replies) if replies else 0
+                raise LegacyLookupSendTimeout() from exc
             if self.tier_admission is not None:
                 with self.lock:
                     if self._tier_epoch.get(lookup_id) == epoch:
@@ -286,9 +324,15 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         lookup_id: str,
         request_configs: Optional[dict] = None,
     ) -> Optional[int]:
-        self.submit_lookup(
-            token_ids, lookup_id=lookup_id, request_configs=request_configs
-        )
+        try:
+            self.submit_lookup(
+                token_ids, lookup_id=lookup_id, request_configs=request_configs
+            )
+        except LegacyLookupSendTimeout:
+            logger.warning(
+                "Legacy lookup send timed out for %s; recomputing", lookup_id
+            )
+            return 0
         time.sleep(self.lookup_backoff_time)
         return None
 
@@ -330,7 +374,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         self.res_for_each_worker[lookup_id].append(res)
                     all_res = self.res_for_each_worker[lookup_id]
 
-                    if len(all_res) == self.world_size:
+                    partial = getattr(self, "_legacy_partial_ranks", {}).get(lookup_id)
+                    expected = len(partial) if partial is not None else self.world_size
+                    if len(all_res) >= expected:
                         self.res_for_each_worker.pop(lookup_id)
 
                         # NOTE: it is possible that the number of hit
@@ -338,7 +384,13 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         # can use the minimum value as the number of
                         # hit tokens.
                         self.reqs_status[lookup_id] = min(all_res)
+                if getattr(self, "_push_dispatcher", None) is not None:
+                    self._cleanup_finished_aborted_lookups(nonblocking=True)
 
+            except zmq.Again:
+                if getattr(self, "_push_dispatcher", None) is not None:
+                    self._cleanup_finished_aborted_lookups(nonblocking=True)
+                continue
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
 
@@ -360,6 +412,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         with self.lock:
+            if lookup_id in getattr(
+                self, "_legacy_retiring", ()
+            ) or lookup_id in getattr(self, "aborted_lookups", ()):
+                return
             self.reqs_status.pop(lookup_id, None)
             self.first_lookup_time.pop(lookup_id, None)
             self._tier_parts = {
@@ -370,6 +426,61 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             if self.tier_admission is not None:
                 self.tier_admission.clear(lookup_id)
             self._tier_epoch.pop(lookup_id, None)
+
+    def abandon_pending_legacy_lookup(self, lookup_id: str) -> bool:
+        """Retain an existing pending lookup until its cleanup can be sent."""
+        if self.tier_admission is not None:
+            return False
+        with self.lock:
+            if (
+                lookup_id not in self.reqs_status
+                or self.reqs_status[lookup_id] is not None
+            ):
+                return False
+            self.aborted_lookups.add(lookup_id)
+            return True
+
+    def drain_completed_legacy_aborts(self) -> None:
+        """Send ready legacy cleanups on the caller's socket thread."""
+        if self.tier_admission is None:
+            self._cleanup_finished_aborted_lookups()
+
+    def retire_completed_legacy_lookup(
+        self, lookup_id: str, *, nonblocking: bool = False
+    ) -> bool:
+        """Retire a completed legacy lookup on the caller's socket thread."""
+        if self.tier_admission is not None:
+            return False
+        with self.lock:
+            if not hasattr(self, "_legacy_retiring"):
+                self._legacy_retiring = set()
+            result = self.reqs_status.get(lookup_id, -1)
+            if result is None or result == -1 or lookup_id in self._legacy_retiring:
+                return False
+            self._legacy_retiring.add(lookup_id)
+            ranks = getattr(self, "_legacy_partial_ranks", {}).get(lookup_id)
+        try:
+            if ranks is not None:
+                self._send_cleanup_message(
+                    lookup_id, flags=zmq.NOBLOCK if nonblocking else 0, ranks=ranks
+                )
+            elif nonblocking:
+                self._send_cleanup_message(lookup_id, flags=zmq.NOBLOCK)
+            else:
+                self._send_cleanup_message(lookup_id)
+        except Exception:
+            logger.warning("Failed to send completed legacy cleanup", exc_info=True)
+            with self.lock:
+                self.aborted_lookups.add(lookup_id)
+                self._legacy_retiring.discard(lookup_id)
+            return False
+        with self.lock:
+            self.reqs_status.pop(lookup_id, None)
+            self.first_lookup_time.pop(lookup_id, None)
+            self.aborted_lookups.discard(lookup_id)
+            self._legacy_retiring.discard(lookup_id)
+            getattr(self, "_legacy_partial_ranks", {}).pop(lookup_id, None)
+        return True
 
     def retire_lookup(self, lookup_id: str) -> None:
         """Drop a lookup so another one can be offered. Does not mark a miss.
@@ -411,32 +522,36 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 }
             self._send_cleanup_message(lookup_id, epoch)
             return
-        self.aborted_lookups.add(lookup_id)
+        with self.lock:
+            self.aborted_lookups.add(lookup_id)
 
-    def _cleanup_finished_aborted_lookups(self) -> None:
+    def _cleanup_finished_aborted_lookups(self, *, nonblocking: bool = False) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""
-        # A lookup whose status is None is still loading.
-        # We wait for it to finish before cleanup.
-        finished_lookups = [
-            lookup_id
-            for lookup_id in self.aborted_lookups
-            if self.reqs_status.get(lookup_id) is not None
-        ]
-        if finished_lookups:
-            self.aborted_lookups.difference_update(finished_lookups)
-
-        # Tell the server to free the reserved memory buffers for each aborted lookup.
+        # Reserve each completed id through the same path as prefix bypass,
+        # so concurrent callers cannot send duplicate cleanups.
+        with self.lock:
+            finished_lookups = [
+                lookup_id
+                for lookup_id in self.aborted_lookups
+                if self.reqs_status.get(lookup_id) is not None
+            ]
         for lookup_id in finished_lookups:
-            self._send_cleanup_message(lookup_id)
-            self.clear_lookup_status(lookup_id)
+            self.retire_completed_legacy_lookup(lookup_id, nonblocking=nonblocking)
 
-    def _send_cleanup_message(self, lookup_id: str, epoch: int = 0) -> None:
+    def _send_cleanup_message(
+        self,
+        lookup_id: str,
+        epoch: int = 0,
+        *,
+        flags: int = 0,
+        ranks: Optional[tuple[int, ...]] = None,
+    ) -> None:
         """Send cleanup message to workers to release memory objects."""
         msg = LookupCleanupMsg(lookup_id=lookup_id, epoch=int(epoch))
         msg_buf = msgspec.msgpack.encode(msg)
 
-        for i in range(self.world_size):
-            self.push_sockets[i].send(msg_buf, copy=False)
+        for i in range(self.world_size) if ranks is None else ranks:
+            self.push_sockets[i].send(msg_buf, flags=flags, copy=False)
         logger.debug("Sent cleanup message for lookup_id=%s", lookup_id)
 
     def supports_producer_reuse(self) -> bool:
@@ -448,8 +563,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         try:
             if self.thread.is_alive():
                 self.thread.join(timeout=1.0)
-            for s in self.push_sockets:
-                s.close(linger=0)  # type: ignore[arg-type]
+            dispatcher = getattr(self, "_push_dispatcher", None)
+            if dispatcher is not None:
+                dispatcher.close()
+            else:
+                for s in self.push_sockets:
+                    s.close(linger=0)  # type: ignore[arg-type]
             self.pull_socket.close(linger=0)  # type: ignore[arg-type]
             self.ctx.term()
         except Exception as e:

@@ -7,7 +7,6 @@ import math
 import os
 import sys
 import time
-import weakref
 
 # Third Party
 from vllm.config import (
@@ -40,10 +39,8 @@ from lmcache.inprocess.integration.vllm.vllm_service_factory import (
 )
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.integration.vllm.tier_scheduler import (
-    detach_tier_schedule_bridge,
-    install_tier_schedule_bridge,
-    offer_waiting_lookups,
-    scheduler_hbm_has_free_block,
+    block_pool_has_free_block,
+    offer_request_lookup,
 )
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.compute.blend import LMCBlenderBuilder
@@ -58,6 +55,9 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
     chunks_for_save_batch,
 )
 from lmcache.inprocess.v1.tier_pipeline import (
+    PHASE_ABSENT,
+    PHASE_PENDING,
+    PHASE_QUEUED,
     admission_cancels_lookup,
     admission_tokens,
     forget_preempt,
@@ -531,9 +531,8 @@ class LMCacheConnectorV1Impl:
         )
         if role == KVConnectorRole.SCHEDULER and self._split_metadata_lookup_enabled():
             self._tier_preempt_seen: dict[str, int] = {}
-            # Unknown scheduler state is treated as no free HBM.
-            self._tier_scheduler_ref = None
-            self._install_tier_schedule_bridge()
+            # Unknown block-pool state is treated as no free HBM.
+            self._tier_block_pool = None
 
     def _apply_extra_config(
         self, config: LMCacheEngineConfig, vllm_config: "VllmConfig"
@@ -1596,7 +1595,6 @@ class LMCacheConnectorV1Impl:
     def shutdown(self):
         """Shutdown the connector by delegating to LMCacheManager."""
         logger.info("Starting LMCacheConnector shutdown...")
-        self._detach_tier_schedule_bridge()
         self._manager.stop_services()
 
     def _validate_split_lookup_client(self) -> None:
@@ -1641,39 +1639,9 @@ class LMCacheConnectorV1Impl:
         client = self.lookup_client
         return client is not None and callable(getattr(client, "lookup_phase", None))
 
-    def _install_tier_schedule_bridge(self) -> None:
-        """Wrap Scheduler.schedule only while the split flag is on."""
-        # Third Party
-        from vllm.v1.core.sched.scheduler import Scheduler
-
-        install_tier_schedule_bridge(Scheduler, self)
-
-    def _detach_tier_schedule_bridge(self) -> None:
-        """Drop this connector. Restore Scheduler.schedule when it is the last."""
-        try:
-            # Third Party
-            from vllm.v1.core.sched.scheduler import Scheduler
-        except ImportError:
-            return
-        detach_tier_schedule_bridge(Scheduler, self)
-
-    def on_vllm_schedule(self, scheduler) -> None:
-        """Start metadata lookup for waiting requests. Do not touch vLLM queues."""
-        if not self._split_metadata_lookup_enabled():
-            return
-        # Re-read the block pool for each admission: an earlier request in
-        # this same pass can consume the free blocks.
-        try:
-            self._tier_scheduler_ref = weakref.ref(scheduler)
-        except TypeError:
-            self._tier_scheduler_ref = None
-        offer_waiting_lookups(
-            scheduler,
-            self.lookup_client,
-            self._prepare_lookup_tokens,
-            self._waiting_lookup_window(scheduler),
-            self._tier_preempt_seen,
-        )
+    def bind_gpu_block_pool(self, block_pool: Any) -> None:
+        """Receive vLLM's block pool through the connector binding hook."""
+        self._tier_block_pool = block_pool
 
     def _waiting_lookup_window(self, scheduler) -> int:
         for owner in (scheduler, getattr(self, "_vllm_config", None)):
@@ -1750,15 +1718,42 @@ class LMCacheConnectorV1Impl:
         if self.lookup_client is None:
             return 0
 
+        if getattr(request, "skip_reading_prefix_cache", False):
+            if (
+                self._split_metadata_lookup_enabled()
+                and self.lookup_client.lookup_phase(req_id) != PHASE_ABSENT
+            ):
+                self.lookup_client.retire_lookup(req_id)
+            elif not self._split_metadata_lookup_enabled():
+                retire_completed = getattr(
+                    self.lookup_client, "retire_completed_legacy_lookup", None
+                )
+                if callable(retire_completed) and not retire_completed(req_id):
+                    abandon = getattr(
+                        self.lookup_client, "abandon_pending_legacy_lookup", None
+                    )
+                    if callable(abandon) and not abandon(req_id):
+                        # The response may have arrived between the two checks.
+                        retire_completed(req_id)
+            return 0
+
         lookup_epoch = 0
         if self._split_metadata_lookup_enabled():
-            # Lookup was offered at the start of this schedule pass. The ACK
-            # has not arrived yet, so the phase is still pending. A body that
-            # is already in host is admitted. With no preloaded request and a
+            offered = offer_request_lookup(
+                request,
+                self.lookup_client,
+                self._prepare_lookup_tokens,
+                self._waiting_lookup_window(None),
+                self._tier_preempt_seen,
+            )
+            # A just-offered lookup gets one scheduler turn to receive an ACK.
+            # A body already in host is admitted. With no preloaded request and a
             # free KV block, pending, queued, and absent are a miss so the GPU
             # recomputes. Otherwise they stay None. A metadata ACK that never
             # arrives still becomes a miss after lookup_timeout_ms.
             phase = self.lookup_client.lookup_phase(req_id)
+            if offered and phase in (PHASE_PENDING, PHASE_QUEUED):
+                return None
             offered_at = self.lookup_client.lookup_offered_at(req_id)
             if metadata_lookup_expired(
                 phase,
@@ -1771,12 +1766,8 @@ class LMCacheConnectorV1Impl:
             admission = getattr(self.lookup_client, "tier_admission", None)
             has_ready = getattr(admission, "has_ready", None)
             any_ready = bool(has_ready()) if callable(has_ready) else False
-            scheduler_ref = getattr(self, "_tier_scheduler_ref", None)
-            scheduler = scheduler_ref() if scheduler_ref is not None else None
-            hbm_free = (
-                scheduler_hbm_has_free_block(scheduler)
-                if scheduler is not None
-                else False
+            hbm_free = block_pool_has_free_block(
+                getattr(self, "_tier_block_pool", None)
             )
             admitted = admission_tokens(
                 phase,
@@ -1786,6 +1777,8 @@ class LMCacheConnectorV1Impl:
             )
             if admission_cancels_lookup(phase, admitted):
                 self.lookup_client.cancel_lookup(req_id)
+            elif admitted == 0 and phase == PHASE_ABSENT:
+                admission.mark_unoffered_miss(req_id)
             if admitted is None:
                 return None
             num_external_hit_tokens = admitted
@@ -2253,6 +2246,10 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        if self.lookup_client is not None:
+            drain = getattr(self.lookup_client, "drain_completed_legacy_aborts", None)
+            if callable(drain):
+                drain()
         for state in (
             getattr(self, "load_specs", None),
             getattr(self, "_requests_priority", None),
