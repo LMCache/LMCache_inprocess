@@ -2,6 +2,7 @@
 # Standard
 from types import SimpleNamespace
 import asyncio
+import threading
 
 # Third Party
 import pytest
@@ -351,3 +352,74 @@ def test_failed_newer_schedule_does_not_revive_older_lookup(monkeypatch):
             await asyncio.gather(old, return_exceptions=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", ["chunk_size", "key_count"])
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("other_epoch", [None, 1, 3])
+def test_invalid_tier_lookup_only_rolls_back_its_registration(
+    invalid, owned, other_epoch
+):
+    manager = _manager(True, _Backend(0))
+    if other_epoch is not None:
+        assert manager.note_tier_lookup_started("req", other_epoch)
+    assert manager.note_tier_lookup_started("req", 2)
+    values = ([], 0) if invalid == "chunk_size" else ([object()], 2)
+    with pytest.raises(ValueError):
+        asyncio.run(
+            manager.async_lookup_and_prefetch(
+                "req",
+                values[0],
+                [0],
+                keys_per_chunk=values[1],
+                epoch=2,
+                tier_pre_registered=owned,
+            )
+        )
+    if not owned:
+        expected = {2} if other_epoch is None else {2, other_epoch}
+        assert manager._tier_active_epochs == {"req": expected}
+    elif other_epoch is None:
+        assert not manager._tier_active_epochs
+        assert not manager._tier_epoch_inflight
+        assert not manager._tier_open
+    else:
+        assert manager._tier_active_epochs == {"req": {other_epoch}}
+        assert manager._tier_epoch_inflight == {"req": max(2, other_epoch)}
+        assert manager._tier_open == ({"req"} if other_epoch > 2 else set())
+
+
+def test_engine_invalid_tier_lookup_cleans_pre_registration(patch_review_method):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    manager = _manager(True, _Backend(0))
+    manager.loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=manager.loop.run_forever)
+    observed = threading.Event()
+    original = manager.rollback_tier_lookup_start
+
+    def rollback(lookup_id, epoch):
+        try:
+            return original(lookup_id, epoch)
+        finally:
+            observed.set()
+
+    patch_review_method(manager, "rollback_tier_lookup_start", rollback)
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.storage_manager = manager
+    engine.token_database = SimpleNamespace(process_tokens=lambda **_kwargs: [])
+    engine.retrieve_locations = None
+    engine.use_layerwise = True
+    engine.num_layers = 0
+    thread.start()
+    try:
+        engine.async_lookup_and_prefetch("req", hashes=[], offsets=[], epoch=2)
+        assert observed.wait(3)
+        assert not manager._tier_active_epochs
+        assert not manager._tier_epoch_inflight
+        assert not manager._tier_open
+    finally:
+        manager.loop.call_soon_threadsafe(manager.loop.stop)
+        thread.join(3)
+        manager.loop.close()

@@ -1594,6 +1594,8 @@ class LMCacheEngine:
             started = getattr(self.storage_manager, "note_tier_lookup_started", None)
             if callable(started):
                 tier_registered = started(lookup_id, int(epoch)) is True
+            if tier_registered:
+                extra["tier_pre_registered"] = True
             coro = self.storage_manager.async_lookup_and_prefetch(
                 lookup_id,
                 keys,

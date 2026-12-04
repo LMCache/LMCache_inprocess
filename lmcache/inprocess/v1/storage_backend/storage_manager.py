@@ -1026,6 +1026,7 @@ class StorageManager:
         retain_cpu_pin_leases: bool = False,
         split_lookup=None,
         legacy_reservation=None,
+        tier_pre_registered: bool = False,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -1072,13 +1073,18 @@ class StorageManager:
         # units, while raw key indexing into `keys` is in *key* units.
         # When keys_per_chunk == 1 these are identical; when layerwise is
         # on, each chunk corresponds to num_layers keys.
-        if keys_per_chunk < 1:
-            raise ValueError(f"keys_per_chunk must be >= 1, got {keys_per_chunk}")
-        if len(keys) % keys_per_chunk != 0:
-            raise ValueError(
-                f"len(keys)={len(keys)} is not a multiple of "
-                f"keys_per_chunk={keys_per_chunk}"
-            )
+        try:
+            if keys_per_chunk < 1:
+                raise ValueError(f"keys_per_chunk must be >= 1, got {keys_per_chunk}")
+            if len(keys) % keys_per_chunk != 0:
+                raise ValueError(
+                    f"len(keys)={len(keys)} is not a multiple of "
+                    f"keys_per_chunk={keys_per_chunk}"
+                )
+        except BaseException:
+            if tier_pre_registered:
+                self.rollback_tier_lookup_start(lookup_id, int(epoch))
+            raise
         num_total_chunks = len(keys) // keys_per_chunk
         num_total_hit_chunks = 0
         # cum_chunk_lengths_total: A copy of the original cumulative chunk lengths
