@@ -50,6 +50,7 @@ from lmcache.inprocess.v1.storage_backend.abstract_backend import (
 )
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskBackend
+from lmcache.inprocess.v1.storage_backend.p2p_backend import P2PBackend
 from lmcache.inprocess.v1.tier_pipeline import (
     TierLoad,
     TierRead,
@@ -1026,7 +1027,9 @@ class StorageManager:
             ):
                 lookup_lease = None
                 try:
-                    if pin and isinstance(backend, (LocalCPUBackend, LocalDiskBackend)):
+                    if isinstance(backend, P2PBackend) or (
+                        pin and isinstance(backend, (LocalCPUBackend, LocalDiskBackend))
+                    ):
                         (
                             num_hit_keys_raw,
                             lookup_lease,
@@ -1064,6 +1067,8 @@ class StorageManager:
                             backend.unpin(k)
 
                 if num_hit_chunks == 0:
+                    if lookup_lease is not None:
+                        backend.release_lookup_pin_lease(lookup_lease)
                     continue
 
                 num_total_hit_chunks += num_hit_chunks
@@ -1140,25 +1145,29 @@ class StorageManager:
                     if split_lookup is not None and split_lookup[0].lookup_cancelled(
                         split_lookup[1]
                     ):
-                        if pin:
-                            self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                        self._unpin_deferred(
+                            deferred_tiers, lookup_pin_leases, release_pins=pin
+                        )
                         deferred_owned = False
                         return
                     if self._tier_epoch_inflight.get(lookup_id) != epoch:
-                        if pin:
-                            self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                        self._unpin_deferred(
+                            deferred_tiers, lookup_pin_leases, release_pins=pin
+                        )
                         deferred_owned = False
                         self._consume_cancelled_epoch(lookup_id, epoch)
                         self._consume_tier_abort(lookup_id, epoch)
                         return
                     if self._consume_cancelled_epoch(lookup_id, epoch):
-                        if pin:
-                            self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                        self._unpin_deferred(
+                            deferred_tiers, lookup_pin_leases, release_pins=pin
+                        )
                         deferred_owned = False
                         return
                     if self._abort_matches(lookup_id, epoch):
-                        if pin:
-                            self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                        self._unpin_deferred(
+                            deferred_tiers, lookup_pin_leases, release_pins=pin
+                        )
                         deferred_owned = False
                         self._consume_tier_abort(lookup_id, epoch)
                         return
@@ -1191,8 +1200,9 @@ class StorageManager:
                     if replaced is not None:
                         self._unpin_tier_load(replaced)
                     if not accepted:
-                        if pin:
-                            self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                        self._unpin_deferred(
+                            deferred_tiers, lookup_pin_leases, release_pins=pin
+                        )
                         deferred_owned = False
                         self._send_tier_ack(lookup_id, 0, "lookup", epoch)
                         return
@@ -1258,8 +1268,10 @@ class StorageManager:
             all_done.add_done_callback(complete_prefetch)
         except BaseException:
             if split:
-                if pin and deferred_owned:
-                    self._unpin_deferred(deferred_tiers, lookup_pin_leases)
+                if deferred_owned:
+                    self._unpin_deferred(
+                        deferred_tiers, lookup_pin_leases, release_pins=pin
+                    )
                 with self._tier_state_lock:
                     self._consume_cancelled_epoch(lookup_id, epoch)
                     self._consume_tier_abort(lookup_id, epoch)
@@ -1785,11 +1797,15 @@ class StorageManager:
             aborted.discard(lookup_id)
         return True
 
-    def _unpin_deferred(self, tiers: list[TierRead], lookup_pin_leases=None) -> None:
+    def _unpin_deferred(
+        self, tiers: list[TierRead], lookup_pin_leases=None, *, release_pins=True
+    ) -> None:
         for tier in tiers:
             leases = (lookup_pin_leases or {}).get(tier.backend)
             if leases is not None:
                 tier.backend.release_lookup_pin_lease(leases)
+                continue
+            if not release_pins:
                 continue
             unpin = getattr(tier.backend, "unpin", None)
             if not callable(unpin):
@@ -1803,9 +1819,9 @@ class StorageManager:
                     )
 
     def _unpin_tier_load(self, load: TierLoad) -> None:
-        if not load.owns_lookup_pins:
-            return
-        self._unpin_deferred(load.tiers, load.lookup_pin_leases)
+        self._unpin_deferred(
+            load.tiers, load.lookup_pin_leases, release_pins=load.owns_lookup_pins
+        )
 
     def _release_prefetch_result(
         self, res: Any, future: Optional[asyncio.Future] = None

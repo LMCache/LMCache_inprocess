@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
 import asyncio
 import enum
+import threading
 
 # Third Party
 import msgspec
@@ -131,6 +132,13 @@ P2PMsg = Union[
 ]
 
 
+@dataclass(eq=False)
+class P2PLookupLease:
+    lookup_id: str
+    mapping: tuple[str, str]
+    active: bool = True
+
+
 @dataclass
 class PeerInfo:
     """Peer information"""
@@ -212,6 +220,7 @@ class P2PBackend(StorageBackendInterface):
         # A lookup_id -> (peer_init_url, location)
         # TODO(chunxiaozheng): location is not used for now
         self.lookup_id_to_peer_mapping: dict[str, tuple[str, str]] = {}
+        self._lookup_mapping_lock = threading.Lock()
 
         # TODO(Jiayi): support gpu and local storage p2p as well.
         self.local_cpu_backend = local_cpu_backend
@@ -327,10 +336,11 @@ class P2PBackend(StorageBackendInterface):
         if num_hit_chunks > 0:
             try:
                 await self._ensure_peer_connection(target_peer_init_url)
-                self.lookup_id_to_peer_mapping[lookup_id] = (
-                    target_peer_init_url,
-                    location,
-                )
+                with self._lookup_mapping_lock:
+                    self.lookup_id_to_peer_mapping[lookup_id] = (
+                        target_peer_init_url,
+                        location,
+                    )
             except Exception as e:
                 logger.error(
                     "Failed to ensure peer connection for lookup_id %s: %s",
@@ -553,15 +563,45 @@ class P2PBackend(StorageBackendInterface):
             peer_lookup_url,
         )
 
+    async def batched_async_contains_with_pin_lease(
+        self, lookup_id: str, keys: list[CacheEngineKey]
+    ) -> tuple[int, list[P2PLookupLease]]:
+        """Return a lease for the exact peer mapping created by this lookup."""
+        count = await self.batched_async_contains(lookup_id, keys, pin=False)
+        if count <= 0:
+            return count, []
+        with self._lookup_mapping_lock:
+            mapping = self.lookup_id_to_peer_mapping.pop(lookup_id, None)
+            if mapping is None:
+                raise RuntimeError("P2P lookup mapping disappeared")
+            return count, [P2PLookupLease(lookup_id, mapping)]
+
+    def release_lookup_pin_lease(self, leases: list[P2PLookupLease]) -> None:
+        """Invalidate only the mappings carried by these leases."""
+        with self._lookup_mapping_lock:
+            for lease in leases:
+                lease.active = False
+
     async def batched_get_non_blocking(
         self,
         lookup_id: str,
         keys: list[CacheEngineKey],
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
-        target_peer_init_url, _ = self.lookup_id_to_peer_mapping.pop(lookup_id)
-
         assert isinstance(transfer_spec, dict)
+        leases = transfer_spec.get("lookup_pin_lease")
+        with self._lookup_mapping_lock:
+            if leases is not None:
+                if len(leases) != 1 or not leases[0].active:
+                    raise RuntimeError("P2P lookup lease is not active")
+                lease = leases[0]
+                if lease.lookup_id != lookup_id:
+                    raise RuntimeError("P2P lookup ID does not match lease")
+                target_peer_init_url, _ = lease.mapping
+                lease.active = False
+            else:
+                target_peer_init_url, _ = self.lookup_id_to_peer_mapping.pop(lookup_id)
+
         cum_chunk_lengths = transfer_spec.get("cum_chunk_lengths", None)
         assert cum_chunk_lengths is not None, "cum_chunk_lengths must be provided"
         assert isinstance(cum_chunk_lengths, list), "cum_chunk_lengths must be a list"

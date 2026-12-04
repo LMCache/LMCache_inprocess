@@ -3699,6 +3699,7 @@ def test_p2p_real_get_objects_are_repeatable_under_controlled_peer(cache_case, h
     ]
     backend = P2PBackend.__new__(P2PBackend)
     backend.lookup_id_to_peer_mapping = {"A": ("peer", "location")}
+    backend._lookup_mapping_lock = threading.Lock()
     backend.config = SimpleNamespace(save_unfull_chunk=False)
     backend.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
     backend.dtypes = [torch.bfloat16]
@@ -3768,6 +3769,7 @@ def test_p2p_get_failure_reclaims_allocated_objects(cache_case, failure):
     objects = [create_test_memory_obj() for _ in range(2)]
     backend = P2PBackend.__new__(P2PBackend)
     backend.lookup_id_to_peer_mapping = {"A": ("peer", "location")}
+    backend._lookup_mapping_lock = threading.Lock()
     backend.config = SimpleNamespace(save_unfull_chunk=False)
     backend.full_size_shapes = [torch.Size([2, CHUNK_SIZE, 1, 1])]
     backend.dtypes = [torch.bfloat16]
@@ -3854,6 +3856,7 @@ def test_repeat_p2p_through_engine_and_storage_manager(
     ]
     peer = P2PBackend.__new__(P2PBackend)
     peer.lookup_id_to_peer_mapping = {}
+    peer._lookup_mapping_lock = threading.Lock()
     peer.lmcache_instance_id = "local"
     peer.tp_rank = 0
     peer.config = SimpleNamespace(save_unfull_chunk=False)
