@@ -121,10 +121,11 @@ and tests compatibility against a pinned LMCache revision and current LMCache
 Completed locally: split lookup, prefetch ownership, disk write and prefetch
 changes have been combined and tested with CPU objects and local files.
 Repeated retrieval is enabled by default for asynchronous local CPU storage
-with optional local disk. Set `extra_config.experimental_repeat_retrieval` to
-Boolean `false` to retain single-use behavior. Layerwise, blending, PD, P2P,
-remote, NIXL and plugin storage do not auto-enable repeated retrieval; explicitly
-enabling it in those configurations is rejected. Those configurations still
+with optional local disk or P2P. Set
+`extra_config.experimental_repeat_retrieval` to Boolean `false` to retain
+single-use behavior. Layerwise, blending, PD, remote, GDS, Maru, NIXL and plugin
+storage do not auto-enable repeated retrieval; explicitly enabling it in those
+configurations is rejected. Those configurations still
 need repeated-retrieval support and verification. Controlled P2P get tests
 cover engine/storage-manager handoff, repeat reads and cleanup during a
 controlled transfer, without real network or DMA.
@@ -181,7 +182,7 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   mechanism, including preparation failures and cancelled reads. A backend
   that fails to close remains registered for retry instead of being replaced.
 - Remaining: real GPU/vLLM, S3, RDMA and multi-host validation; repeat
-  retrieval for configurations listed above; and further verification of
+  retrieval for unsupported configurations listed above; and further verification of
   shutdown races, process failures and ambiguous release side effects. Legacy
   lookup has no generation protection for late replies after ID reuse. An
   earlier local IPC worker exited abnormally once and its cause is unknown.

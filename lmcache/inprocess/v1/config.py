@@ -688,7 +688,7 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
 
 
 def validate_repeat_retrieval_config(config) -> bool:
-    """Select repeated retrieval for supported local async configurations."""
+    """Select repeated retrieval for supported async storage configurations."""
     extra = getattr(config, "extra_config", None) or {}
     requested = extra.get("experimental_repeat_retrieval")
     if "experimental_repeat_retrieval" in extra and not isinstance(requested, bool):
@@ -699,8 +699,9 @@ def validate_repeat_retrieval_config(config) -> bool:
         and not getattr(config, "use_layerwise", False)
         and not getattr(config, "enable_blending", False)
         and not getattr(config, "enable_pd", False)
-        and not getattr(config, "enable_p2p", False)
-        and not getattr(config, "remote_url", None)
+        and getattr(config, "gds_path", None) is None
+        and getattr(config, "maru_path", None) is None
+        and getattr(config, "remote_url", None) is None
         and not getattr(config, "storage_plugins", None)
         and not getattr(config, "remote_storage_plugins", None)
         and not extra.get("enable_nixl_storage", False)
@@ -708,7 +709,7 @@ def validate_repeat_retrieval_config(config) -> bool:
     if requested is True and not supported:
         raise ValueError(
             "experimental_repeat_retrieval requires asynchronous local CPU "
-            "storage with only a local disk backend, without layerwise or blending"
+            "storage with optional local disk or P2P, without layerwise or blending"
         )
     if requested is False:
         return False

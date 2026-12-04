@@ -4,7 +4,7 @@
 
 本表用于定位证据，不代表对应问题已全部解决。2026-12-05 核对时，PR #35 已更新至 `6f94b21`、仍开放、GitHub 显示无合并冲突但需要审查批准，尚无 CI 检查结果。用户决定暂不拆分大 PR。测试主要在本机 WSL CPU、替身后端或受控 IPC 上运行；真实 vLLM/GPU、RDMA 和完整部署尚未验证。GitHub 原 AI 评审后来显示已撤回；本表仍依据用户提供的邮件核对问题。
 
-“候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的本地异步 CPU/磁盘重复读取已在本地默认启用；其他后端和逐层模式尚未实现或验证。编号 6 的 chunk statistics 与命中率限制包装已本地支持；bypass 和外部客户端组合仍被拒绝。所有条目都需要按当前最终 diff 和适用场景重新核验。
+“候选记录”指 [整合计划](pr35-original-integration-plan.md) 的对应章节，含历史阶段性结果及限制；调度候选另见 [vLLM hook 计划](pr35-vllm-hook-plan.md)。编号 17 的本地异步 CPU/磁盘和 P2P 重复读取已默认启用；P2P 使用替身验证，其他后端和逐层模式尚未实现或验证。编号 6 的 chunk statistics 与命中率限制包装已本地支持；bypass 和外部客户端组合仍被拒绝。所有条目都需要按当前最终 diff 和适用场景重新核验。
 
 | 序号 | 邮件级别 | 原评审主题 | 线索与下一步 |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理及调度端代次、部分响应指标已实现；仍需核查异常及长期运行边界，见 [计划](pr35-scheduler-metrics-plan.md) |
 | 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
-| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，P2P 的引擎、管理器及后端调用链已通过本机受控测试，但默认配置、真实网络和其他后端仍未完成 |
+| 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询及重复读取验证计划；本地异步默认启用见 [计划](pr35-default-repeat-plan.md)，P2P 异步配置默认启用重复读取，并通过本机引擎、管理器及后端受控测试；真实网络和其他后端仍未完成 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | 保存中途分配失败回滚与事件计划 |
 | 19 | minor | Other in-flight containers need the same safeguard | 已过滤旧协议未知/完成后的迟到响应，并跟踪部分发送；同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，仍需核对其他容器 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。相关异常与资源回归 73 项通过；不能据此声称全部代码中的异常都已逐处核查 |
@@ -58,7 +58,7 @@
 - 相对已合入的上游 `5ce4eeb`，当前变更涉及 124 个文件；用户决定暂不拆分，维护者尚未批准。
 - CI 固定版本的 Ruff、isort、codespell、Buildkite 静态检查和 wheel 内容检查在本地通过；安装后冒烟测试 6 项、指定 CPU 测试 137 项通过，但 GitHub 当前未报告检查结果，不能称为远端 CI 通过。
 - 旧协议同 ID 重用时无法辨别极迟响应；取消记录超过 TTL/容量后无法保证拦截；持续释放失败可能积压。后台关闭的极端交错仍需检查。
-- P2P/远程等后端及逐层/blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
+- P2P 的真实传输尚未验证；远程等后端及逐层/blending 的重复读取未完整支持或验证；真实 GPU/vLLM、RDMA、EC 和外部服务尚未验证。
 - 编号 1–44 均需在最终差异上逐条核实，现有测试和链接不代表全部问题已经解决。没有代用户发送新的维护者回复。
 
 

@@ -3092,8 +3092,12 @@ def test_configured_repeat_retrieval_uses_engine_constructor(cache_case, monkeyp
         ("use_layerwise", True),
         ("enable_blending", True),
         ("enable_pd", True),
-        ("enable_p2p", True),
+        ("gds_path", "/tmp/gds"),
+        ("gds_path", ""),
+        ("maru_path", "/tmp/maru"),
+        ("maru_path", ""),
         ("remote_url", "redis://localhost"),
+        ("remote_url", ""),
         ("storage_plugins", ["plugin"]),
         ("remote_storage_plugins", ["plugin"]),
     ],
@@ -3667,8 +3671,12 @@ def test_local_async_repeat_default_and_explicit_opt_out(cache_case, selection):
         ("use_layerwise", True),
         ("enable_blending", True),
         ("enable_pd", True),
-        ("enable_p2p", True),
+        ("gds_path", "/tmp/gds"),
+        ("gds_path", ""),
+        ("maru_path", "/tmp/maru"),
+        ("maru_path", ""),
         ("remote_url", "redis://localhost"),
+        ("remote_url", ""),
     ],
 )
 def test_unvalidated_backends_do_not_auto_enable_repeat(cache_case, field, value):
@@ -4497,3 +4505,161 @@ def test_p2p_repeat_through_engine_and_storage_manager(
     finally:
         manager.storage_backends.pop("P2PBackend", None)
         engine.close()
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("hits", [1, 2])
+def test_p2p_configuration_initializes_repeat_retrieval(
+    cache_case, monkeypatch, split, hits
+):
+    # Third Party
+    import msgspec
+
+    # First Party
+    from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
+    from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator import (
+        PagedCpuGpuMemoryAllocator,
+    )
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        BatchedLookupAndGetRetMsg,
+    )
+    import lmcache.inprocess.v1.storage_backend.p2p_backend as p2p_module
+
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.enable_p2p = True
+    config.split_metadata_lookup = split
+    config.extra_config = {}
+    config.p2p_host = "127.0.0.1"
+    config.p2p_init_ports = [10101]
+    config.p2p_lookup_ports = [10102]
+    objects = [
+        create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+        for _ in range(2)
+    ]
+    allocator = MagicMock(spec=PagedCpuGpuMemoryAllocator)
+    allocator.cpu_allocator = SimpleNamespace(
+        shapes=[torch.Size([2, CHUNK_SIZE, 1, 1])],
+        dtypes=[torch.bfloat16],
+        buffer_ptr=0,
+        buffer_size=1024,
+        align_bytes=64,
+    )
+    allocator.allocate.side_effect = objects
+    monkeypatch.setattr(
+        LocalCPUBackend, "initialize_allocator", lambda *_args: allocator
+    )
+    channel = MagicMock()
+    channel.get_local_mem_indices.side_effect = lambda values: list(range(len(values)))
+    monkeypatch.setattr(
+        p2p_module, "CreateTransferChannel", MagicMock(return_value=channel)
+    )
+
+    async def no_handler(_self):
+        return None
+
+    async def connect(_self, _url, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        p2p_module.P2PBackend, "_run_peer_request_handler_with_recovery", no_handler
+    )
+    monkeypatch.setattr(p2p_module.P2PBackend, "_ensure_peer_connection", connect)
+    worker = MagicMock()
+    worker.__bool__.return_value = False
+
+    async def controller(_message):
+        return BatchedP2PLookupRetMsg(layout_info=[("remote", "cpu", 2, "peer")])
+
+    worker.async_put_and_wait_msg = controller
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    engine.lmcache_worker = worker
+    response = SimpleNamespace(send_response_to_scheduler=MagicMock())
+    manager = None
+    try:
+        engine.post_init(async_lookup_server=response)
+        manager = engine.storage_manager
+        peer = manager.storage_backends["P2PBackend"]
+        assert isinstance(peer, p2p_module.P2PBackend)
+        assert engine._repeat_retrieval_leases is not None
+
+        class Socket:
+            async def send(self, _message):
+                pass
+
+            async def recv(self):
+                return msgspec.msgpack.encode(
+                    BatchedLookupAndGetRetMsg(num_hit_chunks=hits)
+                )
+
+            def close(self, **_kwargs):
+                pass
+
+        peer.target_peer_info_mapping["peer"] = SimpleNamespace(
+            lookup_lock=asyncio.Lock(), lookup_socket=Socket()
+        )
+        epoch = 9 if split else 0
+        engine.async_lookup_and_prefetch(
+            "A",
+            tokens=cache_case.tokens[: 2 * CHUNK_SIZE],
+            search_range=["P2PBackend"],
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        masks = [
+            engine.retrieve(
+                cache_case.tokens[: 2 * CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+            )
+            for _ in range(2)
+        ]
+        assert (
+            masks[0].tolist()
+            == masks[1].tolist()
+            == [True] * (hits * CHUNK_SIZE) + [False] * ((2 - hits) * CHUNK_SIZE)
+        )
+        engine.lookup_unpin("A", epoch=epoch)
+        assert [obj.get_ref_count() for obj in objects] == [0, 0]
+        assert [obj.metadata.pin_count for obj in objects] == [0, 0]
+    finally:
+        if manager is not None:
+            engine.close()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("selection", ["default", "explicit_true", "explicit_false"])
+def test_p2p_repeat_configuration_and_opt_out(cache_case, selection):
+    # First Party
+    from lmcache.inprocess.v1.config import validate_repeat_retrieval_config
+
+    config = copy.copy(cache_case.engine.config)
+    config.enable_async_loading = True
+    config.enable_p2p = True
+    config.extra_config = (
+        {}
+        if selection == "default"
+        else {"experimental_repeat_retrieval": selection == "explicit_true"}
+    )
+    assert validate_repeat_retrieval_config(config) is (selection != "explicit_false")
