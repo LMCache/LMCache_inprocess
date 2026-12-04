@@ -180,6 +180,15 @@ class TierWorkerQueue:
                 for status, job in self._entries.values()
             )
 
+    def waiting_jobs(self) -> list[tuple[str, TierLoad]]:
+        """Snapshot queued jobs without claiming or removing them."""
+        with self._lock:
+            return [
+                (key, job)
+                for key, (status, job) in self._entries.items()
+                if status == STATUS_INIT and job is not None
+            ]
+
     def smallest_waiting_chunks(self) -> Optional[int]:
         """Smallest queued prefix, in chunks. None when nothing is waiting."""
         with self._lock:

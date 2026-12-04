@@ -41,7 +41,7 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBacke
 from lmcache.inprocess.v1.storage_backend.pd_backend import PDBackend
 from lmcache.inprocess.v1.storage_backend.pd_backend_async import PDBackendAsync
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
-from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
+from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead, TierWorkerQueue
 from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
 from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
@@ -1559,6 +1559,61 @@ def test_injected_lease_cancel_before_retrieve_releases_event(cache_case):
         cache_case.tokens
     )
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_close_releases_waiting_cpu_tier_with_retry(
+    cache_case, monkeypatch, fail_first
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=True, enable_async_loading=True
+    )
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager.close = MagicMock()
+    monkeypatch.setattr(engine, "_drain_after_host_return", lambda: None)
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    count, pins = asyncio.run(backend.batched_async_contains_with_pin_lease("A", [key]))
+    assert count == 1
+    tier = TierRead(
+        backend=backend, keys=[key], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    load = TierLoad(
+        num_chunks=1,
+        tiers=[tier],
+        cum_chunk_lengths_total=[0, CHUNK_SIZE],
+        tier_expected_chunks=[1],
+        keys_per_chunk=1,
+        epoch=1,
+        lookup_pin_leases={backend: pins},
+        retain_cpu_pin_leases=True,
+    )
+    assert manager.tier_queue.note_lookup("A", CHUNK_SIZE, load)[0]
+    original = obj.unpin
+    calls = 0
+
+    def unpin():
+        nonlocal calls
+        calls += 1
+        if fail_first and calls == 1:
+            raise RuntimeError("injected queued unpin failure")
+        original()
+
+    monkeypatch.setattr(obj, "unpin", unpin)
+    if fail_first:
+        with pytest.raises(RuntimeError, match="queued tier pins"):
+            engine.close()
+        manager.close.assert_not_called()
+        assert manager.tier_queue.has_waiting()
+        assert pins[0].active and obj.metadata.pin_count == 1
+    engine.close()
+    manager.close.assert_called_once()
+    assert not manager.tier_queue.has_waiting()
+    assert not pins[0].active and obj.metadata.pin_count == 0
+    assert calls == 1 + int(fail_first)
 
 
 def test_close_waits_for_split_metadata_lookup_before_queue(cache_case, monkeypatch):

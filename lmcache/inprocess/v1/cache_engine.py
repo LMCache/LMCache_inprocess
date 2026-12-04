@@ -1998,6 +1998,17 @@ class LMCacheEngine:
                 raise RuntimeError("Cannot close engine from the storage event loop")
             timeout = getattr(self.config, "blocking_timeout_secs", None)
             leases.stop_and_wait(timeout=timeout)
+            storage = self.storage_manager
+            split_enabled = getattr(storage, "_split_metadata_lookup_enabled", None)
+            release_waiting = getattr(
+                storage, "release_waiting_tier_loads_for_close", None
+            )
+            if (
+                callable(split_enabled)
+                and split_enabled() is True
+                and callable(release_waiting)
+            ):
+                release_waiting()
             if self.event_manager.get_events_count_by_status(
                 EventType.LOADING, EventStatus.ONGOING
             ):

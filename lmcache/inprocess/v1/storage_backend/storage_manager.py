@@ -1524,6 +1524,20 @@ class StorageManager:
         )
 
     @_locked_tier_state
+    def release_waiting_tier_loads_for_close(self) -> None:
+        """Release verifiable queued pin leases before storage closes."""
+        for lookup_id, load in self.tier_queue.waiting_jobs():
+            if load.owns_lookup_pins:
+                for tier in load.tiers:
+                    leases = load.lookup_pin_leases.get(tier.backend)
+                    if leases is None:
+                        raise RuntimeError("Cannot verify queued tier pin ownership")
+                    tier.backend.release_lookup_pin_lease(leases)
+                    if any(lease.active for lease in leases):
+                        raise RuntimeError("Cannot release queued tier pins")
+            self.tier_queue.drop_if_waiting(lookup_id)
+
+    @_locked_tier_state
     def note_tier_lookup_started(self, lookup_id: str, epoch: int = 0) -> None:
         """Record that a lookup is open before its coroutine is scheduled.
 
