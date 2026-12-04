@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, PropertyMock, patch
 import asyncio
+import errno
+import mmap
 import os
 import threading
 import time
@@ -412,6 +414,58 @@ def test_thread_pool_puts_write_real_files(tmp_path) -> None:
         obj.ref_count_down.assert_called_once_with()
     assert backend.current_cache_size == 4 * 4096
     assert backend.usage == 4 * 4096
+
+
+@pytest.mark.parametrize("raise_write", [False, True])
+def test_direct_disk_short_write_closes_descriptor(tmp_path, monkeypatch, raise_write):
+    backend = object.__new__(LocalDiskBackend)
+    backend.os_disk_bs = 4096
+    backend.use_odirect = True
+    opened = []
+    original_open = os.open
+
+    def capture_open(path, flags, mode=0o777):
+        fd = original_open(path, flags & ~os.O_DIRECT, mode)
+        opened.append(fd)
+        return fd
+
+    def failing_write(_fd, _buffer):
+        if raise_write:
+            raise OSError("injected write failure")
+        return 2048
+
+    monkeypatch.setattr(os, "open", capture_open)
+    monkeypatch.setattr(os, "write", failing_write)
+    with pytest.raises(OSError):
+        backend.write_file(bytes(4096), str(tmp_path / "direct"))
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
+def test_direct_disk_write_reads_back_on_supported_filesystem(tmp_path):
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT is unavailable")
+    backend = object.__new__(LocalDiskBackend)
+    backend.os_disk_bs = os.statvfs(tmp_path).f_bsize
+    backend.use_odirect = True
+    size = backend.os_disk_bs
+    data = bytes((index % 251 for index in range(size)))
+    mapping = mmap.mmap(-1, size)
+    view = memoryview(mapping)
+    view[:] = data
+    path = tmp_path / "direct"
+    try:
+        try:
+            backend.write_file(view, str(path))
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                pytest.skip(f"O_DIRECT unavailable on test filesystem: {exc}")
+            raise
+        assert path.read_bytes() == data
+    finally:
+        view.release()
+        mapping.close()
 
 
 def test_put_failure_before_open_preserves_preexisting_file(tmp_path) -> None:

@@ -17,7 +17,9 @@ Writes use a unique temporary file and a non-overwriting hard link to publish
 the final path. Existing destinations are preserved, and failed staging or
 metadata insertion is cleaned up when possible. Filesystems without hard-link
 support reject the put; cleanup failure may leave debris. Crash recovery,
-external concurrent replacement and O_DIRECT behavior remain unverified.
+external concurrent replacement and end-to-end O_DIRECT publication remain
+unverified. A page-aligned O_DIRECT write/read was verified on the WSL temporary
+filesystem; short writes fail and direct-I/O descriptors close on error.
 If acquiring the put reference fails before changing its count, the admission
 reservation is rolled back and a later put can retry.
 An ADMIT notification failure is logged after the local entry is published;
@@ -32,7 +34,7 @@ completed stages when the asynchronous executor fails before shutdown; read
 shutdown races remain unverified. A write callback attempting to close its own
 backend or worker receives an error instead of waiting for its own thread; the
 same guard applies to an active put submission.
-The latest WSL disk and storage-manager regression passed 75 tests with RuntimeWarning treated as
+The latest WSL disk and storage-manager regression passed 78 tests with RuntimeWarning treated as
 an error; Python compilation and source/wheel package checks passed.
 
 `lmcache_inprocess` packages LMCache's legacy in-process engine separately from

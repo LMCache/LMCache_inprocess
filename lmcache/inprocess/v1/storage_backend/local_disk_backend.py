@@ -963,11 +963,15 @@ class LocalDiskBackend(StorageBackendInterface):
         size = len(buffer)
         if size % self.os_disk_bs != 0 or not self.use_odirect:
             with open(path, "wb") as f:
-                f.write(buffer)
+                written = f.write(buffer)
         else:
             fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o644)
-            os.write(fd, buffer)
-            os.close(fd)
+            try:
+                written = os.write(fd, buffer)
+            finally:
+                os.close(fd)
+        if written != size:
+            raise OSError(f"Short disk write: wrote {written} of {size} bytes")
         disk_write_time = time.time() - start_time
         if disk_write_time > 0:
             logger.debug(
