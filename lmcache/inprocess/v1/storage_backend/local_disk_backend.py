@@ -176,6 +176,11 @@ class LocalDiskBackend(StorageBackendInterface):
         self.local_cpu_backend = local_cpu_backend
 
         self.disk_lock = threading.Lock()
+        self._lifecycle_condition = threading.Condition()
+        self._active_put_submissions = 0
+        self._close_started = False
+        self._closing = False
+        self._closed = False
 
         assert config.local_disk is not None
 
@@ -369,6 +374,23 @@ class LocalDiskBackend(StorageBackendInterface):
                 logger.warning("Failed to send disk admit for key %s: %s", key, exc)
 
     def submit_put_task(
+        self,
+        key: CacheEngineKey,
+        memory_obj: MemoryObj,
+        on_complete_callback: Optional[Callable[[CacheEngineKey], None]] = None,
+    ):
+        with self._lifecycle_condition:
+            if self._close_started:
+                return None
+            self._active_put_submissions += 1
+        try:
+            return self._submit_put_task(key, memory_obj, on_complete_callback)
+        finally:
+            with self._lifecycle_condition:
+                self._active_put_submissions -= 1
+                self._lifecycle_condition.notify_all()
+
+    def _submit_put_task(
         self,
         key: CacheEngineKey,
         memory_obj: MemoryObj,
@@ -896,7 +918,27 @@ class LocalDiskBackend(StorageBackendInterface):
         return self.local_cpu_backend
 
     def close(self) -> None:
-        self._read_thread_pool.shutdown(wait=True)
-        self.disk_worker.close()
-        if self.batched_msg_sender is not None:
-            self.batched_msg_sender.close()
+        with self._lifecycle_condition:
+            while self._closing:
+                self._lifecycle_condition.wait()
+            if self._closed:
+                return
+            self._close_started = True
+            self._closing = True
+            self._lifecycle_condition.wait_for(
+                lambda: self._active_put_submissions == 0
+            )
+        try:
+            self._read_thread_pool.shutdown(wait=True)
+            self.disk_worker.close()
+            if self.batched_msg_sender is not None:
+                self.batched_msg_sender.close()
+        except BaseException:
+            with self._lifecycle_condition:
+                self._closing = False
+                self._lifecycle_condition.notify_all()
+            raise
+        with self._lifecycle_condition:
+            self._closed = True
+            self._closing = False
+            self._lifecycle_condition.notify_all()

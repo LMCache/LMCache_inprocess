@@ -50,6 +50,11 @@ def _create_backend(
     entries: dict[CacheEngineKey, SimpleNamespace],
 ) -> LocalDiskBackend:
     backend = object.__new__(LocalDiskBackend)
+    backend._lifecycle_condition = threading.Condition()
+    backend._active_put_submissions = 0
+    backend._close_started = False
+    backend._closing = False
+    backend._closed = False
     backend.disk_worker = _create_worker()
     backend.current_cache_size = current_cache_size
     backend.max_cache_size = max_cache_size
@@ -290,6 +295,11 @@ def _save_memory_obj(size: int) -> MagicMock:
 
 def _save_backend(worker: LocalDiskWorker) -> LocalDiskBackend:
     backend = object.__new__(LocalDiskBackend)
+    backend._lifecycle_condition = threading.Condition()
+    backend._active_put_submissions = 0
+    backend._close_started = False
+    backend._closing = False
+    backend._closed = False
     backend.disk_worker = worker
     backend.disk_lock = threading.Lock()
     backend.dict = {}
@@ -448,6 +458,108 @@ def test_close_waits_for_put_before_closing_sender() -> None:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=5)
         loop.close()
+
+
+def test_close_waits_for_submission_and_rejects_callback_reentry() -> None:
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    worker = LocalDiskWorker(loop, max_workers=1)
+    backend = _save_backend(worker)
+    backend.max_cache_size = 4096
+    backend._read_thread_pool = MagicMock()
+    backend.write_file = MagicMock()
+    backend.batched_msg_sender = None
+    first, later, callback_obj = (_save_memory_obj(4096) for _ in range(3))
+    entered, proceed, callback_done = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    failures = []
+
+    def acquire():
+        entered.set()
+        if not proceed.wait(5):
+            raise TimeoutError("submission did not resume")
+
+    first.ref_count_up.side_effect = acquire
+
+    def on_complete(_key):
+        backend.submit_put_task(_create_key(502), callback_obj)
+        callback_done.set()
+
+    def submit():
+        try:
+            backend.submit_put_task(
+                _create_key(500), first, on_complete_callback=on_complete
+            )
+        except BaseException as exc:
+            failures.append(exc)
+
+    def close():
+        try:
+            backend.close()
+        except BaseException as exc:
+            failures.append(exc)
+
+    submit_thread = threading.Thread(target=submit)
+    closers = [threading.Thread(target=close) for _ in range(2)]
+    try:
+        submit_thread.start()
+        assert entered.wait(5)
+        for closer in closers:
+            closer.start()
+        _wait_until(lambda: backend._closing)
+        backend.submit_put_task(_create_key(501), later)
+        later.ref_count_up.assert_not_called()
+        backend._read_thread_pool.shutdown.assert_not_called()
+        proceed.set()
+        submit_thread.join(5)
+        for closer in closers:
+            closer.join(5)
+        assert not submit_thread.is_alive()
+        assert all(not closer.is_alive() for closer in closers)
+        assert not failures
+        assert callback_done.is_set()
+        callback_obj.ref_count_up.assert_not_called()
+        first.ref_count_down.assert_called_once()
+        assert backend._closed and backend._active_put_submissions == 0
+        assert not worker.put_tasks
+        backend._read_thread_pool.shutdown.assert_called_once_with(wait=True)
+    finally:
+        proceed.set()
+        submit_thread.join(5)
+        for closer in closers:
+            if closer.ident is not None:
+                closer.join(5)
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(5)
+        loop.close()
+
+
+def test_close_failure_can_be_retried() -> None:
+    backend = _create_backend(current_cache_size=0, max_cache_size=100, entries={})
+    backend._read_thread_pool = MagicMock()
+    backend._read_thread_pool.shutdown.side_effect = [
+        RuntimeError("shutdown failed"),
+        None,
+    ]
+    backend.disk_worker.close = MagicMock()
+    backend.batched_msg_sender = MagicMock()
+
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        backend.close()
+    assert not backend._closing and not backend._closed
+    backend.disk_worker.close.assert_not_called()
+    late = _create_memory_obj(10)
+    backend.submit_put_task(_create_key(503), late)
+    late.ref_count_up.assert_not_called()
+    backend.close()
+    assert backend._closed and not backend._closing
+    backend.disk_worker.close.assert_called_once()
+    backend.batched_msg_sender.close.assert_called_once()
 
 
 def test_four_puts_overlap_inside_write_file() -> None:

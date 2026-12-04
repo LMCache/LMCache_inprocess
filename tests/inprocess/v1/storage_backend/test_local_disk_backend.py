@@ -633,6 +633,11 @@ class TestSubmitPutTask:
         key = create_test_key(1)
         resident_metadata = MagicMock()
         backend = object.__new__(LocalDiskBackend)
+        backend._lifecycle_condition = threading.Condition()
+        backend._active_put_submissions = 0
+        backend._close_started = False
+        backend._closing = False
+        backend._closed = False
         backend.disk_lock = threading.Lock()
         backend.dict = {key: resident_metadata}
         backend.cache_policy = MagicMock()
