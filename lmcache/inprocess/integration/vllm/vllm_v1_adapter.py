@@ -1088,6 +1088,7 @@ class LMCacheConnectorV1Impl:
             last_prefill=True if layerwise else bool(request.is_last_prefill),
             blending=bool(self.enable_blending) and not layerwise,
             slot_count=slot_count,
+            save_unfull_chunk=bool(getattr(self.config, "save_unfull_chunk", False)),
         )
 
     def _aligned_slots_for_save(self, request: ReqMeta, *, layerwise: bool) -> int:
@@ -1096,7 +1097,7 @@ class LMCacheConnectorV1Impl:
         chunk_size = self._lmcache_chunk_size
         if chunk_size <= 0 or tokens <= 0:
             return 0
-        slots = tokens // chunk_size
+        slots = (tokens + chunk_size - 1) // chunk_size
         if layerwise:
             slots *= max(int(self.num_layers), 1)
         return slots
@@ -1111,6 +1112,9 @@ class LMCacheConnectorV1Impl:
 
         None means admission is unavailable; zero means no slots are free.
         """
+        # SegmentTokenDatabase uses variable-size segments rather than chunks.
+        if getattr(self, "enable_blending", False):
+            return None
         engine = self.lmcache_engine
         if engine is None:
             return None

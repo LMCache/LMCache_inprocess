@@ -41,8 +41,19 @@ The store admission budget now counts all full chunks in the save batch rather
 than capping the batch at 32. A 65-chunk adapter test and a real CPU allocator
 test covering multiple eviction batches passed; the combined suite passed 131
 tests using vLLM/device stubs. Ruff, Python compilation, source/wheel builds
-and package checks passed. Partial-tail accounting, actual GPU execution and
-the remaining review findings are not yet verified or resolved. Not pushed.
+and package checks passed. Partial-tail accounting is addressed below; actual
+GPU execution and remaining review findings are not yet verified or resolved.
+Not pushed.
+
+### Partial chunk store budget
+
+When `save_unfull_chunk` permits a partial tail, store admission now reserves
+one full slot for it per request; non-final ordinary prefill retains its
+existing truncation rule. Blending uses normal allocation because its segment
+boundaries are not fixed chunks. Chunk database and adapter tests cover partial
+tails, and related regressions passed 180 tests with vLLM/device stubs. Ruff,
+Python compilation, source/wheel builds and package checks passed. Segment
+admission optimization and real GPU behavior remain unverified. Not pushed.
 
 ### Completed prefetch cleanup with epoch 0
 

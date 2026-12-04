@@ -95,7 +95,8 @@ def test_chunks_for_save_batch_counts_all_chunks():
     assert chunks_for_save_batch([2048], 256) == 8
     assert chunks_for_save_batch([2048, 1024, 0], 256) == 12
     assert chunks_for_save_batch([8192, 8192], 256) == 64
-    assert chunks_for_save_batch([2000], 256) == 7
+    assert chunks_for_save_batch([2000], 256) == 8
+    assert chunks_for_save_batch([2, 2], 4) == 2
     assert chunks_for_save_batch([100], 0) == 0
     assert chunks_for_save_batch([], 256) == 0
 

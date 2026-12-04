@@ -12,6 +12,15 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
 )
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+from lmcache.inprocess.v1.token_database import ChunkedTokenDatabase
+
+
+@pytest.mark.parametrize("save_unfull,expected", [(False, [4]), (True, [4, 2])])
+def test_chunk_database_partial_tail_semantics(save_unfull, expected):
+    database = ChunkedTokenDatabase.__new__(ChunkedTokenDatabase)
+    database.chunk_size = 4
+    database.config = SimpleNamespace(save_unfull_chunk=save_unfull)
+    assert [len(chunk) for chunk in database._chunk_tokens(list(range(6)))] == expected
 
 
 @pytest.mark.parametrize("mode", ["no_api", "no_hot", "single_pool", "disabled"])
@@ -121,3 +130,66 @@ def test_large_batch_is_not_limited_to_32_chunks():
     connector.wait_for_save()
     assert engine.pre_evict_for_save.call_args.args[0] == 65
     engine.store.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "layerwise,last,save_unfull,length,expected",
+    [
+        (False, True, True, 2, 1),
+        (False, True, True, 6, 2),
+        (False, True, False, 6, 1),
+        (False, False, True, 6, 1),
+        (True, False, True, 6, 2),
+    ],
+)
+def test_partial_chunk_store_budget(layerwise, last, save_unfull, length, expected):
+    req = SimpleNamespace(
+        req_id="partial",
+        token_ids=list(range(length)),
+        slot_mapping=torch.arange(length),
+        save_spec=SaveSpec(skip_leading_tokens=0, can_save=True),
+        is_last_prefill=last,
+        disagg_spec=None,
+        request_configs=None,
+    )
+    meta = LMCacheConnectorMetadata(requests=[req])
+    engine = SimpleNamespace(
+        lookup_unpin=MagicMock(),
+        store=MagicMock(),
+        store_layer=MagicMock(side_effect=lambda *args, **kwargs: iter([None])),
+        pre_evict_for_save=MagicMock(side_effect=lambda chunks, *_: chunks),
+    )
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector._parent = SimpleNamespace(
+        _connector_metadata=meta, _get_connector_metadata=lambda: meta
+    )
+    connector._manager = SimpleNamespace(lmcache_engine=engine)
+    connector.kv_role = "kv_both"
+    connector.use_layerwise = layerwise
+    connector.enable_blending = False
+    connector.config = SimpleNamespace(
+        pd_bidirectional=False, save_unfull_chunk=save_unfull
+    )
+    connector.num_layers = 1
+    connector._lmcache_chunk_size = 4
+    connector.device = "cpu"
+    connector.kv_caches = {"layer0": torch.zeros(1)}
+    connector._layerwise_save_storers = {}
+    if layerwise:
+        connector.save_kv_layer("layer0", torch.zeros(1), None)
+        store = engine.store_layer
+    else:
+        connector.wait_for_save()
+        store = engine.store
+    assert engine.pre_evict_for_save.call_args.args[0] == expected
+    store.assert_called_once()
+
+
+def test_blending_skips_fixed_chunk_admission_budget():
+    connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    connector.enable_blending = True
+    connector._manager = SimpleNamespace(
+        lmcache_engine=SimpleNamespace(pre_evict_for_save=MagicMock())
+    )
+    assert connector._pre_evict_save_batch([], layerwise=False) is None
+    connector.lmcache_engine.pre_evict_for_save.assert_not_called()

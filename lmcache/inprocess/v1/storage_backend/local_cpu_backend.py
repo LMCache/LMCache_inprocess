@@ -68,13 +68,14 @@ def aligned_savable_tokens(
     last_prefill: bool,
     blending: bool,
     slot_count: Optional[int] = None,
+    save_unfull_chunk: bool = False,
 ) -> int:
-    """Tokens that will actually be stored, both ends on a chunk boundary.
+    """Tokens that will actually be stored after applying the save policy.
 
     A slot-mapping length that does not match the tokens stores nothing.
     The already-saved prefix is aligned down. A non-final prefill without
-    blending also drops the tail that does not fill a chunk. The partial
-    tail is never rounded up into an extra chunk.
+    blending also drops the tail that does not fill a chunk. Other partial
+    tails are kept only when save_unfull_chunk is enabled.
     """
     if chunk_size <= 0 or token_count <= 0:
         return 0
@@ -89,6 +90,8 @@ def aligned_savable_tokens(
     savable = end - skip
     if savable <= 0:
         return 0
+    if save_unfull_chunk:
+        return savable
     return (savable // chunk_size) * chunk_size
 
 
@@ -98,8 +101,8 @@ def chunks_for_save_batch(
 ) -> int:
     """Chunk count for one store batch.
 
-    ``savable_tokens`` is the aligned token count of each request. Partial
-    tails count as zero chunks. The sum covers all requests in this batch.
+    ``savable_tokens`` is the token count of each request after save policy.
+    A partial tail needs one slot. The sum covers all requests in this batch.
     """
     if chunk_size <= 0:
         return 0
@@ -107,7 +110,7 @@ def chunks_for_save_batch(
     for count in savable_tokens:
         if count <= 0:
             continue
-        total += int(count) // chunk_size
+        total += (int(count) + chunk_size - 1) // chunk_size
     return total
 
 
