@@ -568,6 +568,9 @@ def test_preloaded_zero_misses_queued_and_leaves_miss_and_absent():
 
 
 class _Events:
+    def is_ongoing_future(self, *args):
+        return True
+
     def update_event_status(self, *args, **kwargs):
         return None
 

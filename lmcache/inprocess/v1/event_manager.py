@@ -86,16 +86,42 @@ class EventManager:
         event_type: EventType,
         event_id: str,
         future: asyncio.Future,
-    ) -> None:
-        """
-        Add an event with the given type and id.
+    ) -> tuple[bool, Optional[asyncio.Future]]:
+        """Register a future and transfer any displaced DONE result to caller.
+
+        Returns ``(False, None)`` for an older positive epoch. The caller must
+        release the result of a displaced DONE future and arrange cleanup of a
+        rejected or superseded ONGOING future when that future finishes.
         """
         with self.lock:
             status_dict = self.events.get(event_type, None)
             assert status_dict is not None, (
                 f"Invalid event type {event_type} in EventManager."
             )
+            ongoing = status_dict[EventStatus.ONGOING].get(event_id)
+            completed = status_dict[EventStatus.DONE].get(event_id)
+            incoming_epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
+            for existing in (ongoing, completed):
+                existing_epoch = int(getattr(existing, LOADING_EPOCH_ATTR, 0) or 0)
+                if (
+                    incoming_epoch
+                    and existing_epoch
+                    and incoming_epoch < existing_epoch
+                ):
+                    return False, None
+            if ongoing is future:
+                return True, None
+            if ongoing is not None:
+                self._abandoned.discard(ongoing)
+            displaced = status_dict[EventStatus.DONE].pop(event_id, None)
             status_dict[EventStatus.ONGOING][event_id] = future
+            return True, displaced
+
+    def is_ongoing_future(
+        self, event_type: EventType, event_id: str, future: asyncio.Future
+    ) -> bool:
+        with self.lock:
+            return self.events[event_type][EventStatus.ONGOING].get(event_id) is future
 
     def pop_event(
         self,

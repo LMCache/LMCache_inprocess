@@ -2,6 +2,17 @@
 
 ## Local PR #35 integration status
 
+### Prefetch event replacement across epochs
+
+Registering a newer prefetch now transfers any displaced completed result for
+cleanup; an older positive epoch cannot replace a newer event. A superseded
+in-flight result is reclaimed by its own completion callback without ending
+the new read or sending its response. Three controlled cases and 378 combined
+WSL regressions passed; 23 disk-worker teardown warnings remain. Ruff, Python
+compilation, source/wheel builds and package checks passed. Same-epoch and
+unversioned duplicate registration semantics, actual multi-process behavior,
+and real vLLM/GPU execution remain unverified.
+
 ### Failed async retrieve preparation
 
 If token processing fails after an async prefetch future is claimed but before

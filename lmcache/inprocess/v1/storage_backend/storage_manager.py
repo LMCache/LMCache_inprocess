@@ -637,6 +637,10 @@ class StorageManager:
         except (Exception, asyncio.CancelledError):
             logger.exception("Prefetch failed for lookup id %s", lookup_id)
             with self._tier_state_lock:
+                if not self.event_manager.is_ongoing_future(
+                    EventType.LOADING, lookup_id, task
+                ):
+                    return
                 self.tier_queue.finish(lookup_id)
                 self.event_manager.publish_or_take_abandoned(
                     EventType.LOADING, lookup_id, task, force_take=True
@@ -718,13 +722,21 @@ class StorageManager:
                 break
 
         with self._tier_state_lock:
-            self.tier_queue.finish(lookup_id)
-            aborted = self._consume_tier_abort(lookup_id, epoch)
-            owned = self.event_manager.publish_or_take_abandoned(
-                EventType.LOADING, lookup_id, task, force_take=aborted
+            stale = not self.event_manager.is_ongoing_future(
+                EventType.LOADING, lookup_id, task
             )
+            if not stale:
+                self.tier_queue.finish(lookup_id)
+                aborted = self._consume_tier_abort(lookup_id, epoch)
+                owned = self.event_manager.publish_or_take_abandoned(
+                    EventType.LOADING, lookup_id, task, force_take=aborted
+                )
+            else:
+                owned = True
         if owned:
             self._release_prefetch_result(res, task)
+            if stale:
+                return
             if self._split_metadata_lookup_enabled():
                 self._send_tier_ack(lookup_id, 0, "preloaded", epoch)
             else:
@@ -749,6 +761,18 @@ class StorageManager:
             self.async_lookup_server.send_response_to_scheduler(
                 lookup_id, retrieved_length, epoch=epoch
             )
+
+    def _register_prefetch_event(self, lookup_id, future):
+        with self._tier_state_lock:
+            accepted, displaced = self.event_manager.add_event(
+                EventType.LOADING, lookup_id, future
+            )
+        if displaced is not None:
+            try:
+                self._release_prefetch_result(displaced.result(), displaced)
+            except Exception:
+                logger.warning("Failed to release replaced prefetch", exc_info=True)
+        return accepted
 
     def _aggregate_prefetch(self, loading_tasks, loading_task_keys):
         """Keep ownership of every started read until its result is consumed."""
@@ -1111,11 +1135,7 @@ class StorageManager:
             setattr(all_done, LOADING_EPOCH_ATTR, int(epoch))
             setattr(all_done, PREFETCH_PIN_OWNERSHIP_ATTR, cpu_pin_ownership)
             # Register the event before adding the callback to avoid race conditions
-            self.event_manager.add_event(
-                EventType.LOADING,
-                lookup_id,
-                all_done,
-            )
+            self._register_prefetch_event(lookup_id, all_done)
 
             all_done.add_done_callback(
                 lambda future: self.prefetch_all_done_callback(
@@ -1427,7 +1447,7 @@ class StorageManager:
                 for key in keys
             },
         )
-        self.event_manager.add_event(EventType.LOADING, lookup_id, all_done)
+        self._register_prefetch_event(lookup_id, all_done)
         all_done.add_done_callback(
             lambda future: self.prefetch_all_done_callback(
                 future,
