@@ -118,6 +118,16 @@ regressions passed 190 tests. Ruff, Python compilation, source/wheel builds and
 package checks passed. Cancellation after submission, metadata replacement,
 cleanup failures and actual devices remain unverified. Local only; not pushed.
 
+### Split-pool eviction policy
+
+Eviction now applies the configured LRU, MRU, FIFO or LFU policy within the
+target pool, without evicting or altering policy state for the other pool.
+Pre-eviction requests only the remaining slot shortfall. Real CPU allocator
+tests cover both allocation eviction and pre-eviction; related regressions
+passed 199 tests. Ruff, Python compilation, source/wheel builds and package
+checks passed. Custom policies, cleanup failures and real GPU behavior remain
+unverified. This change is local and not pushed.
+
 ### Scheduler bridge isolation
 
 The existing scheduler bridge now dispatches only to implementations whose

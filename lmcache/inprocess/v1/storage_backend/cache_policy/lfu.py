@@ -89,7 +89,8 @@ class LFUCachePolicy(BaseCachePolicy[KeyType, dict[KeyType, Any]]):
         evict_freqs = []
         for curr_min_freq, fifo_keys in self.freq_to_keys.items():
             for key in fifo_keys:
-                if not cache_dict[key].can_evict:
+                cached = cache_dict.get(key)
+                if cached is None or not cached.can_evict:
                     continue
                 evict_keys.append(key)
                 evict_freqs.append(curr_min_freq)

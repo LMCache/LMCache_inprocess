@@ -986,20 +986,16 @@ class LocalCPUBackend(AllocatorBackendInterface):
         """
         if num_candidates <= 0:
             return []
-        if not self._split_pools:
-            return self.cache_policy.get_evict_candidates(
-                self.hot_cache, num_candidates=num_candidates
-            )
-        picked = []
-        for key, memory_obj in self.hot_cache.items():
-            if not memory_obj.can_evict:
-                continue
-            if not self._obj_in_allocator(memory_obj, allocator):
-                continue
-            picked.append(key)
-            if len(picked) >= num_candidates:
-                break
-        return picked
+        candidates = self.hot_cache
+        if self._split_pools:
+            candidates = {
+                key: obj
+                for key, obj in self.hot_cache.items()
+                if self._obj_in_allocator(obj, allocator)
+            }
+        return self.cache_policy.get_evict_candidates(
+            candidates, num_candidates=num_candidates
+        )
 
     def _read_free_blocks(self, allocator):
         """Free address list, or None when this allocator does not expose one."""
@@ -1121,7 +1117,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 break
             with self.cpu_lock:
                 evict_keys = self._evict_keys(
-                    store_pool, min(64, max(1, num_chunks or 1))
+                    store_pool, min(64, max(1, num_chunks - slot_count))
                 )
                 if not evict_keys:
                     self.stats_monitor.update_local_cpu_evict_failed_count(
@@ -1148,7 +1144,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
             )
         stats = self._pool_free_stats(store_pool, slot_bytes)
         if stats is None:
-            return 0
+            return None
         return stats[2]
 
     @_lmcache_nvtx_annotate
