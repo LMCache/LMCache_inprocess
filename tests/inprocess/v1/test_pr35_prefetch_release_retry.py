@@ -859,3 +859,48 @@ def test_engine_close_fallback_respects_entry_pin_ownership():
         engine.storage_manager.close.assert_called_once()
     finally:
         loop.close()
+
+
+@pytest.mark.parametrize("failure", ["pin", "ref"])
+def test_failed_release_recovers_while_idle(failure):
+    queue = PrefetchReleaseQueue()
+    queue._RETRY_INTERVAL = 0.01
+    owner, obj = MagicMock(), MagicMock()
+    recovered = threading.Event()
+    allow = threading.Event()
+    method = owner.release if failure == "pin" else obj.ref_count_down
+
+    def release():
+        if not allow.is_set():
+            raise RuntimeError("temporary release failure")
+        recovered.set()
+
+    method.side_effect = release
+    queue.add([("key", obj, owner)])
+    assert queue.pending_count() == 1
+    if failure == "pin":
+        obj.ref_count_down.assert_not_called()
+    allow.set()
+    assert recovered.wait(3)
+    # Synchronize with the worker after the callback has returned.
+    assert queue.pending_count() == 0
+    if failure == "ref":
+        owner.release.assert_called_once_with()
+    else:
+        obj.ref_count_down.assert_called_once_with()
+
+
+def test_retry_thread_start_failure_preserves_ownership(monkeypatch):
+    queue = PrefetchReleaseQueue()
+    owner, obj = MagicMock(), MagicMock()
+    owner.release.side_effect = [RuntimeError("release"), None]
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            threading.Thread, "start", MagicMock(side_effect=RuntimeError("start"))
+        )
+        with pytest.raises(RuntimeError, match="start"):
+            queue.add([("key", obj, owner)])
+    assert queue.pending_count() == 1
+    obj.ref_count_down.assert_not_called()
+    assert queue.retry()
+    obj.ref_count_down.assert_called_once_with()

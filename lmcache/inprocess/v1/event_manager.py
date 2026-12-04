@@ -50,12 +50,15 @@ def release_prefetch_pin(owner, memory_obj) -> None:
 
 
 class PrefetchReleaseQueue:
-    """Retain failed pin/reference releases until a later retry."""
+    """Retain failed pin/reference releases and retry even while idle."""
+
+    _RETRY_INTERVAL = 1.0
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._pending = []
         self._metric = None
+        self._retry_thread = None
 
     def bind_metric(self, metric) -> None:
         with self._lock:
@@ -78,10 +81,36 @@ class PrefetchReleaseQueue:
                 for key, obj, owner in entries
             )
             self._retry_locked()
+            self._ensure_retry_locked()
 
     def retry(self) -> bool:
         with self._lock:
-            return self._retry_locked()
+            done = self._retry_locked()
+            self._ensure_retry_locked()
+            return done
+
+    def _ensure_retry_locked(self) -> None:
+        if not self._pending or self._retry_thread is not None:
+            return
+        worker = threading.Thread(
+            target=self._retry_in_background,
+            name="lmcache-prefetch-release",
+            daemon=True,
+        )
+        self._retry_thread = worker
+        try:
+            worker.start()
+        except Exception:
+            self._retry_thread = None
+            raise
+
+    def _retry_in_background(self) -> None:
+        while True:
+            threading.Event().wait(self._RETRY_INTERVAL)
+            with self._lock:
+                if not self._pending or self._retry_locked():
+                    self._retry_thread = None
+                    return
 
     def _retry_locked(self) -> bool:
         remaining = []
