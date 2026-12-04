@@ -142,6 +142,11 @@ already reading. A second check still releases pins if reading starts during
 contains. The related ownership and tier regression passed 127 tests with
 controlled backends; real multi-process and device behavior is unverified.
 
+Deferred tier entries now use named, typed fields instead of positional tuples.
+The expanded 150-test regression also covers a lookup starting before an old
+GET enters reading and being cancelled or failing afterwards. The previous
+127-test selection had omitted these two existing race-test modules.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for

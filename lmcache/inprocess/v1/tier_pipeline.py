@@ -14,9 +14,15 @@ A miss does not start a GET. A prefix that does not fit in host stays queued.
 
 # Standard
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 import threading
 import time
+
+if TYPE_CHECKING:
+    from lmcache.inprocess.utils import CacheEngineKey
+    from lmcache.inprocess.v1.storage_backend.abstract_backend import (
+        StorageBackendInterface,
+    )
 
 STATUS_INIT = "INIT"
 STATUS_READING = "READING"
@@ -94,11 +100,21 @@ def completion_kind(split_enabled: bool) -> str:
 
 
 @dataclass
+class TierRead:
+    """A backend's contiguous section of a deferred prefetch."""
+
+    backend: "StorageBackendInterface"
+    keys: list["CacheEngineKey"]
+    num_chunks: int
+    cum_chunk_lengths: list[int]
+
+
+@dataclass
 class TierLoad:
     """One prefix that already has a metadata hit and may still need a GET."""
 
     num_chunks: int
-    tiers: list[tuple[Any, list[Any], int, list[int]]]
+    tiers: list[TierRead]
     cum_chunk_lengths_total: list[int]
     tier_expected_chunks: list[int]
     keys_per_chunk: int

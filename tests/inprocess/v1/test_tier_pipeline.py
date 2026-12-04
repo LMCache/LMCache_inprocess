@@ -27,6 +27,7 @@ from lmcache.inprocess.v1.tier_pipeline import (
     PHASE_READY,
     TierAdmission,
     TierLoad,
+    TierRead,
     TierWorkerQueue,
     admission_cancels_lookup,
     admission_tokens,
@@ -536,7 +537,7 @@ def test_stale_cleanup_epoch_does_not_unpin():
     key = object()
     load = TierLoad(
         num_chunks=1,
-        tiers=[(backend, [key], 1, [0, 4])],
+        tiers=[TierRead(backend, [key], 1, [0, 4])],
         cum_chunk_lengths_total=[0, 4],
         tier_expected_chunks=[1],
         keys_per_chunk=1,
@@ -612,7 +613,7 @@ def test_aborted_read_acks_zero_preloaded_and_releases():
     mem = _Mem()
     load = TierLoad(
         num_chunks=1,
-        tiers=[(backend, [key], 1, [0, 4])],
+        tiers=[TierRead(backend, [key], 1, [0, 4])],
         cum_chunk_lengths_total=[0, 4],
         tier_expected_chunks=[1],
         keys_per_chunk=1,
@@ -732,7 +733,7 @@ def test_lookup_while_reading_skips_contains_and_acks_miss(pin):
     old_key = object()
     old = TierLoad(
         num_chunks=1,
-        tiers=[(backend, [old_key], 1, [0, 4])],
+        tiers=[TierRead(backend, [old_key], 1, [0, 4])],
         cum_chunk_lengths_total=[0, 4],
         tier_expected_chunks=[1],
         keys_per_chunk=1,
@@ -759,7 +760,7 @@ def test_lookup_racing_with_start_of_reading_releases_new_pin():
     manager = _manager(True, backend)
     old = TierLoad(
         num_chunks=1,
-        tiers=[(backend, [object()], 1, [0, 4])],
+        tiers=[TierRead(backend, [object()], 1, [0, 4])],
         cum_chunk_lengths_total=[0, 4],
         tier_expected_chunks=[1],
         keys_per_chunk=1,

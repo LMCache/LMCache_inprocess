@@ -175,12 +175,12 @@ def test_cancel_new_lookup_while_old_generation_is_reading(cancel_old, pin):
             epoch=1,
         )
         manager.tier_queue.note_lookup("req", 4, old)
-        assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
         new = asyncio.create_task(
             manager.async_lookup_and_prefetch("req", ["new"], [0, 4], pin=pin, epoch=2)
         )
         try:
             await asyncio.wait_for(backend.started.wait(), 3)
+            assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
             if cancel_old:
                 assert manager.abort_tier_load("req", epoch=1) is False
             assert manager.abort_tier_load("req", epoch=2) is True

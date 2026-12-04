@@ -6,7 +6,7 @@ import pytest
 
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
-from lmcache.inprocess.v1.tier_pipeline import TierLoad
+from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierRead
 from tests.inprocess.utils import create_test_memory_obj
 from tests.inprocess.v1.test_tier_pipeline import _manager
 
@@ -51,7 +51,7 @@ def test_get_failure_and_cancel_preserve_ownership(split, failure):
             load = TierLoad(
                 num_chunks=3,
                 tiers=[
-                    (backend, [key], 1, [0, 4])
+                    TierRead(backend, [key], 1, [0, 4])
                     for backend, key in zip(backends, keys, strict=True)
                 ],
                 cum_chunk_lengths_total=[0, 4, 8, 12],

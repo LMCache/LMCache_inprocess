@@ -45,6 +45,7 @@ from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBacke
 from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskBackend
 from lmcache.inprocess.v1.tier_pipeline import (
     TierLoad,
+    TierRead,
     TierWorkerQueue,
     completion_kind,
 )
@@ -950,7 +951,7 @@ class StorageManager:
                     # Cleanup arrived before this attempt was marked open.
                     return
                 self._track_tier_lookup(lookup_id, epoch)
-        deferred_tiers: list[tuple[Any, list[CacheEngineKey], int, list[int]]] = []
+        deferred_tiers: list[TierRead] = []
         lookup_pin_leases: dict[Any, list[Any]] = {}
         deferred_owned = split
         try:
@@ -1019,11 +1020,13 @@ class StorageManager:
                     if lookup_lease is not None:
                         lookup_pin_leases[backend] = lookup_lease
                     deferred_tiers.append(
-                        (
-                            backend,
-                            backend_keys,
-                            num_hit_chunks,
-                            list(cum_chunk_lengths[: num_hit_chunks + 1]),
+                        TierRead(
+                            backend=backend,
+                            keys=backend_keys,
+                            num_chunks=num_hit_chunks,
+                            cum_chunk_lengths=list(
+                                cum_chunk_lengths[: num_hit_chunks + 1]
+                            ),
                         )
                     )
                     cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
@@ -1397,19 +1400,19 @@ class StorageManager:
         loading_tasks = []
         loading_task_keys: list[list[CacheEngineKey]] = []
         try:
-            for backend, backend_keys, num_hit_chunks, cum_slice in load.tiers:
-                loading_task_keys.append(backend_keys)
-                lookup_lease = load.lookup_pin_leases.get(backend)
-                transfer_spec = {"cum_chunk_lengths": cum_slice}
+            for tier in load.tiers:
+                loading_task_keys.append(tier.keys)
+                lookup_lease = load.lookup_pin_leases.get(tier.backend)
+                transfer_spec = {"cum_chunk_lengths": tier.cum_chunk_lengths}
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
                 loading_tasks.append(
                     self._schedule_prefetch_get(
-                        backend,
+                        tier.backend,
                         lookup_id,
-                        backend_keys,
+                        tier.keys,
                         transfer_spec,
-                        num_hit_chunks,
+                        tier.num_chunks,
                         lookup_lease,
                     )
                 )
@@ -1429,9 +1432,9 @@ class StorageManager:
             PREFETCH_PIN_OWNERSHIP_ATTR,
             {
                 key: load.owns_lookup_pins
-                for backend, keys, _, _ in load.tiers
-                if isinstance(backend, LocalCPUBackend)
-                for key in keys
+                for tier in load.tiers
+                if isinstance(tier.backend, LocalCPUBackend)
+                for key in tier.keys
             },
         )
         self._register_prefetch_event(lookup_id, all_done)
@@ -1596,16 +1599,16 @@ class StorageManager:
             aborted.discard(lookup_id)
         return True
 
-    def _unpin_deferred(self, tiers, lookup_pin_leases=None) -> None:
-        for backend, keys, _num_hit_chunks, _cum in tiers:
-            leases = (lookup_pin_leases or {}).get(backend)
+    def _unpin_deferred(self, tiers: list[TierRead], lookup_pin_leases=None) -> None:
+        for tier in tiers:
+            leases = (lookup_pin_leases or {}).get(tier.backend)
             if leases is not None:
-                backend.release_lookup_pin_lease(leases)
+                tier.backend.release_lookup_pin_lease(leases)
                 continue
-            unpin = getattr(backend, "unpin", None)
+            unpin = getattr(tier.backend, "unpin", None)
             if not callable(unpin):
                 continue
-            for key in keys:
+            for key in tier.keys:
                 try:
                     unpin(key)
                 except Exception:

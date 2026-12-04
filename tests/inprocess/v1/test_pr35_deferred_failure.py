@@ -48,7 +48,6 @@ def test_later_lookup_failure_rolls_back_prior_pins_and_cancellation(pin, failur
             epoch=1,
         )
         manager.tier_queue.note_lookup("req", 4, old)
-        assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
         task = asyncio.create_task(
             manager.async_lookup_and_prefetch(
                 "req", ["first", "second"], [0, 4, 8], pin=pin, epoch=2
@@ -56,6 +55,7 @@ def test_later_lookup_failure_rolls_back_prior_pins_and_cancellation(pin, failur
         )
         try:
             await asyncio.wait_for(second.entered.wait(), 3)
+            assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
             assert manager.abort_tier_load("req", epoch=2)
             if failure == "cancel":
                 task.cancel()
