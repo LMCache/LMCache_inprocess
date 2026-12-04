@@ -866,27 +866,60 @@ class LocalDiskBackend(StorageBackendInterface):
             with self.disk_lock:
                 pinned_metas = [self.dict[key] for key in keys]
         prefix = []
-        for index, (path, key, mem_obj, meta) in enumerate(
-            zip(paths, keys, memory_objs, pinned_metas, strict=True)
-        ):
-            try:
-                self.read_file(key, mem_obj.byte_array, path)
-                with self.disk_lock:
-                    if self.dict.get(key) is not meta:
-                        raise KeyError(f"Disk metadata changed for {key}")
-                    mem_obj.metadata.cached_positions = meta.cached_positions
-                    meta.unpin()
-                prefix.append(mem_obj)
-            except Exception:
-                logger.warning("Disk prefetch failed for %s", key, exc_info=True)
-                with self.disk_lock:
-                    for remaining_meta in pinned_metas[index:]:
-                        remaining_meta.unpin()
-                for remaining_obj in memory_objs[index:]:
-                    remaining_obj.unpin()
-                    remaining_obj.ref_count_down()
-                return prefix
-        return prefix
+        meta_released = [False] * len(pinned_metas)
+        buffer_unpinned = [False] * len(memory_objs)
+        reference_released = [False] * len(memory_objs)
+
+        def release_from(start: int) -> None:
+            with self.disk_lock:
+                for index in range(start, len(pinned_metas)):
+                    if meta_released[index]:
+                        continue
+                    try:
+                        pinned_metas[index].unpin()
+                        meta_released[index] = True
+                    except Exception:
+                        logger.warning("Failed to release disk I/O pin", exc_info=True)
+            for index in range(start, len(memory_objs)):
+                obj = memory_objs[index]
+                if not buffer_unpinned[index]:
+                    try:
+                        obj.unpin()
+                        buffer_unpinned[index] = True
+                    except Exception:
+                        logger.warning(
+                            "Failed to release disk buffer pin", exc_info=True
+                        )
+                # Retain the reference if its pin cannot be safely released.
+                if buffer_unpinned[index] and not reference_released[index]:
+                    try:
+                        obj.ref_count_down()
+                        reference_released[index] = True
+                    except Exception:
+                        logger.warning("Failed to release disk buffer", exc_info=True)
+
+        try:
+            for index, (path, key, mem_obj, meta) in enumerate(
+                zip(paths, keys, memory_objs, pinned_metas, strict=True)
+            ):
+                try:
+                    self.read_file(key, mem_obj.byte_array, path)
+                    with self.disk_lock:
+                        if self.dict.get(key) is not meta:
+                            raise KeyError(f"Disk metadata changed for {key}")
+                        mem_obj.metadata.cached_positions = meta.cached_positions
+                        meta.unpin()
+                        meta_released[index] = True
+                    prefix.append(mem_obj)
+                except Exception:
+                    logger.warning("Disk prefetch failed for %s", key, exc_info=True)
+                    release_from(index)
+                    return prefix
+            return prefix
+        except BaseException:
+            # No prefix is delivered if the worker exits exceptionally.
+            release_from(0)
+            raise
 
     def load_bytes_from_disk(
         self,

@@ -178,3 +178,87 @@ def test_sync_disk_read_failure_releases_allocated_reference(tmp_path, failure):
     finally:
         while obj.get_ref_count():
             obj.ref_count_down()
+
+
+@pytest.mark.parametrize("failure_index", [0, 1])
+def test_worker_base_exception_reclaims_all_undelivered_buffers(failure_index):
+    class WorkerAbort(BaseException):
+        pass
+
+    keys = [_key(i + 1000) for i in range(3)]
+    objects = [create_test_memory_obj() for _ in keys]
+    metas = {key: _meta(str(i)) for i, key in enumerate(keys)}
+    for key, obj in zip(keys, objects, strict=True):
+        obj.pin()
+        obj.pin()
+        obj.ref_count_up()
+        metas[key].pin()
+        metas[key].pin()
+    backend = _backend(metas, objects)
+
+    def read(key, _buffer, _path):
+        if key == keys[failure_index]:
+            raise WorkerAbort("injected")
+
+    backend.read_file = read
+    try:
+        with pytest.raises(WorkerAbort, match="injected"):
+            backend.batched_async_load_bytes_from_disk(
+                [str(i) for i in range(3)],
+                keys,
+                objects,
+                pinned_metas=[metas[key] for key in keys],
+            )
+        assert [metas[key].pin_count for key in keys] == [1, 1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1, 1]
+        assert [obj.get_ref_count() for obj in objects] == [1, 1, 1]
+    finally:
+        for meta in metas.values():
+            while meta.pin_count:
+                meta.unpin()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_cleanup_failure_does_not_block_later_objects(monkeypatch, caplog):
+    keys = [_key(i + 1100) for i in range(3)]
+    objects = [create_test_memory_obj() for _ in keys]
+    metas = {key: _meta(str(i)) for i, key in enumerate(keys)}
+    for key, obj in zip(keys, objects, strict=True):
+        obj.pin()
+        obj.pin()
+        obj.ref_count_up()
+        metas[key].pin()
+        metas[key].pin()
+    backend = _backend(metas, objects)
+    backend.read_file.side_effect = OSError("injected read failure")
+    original = objects[0].unpin
+    monkeypatch.setattr(objects[0], "unpin", MagicMock(side_effect=RuntimeError("pin")))
+    try:
+        assert (
+            backend.batched_async_load_bytes_from_disk(
+                [str(i) for i in range(3)],
+                keys,
+                objects,
+                pinned_metas=[metas[key] for key in keys],
+            )
+            == []
+        )
+        assert "Failed to release disk buffer pin" in caplog.text
+        assert objects[0].get_ref_count() == 2
+        assert [obj.get_ref_count() for obj in objects[1:]] == [1, 1]
+        assert [obj.metadata.pin_count for obj in objects[1:]] == [1, 1]
+        assert [metas[key].pin_count for key in keys] == [1, 1, 1]
+    finally:
+        monkeypatch.setattr(objects[0], "unpin", original)
+        for meta in metas.values():
+            while meta.pin_count:
+                meta.unpin()
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
