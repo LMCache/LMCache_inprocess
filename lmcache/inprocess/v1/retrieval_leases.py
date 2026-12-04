@@ -122,8 +122,8 @@ class RetrievalLeases:
                     del self._reader_threads[ident]
                 self._condition.notify_all()
 
-    def stop_and_wait(self) -> None:
-        """Reject new reads and wait until already admitted reads finish."""
+    def stop_and_wait(self, timeout: float | None = None) -> None:
+        """Reject new reads and wait for admitted work, raising on timeout."""
         with self._condition:
             if self._reader_threads.get(get_ident(), 0):
                 raise RuntimeError("Cannot close from an active retrieval")
@@ -131,8 +131,10 @@ class RetrievalLeases:
             for token in self._pending.values():
                 token[0] = True
             self._condition.notify_all()
-            while self._readers or self._pending:
-                self._condition.wait()
+            if not self._condition.wait_for(
+                lambda: not self._readers and not self._pending, timeout=timeout
+            ):
+                raise TimeoutError("Timed out waiting for retrieval work to finish")
 
     def borrow(self, req_id: str, epoch: int):
         """Acquire independent references or return None for a missing lease."""

@@ -1458,6 +1458,23 @@ def test_close_from_storage_event_loop_rejects_without_deadlock(cache_case):
         loop.close()
 
 
+def test_engine_close_timeout_preserves_storage_for_retry(cache_case):
+    engine = cache_case.engine
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    token = leases.begin_lookup("A", 0)
+    assert token is not None
+    engine.config.blocking_timeout_secs = 0
+    engine.storage_manager = MagicMock()
+    with pytest.raises(TimeoutError, match="retrieval work"):
+        engine.close()
+    engine.storage_manager.close.assert_not_called()
+    assert leases._pending[("A", 0)] is token
+    leases.finish_lookup("A", 0, token)
+    engine.close()
+    engine.storage_manager.close.assert_called_once()
+
+
 def test_async_retrieve_only_consumes_matching_lookup_epoch(cache_case):
     engine, backend = cache_case.engine, cache_case.backend
     engine.async_loading = True

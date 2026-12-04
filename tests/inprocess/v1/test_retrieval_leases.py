@@ -242,6 +242,22 @@ def test_close_from_active_reader_fails_without_blocking():
         pass
 
 
+@pytest.mark.parametrize("timeout", [0, 0.01])
+def test_close_timeout_retains_pending_and_can_be_retried(timeout):
+    leases = RetrievalLeases()
+    token = leases.begin_lookup("r", 0)
+    assert token is not None
+    with pytest.raises(TimeoutError, match="retrieval work"):
+        leases.stop_and_wait(timeout=timeout)
+    assert leases._pending[("r", 0)] is token
+    with pytest.raises(RuntimeError, match="closing"):
+        with leases.read_operation():
+            pass
+    leases.finish_lookup("r", 0, token)
+    leases.stop_and_wait(timeout=timeout)
+    assert not leases._pending
+
+
 def test_pending_lookup_cancel_is_bounded_and_generation_scoped():
     leases = RetrievalLeases()
     manager = EventManager()

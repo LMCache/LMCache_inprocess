@@ -1957,7 +1957,8 @@ class LMCacheEngine:
                 current_loop = None
             if current_loop is not None and current_loop is storage_loop:
                 raise RuntimeError("Cannot close engine from the storage event loop")
-            leases.stop_and_wait()
+            timeout = getattr(self.config, "blocking_timeout_secs", None)
+            leases.stop_and_wait(timeout=timeout)
 
         if not self._reclaim_failed_transfers():
             raise RuntimeError(
