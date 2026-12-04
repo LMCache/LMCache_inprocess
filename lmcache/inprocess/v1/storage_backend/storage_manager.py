@@ -1255,16 +1255,12 @@ class StorageManager:
         if not isinstance(backend, LocalCPUBackend):
             return None
         try:
-            chunk_bytes = int(backend.get_full_chunk_size_bytes())
+            aligned = backend.aligned_preload_slot_bytes()
         except Exception:
             return None
-        if chunk_bytes <= 0:
+        if aligned is None or aligned <= 0:
             return None
-        alloc = getattr(backend, "memory_allocator", None)
-        align = int(getattr(alloc, "align_bytes", 1) or 1)
-        if align <= 0:
-            align = 1
-        return ((chunk_bytes + align - 1) // align) * align
+        return int(aligned)
 
     def _prefix_fits(self, load: TierLoad, reserved: int = 0) -> bool:
         """True when host memory can hold the whole prefix. Unknown size fits."""

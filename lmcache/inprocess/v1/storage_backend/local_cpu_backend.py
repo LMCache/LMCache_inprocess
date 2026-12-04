@@ -51,6 +51,7 @@ class CpuLookupPinLease:
     memory_obj: MemoryObj
     active: bool = True
 
+
 def _configured_preload_gib(config: LMCacheEngineConfig) -> float:
     value = float(config.preload_pool_size)
     if not math.isfinite(value) or value < 0:
@@ -1001,19 +1002,17 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 return size
         return None
 
-    def _aligned_slot_bytes(self) -> Optional[int]:
-        """One store slot, rounded up to the pinned allocator alignment."""
-        chunk_bytes: Optional[int] = None
-        if self.metadata is not None:
-            try:
-                chunk_bytes = int(self.get_full_chunk_size_bytes())
-            except Exception:
-                chunk_bytes = None
-        if chunk_bytes is None or chunk_bytes <= 0:
+    def _aligned_slot_bytes(self, purpose: str = "store") -> Optional[int]:
+        """One chunk rounded up to the selected allocator's alignment."""
+        try:
+            chunk_bytes: Optional[int] = int(self.get_full_chunk_size_bytes())
+        except Exception:
+            chunk_bytes = None
+        if (chunk_bytes is None or chunk_bytes <= 0) and purpose == "store":
             chunk_bytes = self._store_chunk_bytes()
         if chunk_bytes is None or chunk_bytes <= 0:
             return None
-        allocator = self.memory_allocator
+        allocator = self._allocator_for(purpose)
         pin = getattr(allocator, "pin_allocator", allocator)
         address_manager = getattr(pin, "address_manager", None)
         align = getattr(allocator, "align_bytes", None)
@@ -1109,6 +1108,10 @@ class LocalCPUBackend(AllocatorBackendInterface):
         if size is None or size <= 0:
             return 0
         return int(size)
+
+    def aligned_preload_slot_bytes(self) -> Optional[int]:
+        """Bytes needed for a full chunk in the preload allocator, if known."""
+        return self._aligned_slot_bytes("preload")
 
     def _aligned_free_slots(self, aligned_bytes: int) -> Optional[int]:
         """Sum of aligned chunks across free spans of the store pool.

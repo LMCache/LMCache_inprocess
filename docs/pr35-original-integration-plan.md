@@ -363,3 +363,9 @@ CPU pin=False 的批量 GET 遇到查询后键消失时返回之前的连续前�
 针对邮件中的 `_host_free_bytes` 命名与 `_pool_free_stats` 未使用结果：将前者更名为 `_preload_allocatable_bytes`，同步更新生产调用及测试；后者改为仅返回被实际消费的按 chunk 对齐可分配槽数，删除只为旧元组计算而存在的总空闲字节/最大连续跨度辅助函数，并调整现有测试断言。保持未知容量 None 和锁内读取语义不变，运行分层、预驱逐和保存回归、Ruff、编译构建，README 记录并本地提交。此步不处理外部 allocator 私有 free-list 依赖或类级调度补丁。
 
 结果：更名并删除未使用的两项统计，生产调用和现有测试改为直接使用槽位数；相关分层、保存及 CPU 存储回归 125 项通过，Ruff、Python 编译、源码包/wheel 构建与包检查通过。外部 allocator 私有 free-list 依赖、类级调度补丁及真实 GPU 仍未解决或验证。
+
+## 统一保存与预取 chunk 对齐计划
+
+邮件指出 StorageManager 单独推算 chunk 对齐，遗漏 pin_allocator 和 address_manager 的对齐回退。让 LocalCPUBackend 的同一对齐函数按用途选取实际 store/preload 分配器；保留现有 store 默认行为，增加预取槽位查询供 StorageManager 使用，未知大小返回 None。测试单池、分池不同对齐、pin_allocator/address_manager 回退、未知大小和容量预算，确保保存与预取使用各自分配器而非假定对齐相同；运行分层、CPU、保存回归及 Ruff、编译构建，README 记录并本地提交。allocator 私有 free-list 和真实设备行为仍未解决或验证。
+
+结果：统一对齐计算并使用各自的分配器，对齐读取涵盖顶层、pin_allocator 及 address_manager；预取完整 chunk 大小未知时不使用可能不完整的缓存对象大小。修正初次回归发现的缓存 chunk 大小可在无 metadata 时存在的兼容问题；关联回归 132 项通过，Ruff、Python 编译、源码包/wheel 构建及包检查通过。allocator 私有 free-list、类级调度补丁和真实设备仍待处理或验证。

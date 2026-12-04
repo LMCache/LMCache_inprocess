@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 # Third Party
 import torch
+import pytest
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
@@ -23,6 +24,43 @@ from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAlloc
 
 _SHAPE = torch.Size([2, 16, 8, 128])
 _DTYPE = torch.bfloat16
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("source", ["allocator", "pin", "address_manager"])
+def test_preload_and_store_use_their_allocator_alignment(split, source):
+    def allocator(align):
+        if source == "allocator":
+            return SimpleNamespace(align_bytes=align)
+        if source == "pin":
+            return SimpleNamespace(pin_allocator=SimpleNamespace(align_bytes=align))
+        return SimpleNamespace(
+            pin_allocator=SimpleNamespace(address_manager=SimpleNamespace(_align=align))
+        )
+
+    backend = LocalCPUBackend.__new__(LocalCPUBackend)
+    backend.metadata = object()
+    backend.get_full_chunk_size_bytes = lambda: 100
+    backend.memory_allocator = allocator(64)
+    backend.store_allocator = backend.memory_allocator
+    backend.preload_allocator = allocator(256)
+    backend._split_pools = split
+    assert backend.aligned_store_slot_bytes() == 128
+    assert backend.aligned_preload_slot_bytes() == (256 if split else 128)
+
+    from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+
+    manager = StorageManager.__new__(StorageManager)
+    manager.local_cpu_backend = backend
+    assert manager._aligned_chunk_bytes() == (256 if split else 128)
+
+
+def test_preload_alignment_unknown_returns_none():
+    backend = LocalCPUBackend.__new__(LocalCPUBackend)
+    backend.metadata = None
+    # A resident partial store object is not a reliable full preload chunk.
+    backend._store_chunk_bytes = lambda: 32
+    assert backend.aligned_preload_slot_bytes() is None
 
 
 def _key(key_id: int) -> CacheEngineKey:

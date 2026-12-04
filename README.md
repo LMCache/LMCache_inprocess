@@ -122,6 +122,11 @@ regressions passed with device/vLLM substitutes; Ruff, Python compilation and
 source/wheel package checks also passed. Allocator private free-list access and
 the class-level vLLM scheduler patch remain unresolved.
 
+Store and preload budgets now share alignment calculation while selecting their
+own allocators, including nested allocator alignment fallbacks. When full
+preload chunk size is unknown, the budget remains unknown. Related regression:
+132 WSL tests passed with substitutes; real devices remain unverified.
+
 ### HBM availability during scheduling
 
 Split lookup admission now checks the scheduler's current free HBM blocks for
