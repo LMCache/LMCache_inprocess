@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -341,6 +342,39 @@ def test_admit_notification_failure_keeps_completed_put(caplog) -> None:
     memory_obj.ref_count_down.assert_called_once_with()
     callback.assert_called_once_with(key)
     assert "disconnected" in caplog.text
+
+
+def test_thread_pool_puts_write_real_files(tmp_path) -> None:
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    worker = LocalDiskWorker(loop, max_workers=4)
+    backend = _save_backend(worker)
+    backend.path = str(tmp_path)
+    backend.max_cache_size = 4 * 4096
+    backend.os_disk_bs = 4096
+    backend.use_odirect = False
+    keys = [_create_key(i + 100) for i in range(4)]
+    objs = [_save_memory_obj(4096) for _ in keys]
+    contents = [bytes([i + 1]) * 4096 for i in range(4)]
+    for obj, content in zip(objs, contents, strict=True):
+        obj.byte_array = content
+    try:
+        for key, obj in zip(keys, objs, strict=True):
+            backend.submit_put_task(key, obj)
+        _wait_until(lambda: not worker.put_tasks)
+    finally:
+        worker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+    for key, obj, content in zip(keys, objs, contents, strict=True):
+        assert backend.contains(key)
+        assert Path(backend._key_to_path(key)).read_bytes() == content
+        obj.ref_count_up.assert_called_once_with()
+        obj.ref_count_down.assert_called_once_with()
+    assert backend.current_cache_size == 4 * 4096
+    assert backend.usage == 4 * 4096
 
 
 def test_four_puts_overlap_inside_write_file() -> None:
