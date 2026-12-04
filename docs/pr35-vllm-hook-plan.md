@@ -49,3 +49,9 @@ vLLM 0.33 调度器调用连接器后才检查 `skip_reading_prefix_cache`。先
 查询登记后 hash、编码或多 worker 发送失败时，只撤销仍匹配的本地代次并清除分片，保留原异常；若已尝试网络发送，以非阻塞方式逐个尽力发送旧代 cleanup，即使一个 worker 失败也继续其他 worker。验证发送各阶段、cleanup 失败、新代隔离和真实 IPC，运行回归与构建、本地提交。无法送达 cleanup 的 worker 是否已释放仍未知；真实多 GPU 和生产调度另行验证。
 
 结果：五项专项覆盖准备、首/后续发送及 cleanup 失败和新代隔离；候选关联回归 138 项通过，含实际 IPC 正常路径。Ruff、Python 编译、源码包/wheel 与包检查通过。发送故障由 socket 替身注入，cleanup 无法送达时远端释放未保证；真实多 GPU 和生产调度未验证。
+
+## 旧协议请求切换为跳过前缀缓存的清理计划
+
+检查发现公开 hook 在 skip_reading_prefix_cache 变为真时只退休分层协议；旧异步协议若此前已开始 lookup，会直接返回 0 而不登记取消。旧客户端又只在后续 lookup_cache 调用中清理完成的 aborted 任务，最后一个请求可能长期持有预取。先用真实异步客户端状态与受控响应复现 pending 和已完成两种切换，确认请求从未查询时不发送无关 cleanup。设计线程安全的旧协议取消和完成后回收，避免锁内网络发送、重复消息及误清理新请求；若旧协议无法安全区分同 ID 复用，则显式保留该限制，不伪称完全解决。验证后运行客户端、适配器及跨进程关联回归、编译构建并本地提交；真实 vLLM/GPU 未包含。
+
+复现结果：使用真实 LMCacheAsyncLookupClient 状态与实际 connector hook（vLLM 替身），旧协议已完成查询 A=8 后设 skip_reading_prefix_cache，hook 返回 0，但查询状态仍保留且没有取消或 cleanup。当前先不直接从响应线程发送清理：现有 ZMQ PUSH socket 由调度侧使用，需要先解决线程归属和旧协议同 ID 复用，避免引入跨线程 socket 或清理新请求的竞态。此缺口未修复。
