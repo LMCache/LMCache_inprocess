@@ -149,7 +149,11 @@ def test_unpin_missing_load_spec_uses_compatible_call(enabled):
 
 
 @pytest.mark.parametrize("ongoing", [False, True])
-def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
+@pytest.mark.parametrize("mode", ["no_spec", "cannot_load", "can_load"])
+@pytest.mark.parametrize("epoch", [0, 5])
+def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing, mode, epoch):
+    if mode == "no_spec" and epoch:
+        pytest.skip("A missing load spec has no epoch")
     obj = create_test_memory_obj()
     obj.pin()
     obj.ref_count_up()
@@ -157,6 +161,7 @@ def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
     try:
         future = loop.create_future()
         future.set_result([[("key", obj)]])
+        setattr(future, LOADING_EPOCH_ATTR, epoch)
         events = EventManager()
         events.add_event(EventType.LOADING, "req", future)
         other = loop.create_future()
@@ -167,9 +172,12 @@ def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
             events.update_event_status(EventType.LOADING, "req", EventStatus.DONE)
         engine = LMCacheEngine.__new__(LMCacheEngine)
         engine.event_manager = events
-        request = SimpleNamespace(
-            req_id="req", load_spec=SimpleNamespace(can_load=True)
+        load_spec = (
+            None
+            if mode == "no_spec"
+            else SimpleNamespace(can_load=mode == "can_load", lookup_epoch=epoch)
         )
+        request = SimpleNamespace(req_id="req", load_spec=load_spec)
         metadata = LMCacheConnectorMetadata(requests=[request])
         connector = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
         connector._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
@@ -189,7 +197,7 @@ def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
             manager.tier_queue = SimpleNamespace(finish=MagicMock())
             manager._consume_tier_abort = lambda *_: False
             manager._split_metadata_lookup_enabled = lambda: False
-            manager.prefetch_all_done_callback(future, "req", [0, 4], [1])
+            manager.prefetch_all_done_callback(future, "req", [0, 4], [1], epoch=epoch)
         assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 0
         assert (
             events.get_event_status(EventType.LOADING, "req") == EventStatus.NOT_FOUND
@@ -204,7 +212,8 @@ def test_missing_attention_metadata_releases_unconsumed_prefetch(ongoing):
 
 
 @pytest.mark.parametrize("path", ["attention", "wait_for_save"])
-def test_unused_old_epoch_does_not_cleanup_new_prefetch(path):
+@pytest.mark.parametrize("can_load", [False, True])
+def test_unused_old_epoch_does_not_cleanup_new_prefetch(path, can_load):
     obj = create_test_memory_obj()
     obj.pin()
     obj.ref_count_up()
@@ -219,7 +228,9 @@ def test_unused_old_epoch_does_not_cleanup_new_prefetch(path):
         engine = LMCacheEngine.__new__(LMCacheEngine)
         engine.event_manager = events
         engine.lookup_pins = {}
-        load = SimpleNamespace(can_load=path == "attention", lookup_epoch=1)
+        load = SimpleNamespace(
+            can_load=can_load if path == "attention" else False, lookup_epoch=1
+        )
         metadata = LMCacheConnectorMetadata(
             requests=[SimpleNamespace(req_id="req", load_spec=load)]
         )

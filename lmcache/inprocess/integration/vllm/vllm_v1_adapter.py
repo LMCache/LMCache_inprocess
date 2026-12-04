@@ -832,15 +832,13 @@ class LMCacheConnectorV1Impl:
                 self, "async_loading", False
             ):
                 for request in metadata.requests:
-                    load_spec = request.load_spec
-                    if load_spec is not None and load_spec.can_load:
-                        epoch = getattr(load_spec, "lookup_epoch", 0)
-                        if epoch:
-                            self.lmcache_engine.cleanup_memory_objs(
-                                request.req_id, epoch=epoch
-                            )
-                        else:
-                            self.lmcache_engine.cleanup_memory_objs(request.req_id)
+                    epoch = getattr(request.load_spec, "lookup_epoch", 0)
+                    if epoch:
+                        self.lmcache_engine.cleanup_memory_objs(
+                            request.req_id, epoch=epoch
+                        )
+                    else:
+                        self.lmcache_engine.cleanup_memory_objs(request.req_id)
             return
 
         # LMCache failed to initialize and is running in degraded mode; skip the
