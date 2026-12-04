@@ -217,10 +217,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         """
         epoch = 0
         if self.tier_admission is not None:
-            if not self.tier_admission.offer(lookup_id):
-                return False
-            epoch = self.tier_admission.generation(lookup_id)
-            self._tier_epoch[lookup_id] = epoch
+            with self.lock:
+                if not self.tier_admission.offer(lookup_id):
+                    return False
+                epoch = self.tier_admission.generation(lookup_id)
+                self._tier_epoch[lookup_id] = epoch
 
         hashes: list[int] = []
         offsets = []
@@ -309,17 +310,17 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         """Fold one worker ACK into the scheduler phase. Min across TP ranks."""
         if self.tier_admission is None:
             return
-        expected = int(self._tier_epoch.get(msg.lookup_id, 0))
-        if int(getattr(msg, "epoch", 0)) != expected:
-            return
         key = (msg.lookup_id, msg.kind)
         with self.lock:
+            expected = self._tier_epoch.get(msg.lookup_id)
+            if expected is None or int(getattr(msg, "epoch", 0)) != expected:
+                return
             bucket = self._tier_parts.setdefault(key, [])
             bucket.append(int(msg.num_hit_tokens))
             if len(bucket) < self.world_size:
                 return
             tokens = min(self._tier_parts.pop(key))
-        self.tier_admission.note(msg.lookup_id, msg.kind, tokens)
+            self.tier_admission.note(msg.lookup_id, msg.kind, tokens)
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         with self.lock:
@@ -330,9 +331,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 for key, value in self._tier_parts.items()
                 if key[0] != lookup_id
             }
-        if self.tier_admission is not None:
-            self.tier_admission.clear(lookup_id)
-        self._tier_epoch.pop(lookup_id, None)
+            if self.tier_admission is not None:
+                self.tier_admission.clear(lookup_id)
+            self._tier_epoch.pop(lookup_id, None)
 
     def retire_lookup(self, lookup_id: str) -> None:
         """Drop a lookup so another one can be offered. Does not mark a miss.
@@ -343,10 +344,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         """
         if self.tier_admission is None:
             return
-        epoch = int(self.tier_admission.generation(lookup_id))
-        self.tier_admission.retire(lookup_id)
-        self._tier_epoch.pop(lookup_id, None)
         with self.lock:
+            epoch = int(self.tier_admission.generation(lookup_id))
+            self.tier_admission.retire(lookup_id)
+            self._tier_epoch.pop(lookup_id, None)
             self._tier_parts = {
                 key: value
                 for key, value in self._tier_parts.items()
@@ -363,10 +364,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         if self.tier_admission is not None:
             # Miss releases the in-flight slot. The worker drops a GET that
             # has not started; a GET already running frees its buffers.
-            epoch = int(self._tier_epoch.get(lookup_id, 0))
-            self.tier_admission.mark_miss(lookup_id)
-            self._tier_epoch.pop(lookup_id, None)
             with self.lock:
+                epoch = int(self._tier_epoch.get(lookup_id, 0))
+                self.tier_admission.mark_miss(lookup_id)
+                self._tier_epoch.pop(lookup_id, None)
                 self._tier_parts = {
                     key: value
                     for key, value in self._tier_parts.items()

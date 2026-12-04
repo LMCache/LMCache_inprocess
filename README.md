@@ -27,6 +27,8 @@ Still open: a complete reviewable split of the original PR, replacement of the
 class-level vLLM scheduler patch, allocator private free-list dependence,
 repeated retrieve semantics, and validation with real vLLM, multiple processes
 and GPU devices. The candidates and integration branch have not been pushed.
+Response epoch registration, aggregation and cancellation are now synchronized;
+partial message-send failures remain to be handled.
 The individual changes, test scope, known limitations and earlier run records
 are retained in the [integration plan](docs/pr35-original-integration-plan.md)
 and [integration history](docs/pr35-integration-history.md).
