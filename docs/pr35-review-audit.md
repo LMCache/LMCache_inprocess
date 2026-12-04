@@ -13,7 +13,7 @@
 | 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | 上游 `5ce4eeb` 已合入当前分支；安装后分别使用 LMCache 0.5.9 和 dev `b9e597f` 的 CPU 构建，冒烟测试均为 6 项通过，dev 的两个命令入口帮助正常。vLLM 为替身，其他 Python 版本及 GitHub CI 仍未验证 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | tier 查询和读取交接的线程同步计划 |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
-| 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计及命中率限制包装见 [统计计划](pr35-split-statistics-plan.md) 和 [限额计划](pr35-split-hit-limit-plan.md)，bypass 与外部客户端仍待处理 |
+| 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 分层协议与查询客户端能力一致性计划；统计及命中率限制包装见 [统计计划](pr35-split-statistics-plan.md) 和 [限额计划](pr35-split-hit-limit-plan.md)，bypass 与外部客户端明确拒绝；错误提示已更正为仅列实际不支持的组合 |
 | 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | epoch 0 清理已完成预取计划 |
 | 8 | major | Per-request tier dictionaries grow without bound | 未匹配取消有 TTL、容量限制及指标；超时/超限后迟到消息不再保证拦截。失败释放队列有积压指标，但持续故障时仍可能增长 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |

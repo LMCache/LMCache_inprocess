@@ -49,8 +49,12 @@ def test_split_rejects_unsupported_lookup_client_before_creation(option, value):
     cfg = config(**{option: value})
     with pytest.raises(ValueError, match="split_metadata_lookup"):
         LookupClientFactory.create_lookup_client(cfg, MagicMock())
-    with pytest.raises(ValueError, match="split_metadata_lookup"):
+    with pytest.raises(ValueError, match="split_metadata_lookup") as error:
         config_module.validate_split_lookup_config(cfg)
+    assert "scheduler bypass" in str(error.value)
+    assert "external lookup clients" in str(error.value)
+    assert "statistics" not in str(error.value)
+    assert "hit/miss" not in str(error.value)
     with pytest.raises(ValueError, match="split_metadata_lookup"):
         LookupClientFactory.create_lookup_server(
             SimpleNamespace(config=cfg), MagicMock()
@@ -137,7 +141,9 @@ def test_incompatible_scheduler_client_closes_manager_before_start(monkeypatch):
 
 
 def test_split_allows_statistics_wrapper_config():
-    config_module.validate_split_lookup_config(config(enable_chunk_statistics=True))
+    config_module.validate_split_lookup_config(
+        config(enable_chunk_statistics=True, hit_miss_ratio=0.5)
+    )
 
 
 def statistics_wrapper(inner):

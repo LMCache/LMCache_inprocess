@@ -727,8 +727,8 @@ def validate_split_lookup_config(config) -> None:
         or getattr(config, "external_lookup_client", None) is not None
     ):
         raise ValueError(
-            "split_metadata_lookup does not support scheduler bypass, chunk "
-            "statistics, hit/miss limiting, or external lookup clients"
+            "split_metadata_lookup does not support scheduler bypass "
+            "or external lookup clients"
         )
 
 

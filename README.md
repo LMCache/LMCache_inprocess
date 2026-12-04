@@ -248,3 +248,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：邮件评审点名的分层调度、磁盘写入和缓冲释放测试改用 `patch.object`，由测试结束回调恢复；相关 92 项测试通过。其他测试文件仍有方法直接赋值，尚未逐项清理。`get_event_future` 为上游已有公开接口且被测试用于检查事件，暂保留以避免兼容性变化。真实设备与外部服务验证仍未完成。
 
 - 本次完成：区分优先队列中单个任务主动取消与工作协程自身取消，避免取消一个任务后后续任务卡住及关闭无法完成；异步、线程池及相关存储回归 52 项通过。真实 S3、GPU/vLLM、RDMA 与极端并发环境仍待验证。
+
+- 本次完成：修正分层查询配置拒绝提示，不再把已支持的 chunk statistics 和命中率限制包装器错误列为不支持；scheduler bypass 与外部查询客户端仍明确拒绝。真实 vLLM/GPU、P2P/RDMA 和外部服务验证尚未完成。
