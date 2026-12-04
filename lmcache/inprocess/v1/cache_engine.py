@@ -1575,6 +1575,15 @@ class LMCacheEngine:
                 extra["split_lookup"] = (leases, token)
             else:
                 extra["repeat_lookup"] = (leases, token)
+        legacy_reservation = None
+        split_enabled = self.storage_manager._split_metadata_lookup_enabled()
+        if leases is None and not split_enabled and not epoch:
+            legacy_reservation = self.event_manager.reserve_lookup(
+                EventType.LOADING, lookup_id
+            )
+            if legacy_reservation is None:
+                return
+            extra["legacy_reservation"] = legacy_reservation
         coro = None
         try:
             started = getattr(self.storage_manager, "note_tier_lookup_started", None)
@@ -1598,7 +1607,17 @@ class LMCacheEngine:
                 coro.close()
             if token is not None:
                 leases.finish_lookup(lookup_id, int(epoch), token)
+            if legacy_reservation is not None:
+                self.event_manager.finish_lookup(
+                    EventType.LOADING, lookup_id, legacy_reservation
+                )
             raise
+        if legacy_reservation is not None:
+            scheduled.add_done_callback(
+                lambda _: self.event_manager.finish_lookup(
+                    EventType.LOADING, lookup_id, legacy_reservation
+                )
+            )
         if token is not None:
             scheduled.add_done_callback(
                 lambda _: leases.finish_lookup(lookup_id, int(epoch), token)

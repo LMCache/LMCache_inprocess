@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional
 import asyncio
@@ -53,6 +54,11 @@ class EventStatus(Enum):
     NOT_FOUND = auto()
 
 
+@dataclass(eq=False)
+class PendingLookup:
+    abandoned: bool = False
+
+
 class EventManager:
     """
     A thread-safe event manager to manage asynchronous events.
@@ -68,6 +74,50 @@ class EventManager:
         }
         self.lock = threading.Lock()
         self._abandoned: set[asyncio.Future] = set()
+        self._pending_lookups: dict[tuple[EventType, str], PendingLookup] = {}
+
+    def reserve_lookup(
+        self, event_type: EventType, event_id: str
+    ) -> Optional[PendingLookup]:
+        """Reserve an unversioned ID while its backend lookup is in flight."""
+        with self.lock:
+            key = (event_type, event_id)
+            statuses = self.events[event_type]
+            if key in self._pending_lookups or any(
+                event_id in statuses[status]
+                for status in (EventStatus.ONGOING, EventStatus.DONE)
+            ):
+                return None
+            token = PendingLookup()
+            self._pending_lookups[key] = token
+            return token
+
+    def finish_lookup(
+        self, event_type: EventType, event_id: str, token: PendingLookup
+    ) -> None:
+        """Remove this reservation if it was not transferred to an event."""
+        with self.lock:
+            key = (event_type, event_id)
+            if self._pending_lookups.get(key) is token:
+                del self._pending_lookups[key]
+
+    def register_reserved(
+        self,
+        event_type: EventType,
+        event_id: str,
+        token: PendingLookup,
+        future: asyncio.Future,
+    ) -> bool:
+        """Transfer an unversioned reservation and cleanup state to a future."""
+        with self.lock:
+            key = (event_type, event_id)
+            if self._pending_lookups.get(key) is not token:
+                return False
+            del self._pending_lookups[key]
+            self.events[event_type][EventStatus.ONGOING][event_id] = future
+            if token.abandoned:
+                self._abandoned.add(future)
+            return True
 
     def abandon_or_take_done(
         self, event_type: EventType, event_id: str, epoch: Optional[int] = None
@@ -86,6 +136,10 @@ class EventManager:
                     return statuses[status].pop(event_id)
                 self._abandoned.add(future)
                 return None
+            if epoch is None:
+                pending = self._pending_lookups.get((event_type, event_id))
+                if pending is not None:
+                    pending.abandoned = True
             return None
 
     def abandon_if_ongoing(
@@ -135,6 +189,8 @@ class EventManager:
             assert status_dict is not None, (
                 f"Invalid event type {event_type} in EventManager."
             )
+            if (event_type, event_id) in self._pending_lookups:
+                return False, None
             ongoing = status_dict[EventStatus.ONGOING].get(event_id)
             completed = status_dict[EventStatus.DONE].get(event_id)
             if ongoing is future or completed is future:

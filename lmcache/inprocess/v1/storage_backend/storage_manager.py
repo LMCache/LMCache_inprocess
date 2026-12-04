@@ -776,9 +776,16 @@ class StorageManager:
                 lookup_id, retrieved_length, epoch=epoch
             )
 
-    def _register_prefetch_event(self, lookup_id, future, repeat_lookup=None, epoch=0):
+    def _register_prefetch_event(
+        self, lookup_id, future, repeat_lookup=None, epoch=0, legacy_reservation=None
+    ):
         with self._tier_state_lock:
-            if repeat_lookup is None:
+            if legacy_reservation is not None:
+                accepted = self.event_manager.register_reserved(
+                    EventType.LOADING, lookup_id, legacy_reservation, future
+                )
+                displaced = None
+            elif repeat_lookup is None:
                 accepted, displaced = self.event_manager.add_event(
                     EventType.LOADING, lookup_id, future
                 )
@@ -925,6 +932,7 @@ class StorageManager:
         repeat_lookup=None,
         retain_cpu_pin_leases: bool = False,
         split_lookup=None,
+        legacy_reservation=None,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -1214,7 +1222,11 @@ class StorageManager:
             setattr(all_done, PREFETCH_PIN_OWNERSHIP_ATTR, cpu_pin_ownership)
             # Register the event before adding the callback to avoid race conditions
             self._register_prefetch_event(
-                lookup_id, all_done, repeat_lookup=repeat_lookup, epoch=epoch
+                lookup_id,
+                all_done,
+                repeat_lookup=repeat_lookup,
+                epoch=epoch,
+                legacy_reservation=legacy_reservation,
             )
 
             def complete_prefetch(future):
