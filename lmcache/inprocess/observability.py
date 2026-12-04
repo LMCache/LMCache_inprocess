@@ -1544,6 +1544,13 @@ class PrometheusLogger:
                 multiprocess_mode="sum",
             )
 
+        self._create_dynamic_gauge(
+            name="lmcache:prefetch_release_pending_count",
+            documentation="The number of prefetch entries waiting for release retry",
+            labelnames=labelnames,
+            multiprocess_mode="sum",
+        )
+
         for state in ("epochs", "partial_responses"):
             self._create_dynamic_gauge(
                 name=f"lmcache:tier_scheduler_{state}_count",

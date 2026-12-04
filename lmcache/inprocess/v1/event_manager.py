@@ -54,6 +54,21 @@ class PrefetchReleaseQueue:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._pending = []
+        self._metric = None
+
+    def bind_metric(self, metric) -> None:
+        with self._lock:
+            self._metric = metric
+            self._publish_locked()
+
+    def _publish_locked(self) -> None:
+        if self._metric is not None:
+            try:
+                self._metric.set(len(self._pending))
+            except Exception:
+                logger.warning(
+                    "Failed to publish prefetch release count", exc_info=True
+                )
 
     def add(self, entries) -> None:
         with self._lock:
@@ -92,6 +107,7 @@ class PrefetchReleaseQueue:
                     )
                     remaining.append(item)
         self._pending = remaining
+        self._publish_locked()
         return not remaining
 
     def pending_count(self) -> int:

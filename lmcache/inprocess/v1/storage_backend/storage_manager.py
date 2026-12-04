@@ -385,6 +385,10 @@ class StorageManager:
                 )
             )
 
+        queue = getattr(self, "_prefetch_release_queue", None)
+        if queue is not None:
+            queue.bind_metric(prometheus_logger.prefetch_release_pending_count)
+
         self._tier_metrics = {
             state: getattr(prometheus_logger, f"tier_{state}_count")
             for state in (

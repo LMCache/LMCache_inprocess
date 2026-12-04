@@ -212,3 +212,5 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - 本次完成：补全上游存储回调测试对象的未 pin 状态接口；磁盘读写、预取、取消、关闭和 StorageManager 回归 177 项通过。预取 pin 释放异常后的引用清理与重试仍需核查；真实 GPU/vLLM、RDMA 未验证。
 
 - 本次完成：普通预取结果释放失败时保留 pin 和引用的未完成步骤，并在后续释放或关闭前重试；持续失败时拒绝关闭存储后端。资源回归 225 项、读取所有权回归 200 项通过，最终接口调整后相关回归 41 项通过。重试依赖后续释放或关闭触发，持续故障可能积压；关闭期间并发回调及失败操作已生效后抛错的情况仍需验证。真实 GPU/vLLM 和 RDMA 未验证。
+
+- 本次完成：预取释放重试队列新增 `lmcache:prefetch_release_pending_count`，可观察持续故障积压；故障注入及 Prometheus 跨进程采集测试通过。相关回归 61 项、编译与打包检查通过。仍需处理关闭期间并发回调及真实设备验证。

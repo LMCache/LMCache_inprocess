@@ -121,6 +121,7 @@ import threading
 from prometheus_client import Gauge
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
+from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from tests.inprocess.v1.lookup_client.test_split_lookup_send_failure import make_client
 
 directory = Path(sys.argv[1])
@@ -148,6 +149,19 @@ client._tier_metrics = {
 }
 client.submit_lookup([1, 2, 3, 4], "request")
 client._collect_tier_response(LookupResponseMsg("request", 8, kind="lookup", epoch=1))
+class Owner:
+    def __init__(self):
+        self.calls = 0
+    def release(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("injected")
+class Object:
+    def ref_count_down(self):
+        pass
+queue = PrefetchReleaseQueue()
+queue.bind_metric(Gauge("pr35_test_pending_release", "test", multiprocess_mode="sum"))
+queue.add([("key", Object(), Owner())])
 (directory / "ready").touch()
 end = time.monotonic() + 20
 while not (directory / "clear").exists():
@@ -156,6 +170,7 @@ while not (directory / "clear").exists():
     time.sleep(0.01)
 m._consume_cancelled_epoch("request", 1)
 client.clear_lookup_status("request")
+assert queue.retry()
 (directory / "cleared").touch()
 """
 
@@ -193,11 +208,12 @@ def test_tier_gauge_across_processes(tmp_path):
             "pr35_test_cancelled_epochs",
             "pr35_test_scheduler_epochs",
             "pr35_test_scheduler_partial_responses",
+            "pr35_test_pending_release",
         )
-        assert [value(name) for name in names] == [1, 1, 1]
+        assert [value(name) for name in names] == [1, 1, 1, 1]
         (tmp_path / "clear").touch()
         wait_for("cleared")
-        assert [value(name) for name in names] == [0, 0, 0]
+        assert [value(name) for name in names] == [0, 0, 0, 0]
         assert process.wait(timeout=20) == 0
     finally:
         if process.poll() is None:

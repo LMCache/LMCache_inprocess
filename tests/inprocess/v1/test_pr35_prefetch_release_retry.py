@@ -97,3 +97,23 @@ def test_engine_cleanup_retains_failed_release_for_retry():
         )
     finally:
         loop.close()
+
+
+def test_pending_gauge_tracks_retry_and_metric_failure():
+    queue = PrefetchReleaseQueue()
+    gauge = MagicMock()
+    queue.bind_metric(gauge)
+    gauge.set.assert_called_with(0)
+    owner, obj = MagicMock(), MagicMock()
+    owner.release.side_effect = [RuntimeError("release"), None]
+    queue.add([("key", obj, owner)])
+    gauge.set.assert_called_with(1)
+    assert queue.retry()
+    gauge.set.assert_called_with(0)
+    broken = MagicMock()
+    broken.set.side_effect = RuntimeError("metric")
+    queue.bind_metric(broken)
+    next_owner, next_obj = MagicMock(), MagicMock()
+    queue.add([("next", next_obj, next_owner)])
+    next_owner.release.assert_called_once_with()
+    next_obj.ref_count_down.assert_called_once_with()
