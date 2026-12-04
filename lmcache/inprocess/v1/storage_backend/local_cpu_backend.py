@@ -50,8 +50,12 @@ logger = init_logger(__name__)
 
 @dataclass(eq=False)
 class CpuLookupPinLease:
+    backend: "LocalCPUBackend"
     memory_obj: MemoryObj
     active: bool = True
+
+    def release(self) -> None:
+        self.backend.release_transferred_pin(self)
 
 
 @dataclass(eq=False)
@@ -451,7 +455,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
             return lease
 
-    def release_transferred_pin(self, lease: CpuTransferredPin) -> None:
+    def release_transferred_pin(
+        self, lease: Union[CpuLookupPinLease, CpuTransferredPin]
+    ) -> None:
         """Release only this transferred pin, unless force removal invalidated it."""
         with self.cpu_lock:
             self._finish_lookup_lease_locked(lease, release_pin=True)
@@ -469,7 +475,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                         break
                     memory_obj = self.hot_cache[key]
                     memory_obj.pin()
-                    lease = CpuLookupPinLease(memory_obj)
+                    lease = CpuLookupPinLease(self, memory_obj)
                     self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
                     leases.append(lease)
                     self.keys_in_request.append(key)

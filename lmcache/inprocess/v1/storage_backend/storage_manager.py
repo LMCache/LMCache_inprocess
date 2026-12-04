@@ -33,7 +33,8 @@ from lmcache.inprocess.v1.event_manager import (
     EventManager,
     EventStatus,
     EventType,
-    prefetch_owns_pin,
+    prefetch_pin_owner,
+    release_prefetch_pin,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend import CreateStorageBackends, is_cuda_worker
@@ -957,7 +958,7 @@ class StorageManager:
         tier_expected_chunks = []
         # we also keep track of the keys for each tier and each chunk
         loading_task_keys: list[list[CacheEngineKey]] = []
-        cpu_pin_ownership: dict[CacheEngineKey, bool] = {}
+        cpu_pin_ownership: dict[CacheEngineKey, Any] = {}
         split = self._split_metadata_lookup_enabled()
         if split:
             with self._tier_state_lock:
@@ -1027,8 +1028,19 @@ class StorageManager:
                 tier_expected_chunks.append(num_hit_chunks)
 
                 backend_keys = keys[:num_hit_keys]
+                retain_cpu_pin_leases = (
+                    repeat_lookup is not None
+                    and isinstance(backend, LocalCPUBackend)
+                    and lookup_lease is not None
+                    and len(set(backend_keys)) == len(backend_keys)
+                )
                 if isinstance(backend, LocalCPUBackend):
-                    cpu_pin_ownership.update((key, pin) for key in backend_keys)
+                    if retain_cpu_pin_leases:
+                        cpu_pin_ownership.update(
+                            zip(backend_keys, lookup_lease, strict=True)
+                        )
+                    else:
+                        cpu_pin_ownership.update((key, pin) for key in backend_keys)
 
                 if defer:
                     if lookup_lease is not None:
@@ -1055,6 +1067,8 @@ class StorageManager:
                 }
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
+                    if retain_cpu_pin_leases:
+                        transfer_spec["retain_lookup_pin_lease"] = True
                 loading_task = self._schedule_prefetch_get(
                     backend,
                     lookup_id,
@@ -1208,8 +1222,7 @@ class StorageManager:
                         if obj is None:
                             continue
                         try:
-                            if cpu_pin_ownership.get(key, True) and obj.is_pinned:
-                                obj.unpin()
+                            release_prefetch_pin(cpu_pin_ownership.get(key, True), obj)
                         except Exception:
                             logger.warning(
                                 "Could not release prefetch pin", exc_info=True
@@ -1664,10 +1677,7 @@ class StorageManager:
         for tier in res:
             for key, mem_obj in tier:
                 try:
-                    if prefetch_owns_pin(future, key) and getattr(
-                        mem_obj, "is_pinned", False
-                    ):
-                        mem_obj.unpin()
+                    release_prefetch_pin(prefetch_pin_owner(future, key), mem_obj)
                     mem_obj.ref_count_down()
                 except Exception:
                     logger.debug("Failed to release prefetched memory", exc_info=True)

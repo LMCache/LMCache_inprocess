@@ -11,9 +11,21 @@ LOADING_EPOCH_ATTR = "lmcache_epoch"
 PREFETCH_PIN_OWNERSHIP_ATTR = "lmcache_prefetch_pin_ownership"
 
 
-def prefetch_owns_pin(future: Optional[asyncio.Future], key: object) -> bool:
+def prefetch_pin_owner(future: Optional[asyncio.Future], key: object):
     ownership = getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
-    return bool(ownership.get(key, True))
+    return ownership.get(key, True)
+
+
+def prefetch_owns_pin(future: Optional[asyncio.Future], key: object) -> bool:
+    return bool(prefetch_pin_owner(future, key))
+
+
+def release_prefetch_pin(owner, memory_obj) -> None:
+    release = getattr(owner, "release", None)
+    if callable(release):
+        release()
+    elif owner and memory_obj.is_pinned:
+        memory_obj.unpin()
 
 
 class EventType(Enum):

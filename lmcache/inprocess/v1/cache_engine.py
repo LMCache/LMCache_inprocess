@@ -40,6 +40,8 @@ from lmcache.inprocess.v1.event_manager import (
     EventManager,
     EventType,
     prefetch_owns_pin,
+    prefetch_pin_owner,
+    release_prefetch_pin,
 )
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
 from lmcache.inprocess.v1.gpu_connector.utils import assert_layerwise_gpu_connector
@@ -1753,8 +1755,7 @@ class LMCacheEngine:
             for key, memory_obj in memory_objs_flat:
                 try:
                     logger.debug("Releasing memory object for lookup_id=%s", lookup_id)
-                    if prefetch_owns_pin(future, key) and memory_obj.is_pinned:
-                        memory_obj.unpin()
+                    release_prefetch_pin(prefetch_pin_owner(future, key), memory_obj)
                     memory_obj.ref_count_down()
                 except Exception as e:
                     logger.error("Error releasing memory object: %s", e)
@@ -2016,7 +2017,7 @@ class LMCacheEngine:
                     )
                     continue
                 entries = [
-                    (key, obj, prefetch_owns_pin(future, key) and obj.is_pinned)
+                    (key, obj, prefetch_pin_owner(future, key))
                     for tier in tiers
                     for key, obj in tier
                 ]

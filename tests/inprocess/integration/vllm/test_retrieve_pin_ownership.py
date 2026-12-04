@@ -1311,6 +1311,67 @@ def test_engine_close_reclaims_unclaimed_event_and_existing_lease(cache_case):
     _assert_counts(cache_case.memory_objs, [0, 0, 0])
 
 
+@pytest.mark.parametrize("ending", ["cancel", "close", "retrieve"])
+def test_legacy_prefetch_preserves_cpu_pin_identity_until_retirement(
+    cache_case, ending
+):
+    engine, backend = cache_case.engine, cache_case.backend
+    manager = engine.storage_manager
+    leases = RetrievalLeases()
+    engine._repeat_retrieval_leases = leases
+    engine.async_loading = True
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True
+    )
+    manager.event_manager = engine.event_manager
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.async_serializer = SimpleNamespace(run=lambda coro, n: coro)
+    manager.async_lookup_server = SimpleNamespace(
+        send_response_to_scheduler=MagicMock()
+    )
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+
+    async def run():
+        token = leases.begin_lookup("A", 0)
+        assert token is not None
+        await manager.async_lookup_and_prefetch(
+            "A", [key], [0, CHUNK_SIZE], pin=True, repeat_lookup=(leases, token)
+        )
+        for _ in range(50):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            await asyncio.sleep(0.001)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        leases.finish_lookup("A", 0, token)
+
+    asyncio.run(run())
+    obj.ref_count_up()
+    assert backend.remove(key, force=True)
+    obj.pin()
+    if ending == "cancel":
+        engine.cleanup_memory_objs("A")
+    elif ending == "close":
+        engine.storage_manager = MagicMock()
+        engine.close()
+    else:
+        assert engine.retrieve(cache_case.tokens[:CHUNK_SIZE], req_id="A").all()
+        engine.lookup_unpin("A")
+    assert obj.metadata.pin_count == 1
+    assert obj.get_ref_count() == 1
+    obj.unpin()
+    obj.ref_count_down()
+
+
 def test_engine_close_retries_unclaimed_event_release(cache_case, monkeypatch):
     engine, backend = cache_case.engine, cache_case.backend
     engine._repeat_retrieval_leases = RetrievalLeases()

@@ -8,7 +8,7 @@ from typing import Any
 from lmcache.inprocess.v1.event_manager import (
     PREFETCH_PIN_OWNERSHIP_ATTR,
     EventType,
-    prefetch_owns_pin,
+    prefetch_pin_owner,
 )
 
 
@@ -172,7 +172,7 @@ class RetrievalLeases:
                     return None
                 tiers = future.result()
                 entries = [
-                    (item_key, obj, prefetch_owns_pin(future, item_key))
+                    (item_key, obj, prefetch_pin_owner(future, item_key))
                     for tier in tiers
                     for item_key, obj in tier
                 ]
@@ -180,7 +180,11 @@ class RetrievalLeases:
                 ownership = getattr(future, PREFETCH_PIN_OWNERSHIP_ATTR, {})
                 if pin_binder is not None:
                     for index, (item_key, obj, owns_pin) in enumerate(entries):
-                        if item_key in ownership and owns_pin:
+                        if (
+                            item_key in ownership
+                            and owns_pin
+                            and not hasattr(owns_pin, "release")
+                        ):
                             entries[index] = (item_key, obj, pin_binder(item_key, obj))
                             self._entries[key] = tuple(entries)
             return self.borrow(req_id, epoch)
