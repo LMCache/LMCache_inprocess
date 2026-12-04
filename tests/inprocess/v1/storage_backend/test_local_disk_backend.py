@@ -479,6 +479,64 @@ class TestGetBlockingCachePolicyUpdate:
         local_disk_backend.local_cpu_backend.memory_allocator.close()
 
 
+def test_cancelled_async_disk_get_waits_for_real_disk_read(
+    local_disk_backend, async_loop, monkeypatch
+):
+    backend = local_disk_backend
+    key = create_test_key(9876)
+    shape = torch.Size([2, 4, 1, 1])
+    payload = bytes(range(shape.numel() * torch.bfloat16.itemsize))
+    path = backend._key_to_path(key)
+    with open(path, "wb") as stream:
+        stream.write(payload)
+    backend.insert_key(
+        key,
+        size=len(payload),
+        shape=shape,
+        dtype=torch.bfloat16,
+        fmt=MemoryFormat.KV_2LTD,
+    )
+    entered, proceed = threading.Event(), threading.Event()
+    buffers = []
+    contents = []
+    original_read = backend.batched_async_load_bytes_from_disk
+
+    def delayed_read(**kwargs):
+        buffers.extend(kwargs["memory_objs"])
+        entered.set()
+        if not proceed.wait(5):
+            raise TimeoutError("test did not release disk read")
+        result = original_read(**kwargs)
+        contents.extend(bytes(obj.byte_array) for obj in result)
+        return result
+
+    monkeypatch.setattr(backend, "batched_async_load_bytes_from_disk", delayed_read)
+
+    async def run():
+        task = asyncio.create_task(backend.batched_get_non_blocking("A", [key]))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert buffers[0].metadata.pin_count == 1
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            proceed.set()
+
+    try:
+        async_loop.run_until_complete(run())
+        assert len(buffers) == 1
+        assert contents == [payload]
+        assert buffers[0].metadata.pin_count == 0
+        assert buffers[0].get_ref_count() == 0
+        assert backend.dict[key].pin_count == 0
+    finally:
+        backend.local_cpu_backend.memory_allocator.close()
+
+
 class TestBatchedGetBlocking:
     """Tests for the concurrent batched_get_blocking() override."""
 

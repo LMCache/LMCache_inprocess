@@ -151,7 +151,8 @@ cancellation when the second GET fails before the first task executes.
 Synchronous aggregate creation failure also cancels unstarted GETs and releases
 their pins, and a task-creation exception closes the unscheduled aggregate
 coroutine. A completed CPU GET is reclaimed if a later tier cannot start. Cancelled disk
-GETs wait for their shielded reads and reclaim staging buffers before returning.
+GETs wait for their shielded reads and reclaim staging buffers before returning;
+a temporary-file test checks the bytes actually read from disk.
 Tier event registration failures retain a completion callback to
 reclaim the prefetched objects.
 **Not yet completed:** duplicate-key ownership, split lookup in-flight shutdown,
