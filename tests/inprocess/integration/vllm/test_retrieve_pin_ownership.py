@@ -4816,3 +4816,145 @@ def test_p2p_repeat_copies_actual_sender_bytes(cache_case, monkeypatch, split, h
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("action", ["retrieve", "cleanup"])
+def test_remote_prefetch_preserves_independent_pin(
+    cache_case, monkeypatch, split, action
+):
+    # First Party
+    from lmcache.inprocess.v1.storage_backend.remote_backend import RemoteBackend
+
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.split_metadata_lookup = split
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        original.token_database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    response = SimpleNamespace(send_response_to_scheduler=MagicMock())
+    engine.post_init(async_lookup_server=response)
+    manager = engine.storage_manager
+    obj = create_test_memory_obj(shape=torch.Size([2, CHUNK_SIZE, 1, 1]))
+    obj.pin()  # Independent owner holds the original reference and pin.
+
+    class Connection:
+        def support_batched_async_contains(self):
+            return True
+
+        async def batched_async_contains(self, _lookup_id, _keys, _pin):
+            return 1
+
+        async def batched_get_non_blocking(self, _lookup_id, _keys):
+            obj.ref_count_up()
+            return [obj]  # Remote read transfers a reference, not a pin.
+
+    remote = RemoteBackend.__new__(RemoteBackend)
+    remote.config = config
+    remote.connection = Connection()
+    remote.local_cpu_backend = manager.local_cpu_backend
+    remote._mla_worker_id_as0_mode = False
+    manager.storage_backends["RemoteBackend-test"] = remote
+    epoch = 9 if split else 0
+    try:
+        engine.async_lookup_and_prefetch(
+            "A",
+            tokens=cache_case.tokens[:CHUNK_SIZE],
+            search_range=["RemoteBackend-test"],
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "A")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "A")
+            == EventStatus.DONE
+        )
+        if action == "retrieve":
+            assert engine.retrieve(
+                cache_case.tokens[:CHUNK_SIZE], req_id="A", lookup_epoch=epoch
+            ).all()
+            engine.lookup_unpin("A", epoch=epoch)
+        else:
+            assert engine.cleanup_memory_objs("A", epoch=epoch)
+        assert obj.metadata.pin_count == 1
+        assert obj.get_ref_count() == 1
+    finally:
+        manager.storage_backends.pop("RemoteBackend-test", None)
+        engine.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_split_start_failure_preserves_remote_independent_pin(cache_case, monkeypatch):
+    # First Party
+    from lmcache.inprocess.v1.storage_backend.remote_backend import RemoteBackend
+
+    manager = cache_case.engine.storage_manager
+    manager.config = SimpleNamespace(
+        split_metadata_lookup=True, enable_async_loading=True
+    )
+    manager._tier_state_lock = threading.RLock()
+    manager.tier_queue = TierWorkerQueue()
+    manager._tier_abort = {}
+    monkeypatch.setattr(manager, "_send_tier_ack", lambda *_args: None)
+    key, obj = cache_case.keys[0], cache_case.memory_objs[0]
+    assert cache_case.backend.pin(key)
+    remote = RemoteBackend.__new__(RemoteBackend)
+    first = TierRead(
+        backend=remote, keys=[key], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    second = TierRead(
+        backend=MagicMock(), keys=[], num_chunks=1, cum_chunk_lengths=[0, CHUNK_SIZE]
+    )
+    load = TierLoad(
+        num_chunks=2,
+        tiers=[first, second],
+        cum_chunk_lengths_total=[0, CHUNK_SIZE, 2 * CHUNK_SIZE],
+        tier_expected_chunks=[1, 1],
+        keys_per_chunk=1,
+        epoch=1,
+    )
+    assert manager.tier_queue.note_lookup("A", 2 * CHUNK_SIZE, load)[0]
+    assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
+    calls = 0
+
+    def schedule(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("second tier startup failed")
+        obj.ref_count_up()
+        future = asyncio.get_running_loop().create_future()
+        future.set_result([obj])
+        return future
+
+    monkeypatch.setattr(manager, "_schedule_prefetch_get", schedule)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="second tier startup failed"):
+            manager._launch_tier_get("A", load)
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert obj.get_ref_count() == 1 and obj.metadata.pin_count == 1
+    assert cache_case.backend.unpin(key)

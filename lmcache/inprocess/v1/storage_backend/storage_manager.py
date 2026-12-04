@@ -52,6 +52,7 @@ from lmcache.inprocess.v1.storage_backend.abstract_backend import (
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.local_disk_backend import LocalDiskBackend
 from lmcache.inprocess.v1.storage_backend.p2p_backend import P2PBackend
+from lmcache.inprocess.v1.storage_backend.remote_backend import RemoteBackend
 from lmcache.inprocess.v1.tier_pipeline import (
     TierLoad,
     TierRead,
@@ -1252,6 +1253,8 @@ class StorageManager:
                 )
                 if retain_current_cpu_pins:
                     loading_task.lmcache_pin_owners = lookup_lease
+                elif isinstance(backend, RemoteBackend):
+                    loading_task.lmcache_pin_owners = [False] * len(backend_keys)
                 loading_task.add_done_callback(
                     functools.partial(
                         self.prefetch_single_done_callback,
@@ -1712,6 +1715,8 @@ class StorageManager:
                 )
                 if transfer_spec.get("retain_lookup_pin_lease"):
                     loading_task.lmcache_pin_owners = lookup_lease
+                elif isinstance(tier.backend, RemoteBackend):
+                    loading_task.lmcache_pin_owners = [False] * len(tier.keys)
                 loading_tasks.append(loading_task)
             all_done = self._aggregate_prefetch(loading_tasks, loading_task_keys)
         except BaseException as error:
@@ -1736,9 +1741,18 @@ class StorageManager:
                                 exc_info=True,
                             )
                 else:
-                    self._release_prefetch_result(
-                        [list(zip(tier.keys, result, strict=False))]
+                    owners = getattr(done, "lmcache_pin_owners", None)
+                    entries = (
+                        list(zip(tier.keys, result, strict=False))
+                        if owners is None
+                        else [
+                            PrefetchEntry(key, obj, owner)
+                            for key, obj, owner in zip(
+                                tier.keys, result, owners, strict=False
+                            )
+                        ]
                     )
+                    self._release_prefetch_result([entries])
 
             try:
                 for tier, task in zip(load.tiers, loading_tasks, strict=False):
