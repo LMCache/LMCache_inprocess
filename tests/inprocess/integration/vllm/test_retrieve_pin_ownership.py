@@ -5985,7 +5985,8 @@ def test_vllm_layerwise_reports_missing_blocks_per_request(cache_case, monkeypat
                 obj.ref_count_down()
 
 
-def test_vllm_blending_passes_request_context(cache_case):
+@pytest.mark.parametrize("epoch", [0, 7])
+def test_vllm_blending_passes_request_context(cache_case, epoch):
     # First Party
     from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
         LMCacheConnectorMetadata,
@@ -5998,7 +5999,10 @@ def test_vllm_blending_passes_request_context(cache_case):
         request_configs={"tenant": "one"},
         slot_mapping=torch.arange(CHUNK_SIZE),
         load_spec=SimpleNamespace(
-            can_load=True, vllm_cached_tokens=0, lmcache_cached_tokens=CHUNK_SIZE
+            can_load=True,
+            vllm_cached_tokens=0,
+            lmcache_cached_tokens=CHUNK_SIZE,
+            lookup_epoch=epoch,
         ),
     )
     adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
@@ -6019,3 +6023,145 @@ def test_vllm_blending_passes_request_context(cache_case):
     kwargs = adapter.blender.blend.call_args.kwargs
     assert kwargs["req_id"] == "blend-request"
     assert kwargs["request_configs"] == {"tenant": "one"}
+    assert kwargs.get("lookup_epoch", 0) == epoch
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, split):
+    # First Party
+    from lmcache.inprocess.v1.token_database import SegmentTokenDatabase
+
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.use_layerwise = True
+    config.enable_blending = True
+    config.split_metadata_lookup = split
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    database = SegmentTokenDatabase.__new__(SegmentTokenDatabase)
+    database.__dict__.update(original.token_database.__dict__)
+    database.sep_tokens = torch.tensor([99])
+    database.sep_len = 1
+    tokens = [1, 2, 99, 3, 4]
+    request_configs = {"lmcache.tag.test": "tenant"}
+    keys = [
+        key
+        for _, _, key in database.process_tokens(
+            tokens=tokens, request_configs=request_configs
+        )
+    ]
+    assert len(keys) == 2
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    engine.num_layers = 2
+    engine.post_init(
+        async_lookup_server=SimpleNamespace(send_response_to_scheduler=MagicMock())
+    )
+    manager = engine.storage_manager
+    layer_keys = [key.split_layers(2) for key in keys]
+    payloads = {}
+    copied = []
+    try:
+        for chunk, row in enumerate(layer_keys):
+            for layer, key in enumerate(row):
+                obj = create_test_memory_obj(shape=torch.Size([2, 2, 1, 1]))
+                data = bytes([70 + chunk * 2 + layer]) * len(obj.byte_array)
+                obj.byte_array.cast("B")[:] = data
+                payloads[key] = data
+                manager.local_cpu_backend.submit_put_task(key, obj)
+                obj.ref_count_down()
+
+        def consumer(starts, ends, **kwargs):
+            assert starts == [0, 3] and ends == [2, 5]
+            assert kwargs["request_configs"] == request_configs
+            layers = []
+            copied.append(layers)
+            for _ in range(2):
+                objects = yield
+                layers.append([bytes(obj.byte_array) for obj in objects])
+            yield
+            yield
+
+        cache_case.connector.batched_to_gpu.side_effect = consumer
+        epoch = 7 if split else 0
+        engine.async_lookup_and_prefetch(
+            "blend",
+            tokens=tokens,
+            request_configs=request_configs,
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "blend")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "blend")
+            == EventStatus.DONE
+        )
+        monkeypatch.setattr(
+            manager,
+            "contains",
+            MagicMock(side_effect=AssertionError("unexpected lookup")),
+        )
+        monkeypatch.setattr(
+            manager,
+            "layerwise_batched_get",
+            MagicMock(side_effect=AssertionError("unexpected read")),
+        )
+        for _ in range(2):
+            steps = list(
+                engine.retrieve_layer(
+                    tokens,
+                    req_id="blend",
+                    lookup_epoch=epoch,
+                    request_configs=request_configs,
+                )
+            )
+            assert steps[-1].tolist() == [True, True, False, True, True]
+        expected = [[payloads[row[layer]] for row in layer_keys] for layer in range(2)]
+        assert copied == [expected, expected]
+
+        # First Party
+        from lmcache.inprocess.v1.compute.blend.blender import LMCBlender
+
+        blender = LMCBlender.__new__(LMCBlender)
+        blender.cache_engine = engine
+        blender.num_layers = 2
+        blender.layerwise_model = SimpleNamespace(
+            compute_layer=lambda _tokens: iter(range(2))
+        )
+        blender.metadata = SimpleNamespace(clean=MagicMock())
+        for _ in range(2):
+            steps = list(
+                blender.blend_layer(
+                    torch.tensor(tokens),
+                    req_id="blend",
+                    lookup_epoch=epoch,
+                    request_configs=request_configs,
+                )
+            )
+            assert len(steps) == 4
+        assert copied == [expected] * 4
+        assert blender.metadata.clean.call_count == 2
+        engine.lookup_unpin("blend", epoch=epoch)
+        assert not engine._repeat_retrieval_leases._entries
+    finally:
+        engine.close()

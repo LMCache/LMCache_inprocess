@@ -900,6 +900,11 @@ class LMCacheConnectorV1Impl:
                         vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
                         request_configs=request.request_configs,
                         req_id=request.req_id,
+                        **(
+                            {"lookup_epoch": request.load_spec.lookup_epoch}
+                            if getattr(request.load_spec, "lookup_epoch", 0)
+                            else {}
+                        ),
                     )
                 else:
                     layerwise_retriever = self.lmcache_engine.retrieve_layer(

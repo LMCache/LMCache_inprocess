@@ -124,10 +124,12 @@ Repeated retrieval is enabled by default for asynchronous local CPU storage
 with optional local disk, P2P, a standard `redis://` or `s3://` remote. Set
 `extra_config.experimental_repeat_retrieval` to Boolean `false` to retain
 single-use behavior. Layerwise async repeated retrieval is supported for local
-CPU, disk, P2P and standard Redis or S3. Blending, PD, other remote protocols,
-GDS, Maru, NIXL and plugin storage do not auto-enable repeated retrieval; enabling it in those
-configurations is rejected. Those configurations still
-need repeated-retrieval support and verification. Controlled P2P get tests
+CPU, disk, P2P and standard Redis or S3. Blending with layerwise retrieval
+also enables repeat retrieval; segmented local CPU prefetch and the blending
+generator have been tested with device and model substitutes. Blending with
+other backends and real GPU/vLLM remains unverified. PD, other remote protocols,
+GDS, Maru, NIXL, plugin storage and non-layerwise blending do not auto-enable
+repeated retrieval; explicitly enabling it in those configurations is rejected. Controlled P2P get tests
 cover engine/storage-manager handoff, sender request handling, data bytes,
 repeat reads and cleanup, including layerwise keys, using a controlled in-process transfer; real network
 and DMA remain unverified. Local Redis end-to-end tests cover repeated reads
@@ -226,8 +228,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   Related scheduling, concurrency and storage regressions passed 179 tests.
 - The allocatable-capacity API documents its allocator type and unknown-capacity
   behavior; 76 CPU allocator and tier scheduler regression tests passed.
-- Blending forwards request identity and configuration to layerwise retrieval;
-  related CPU and adapter regressions passed 317 tests, with 4 skipped.
+- Blending forwards request identity, configuration and epoch; local CPU
+  segmented prefetch can be read repeatedly through the blending generator.
+  Related regressions passed 400 tests, with 4 skipped; real GPU remains untested.
 - Async segmented lookups preserve separator positions in cumulative hit lengths;
   query and lifecycle regressions passed 129 tests, with 2 skipped.
 - Remaining: the wheel includes the existing TensorRT compatibility shim, which
