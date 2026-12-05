@@ -11,6 +11,7 @@ import pytest
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupAckMsg,
     LookupCleanupMsg,
+    LookupRequestMsg,
     LookupResponseMsg,
 )
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
@@ -142,3 +143,43 @@ def test_older_response_reader_ignores_new_worker_field():
     )
     old = msgspec.msgpack.decode(payload, type=OldResponse)
     assert old.lookup_id == "r" and old.num_hit_tokens == 4 and old.epoch == 3
+
+
+@pytest.mark.parametrize("with_lengths", [False, True])
+def test_server_passes_segment_lengths_and_accepts_old_messages(with_lengths):
+    message = LookupRequestMsg("r", [11, 22], [2, 4], chunk_lengths=[2, 3])
+    raw = msgspec.msgpack.decode(msgspec.msgpack.encode(message))
+    if not with_lengths:
+        raw.pop("chunk_lengths")
+    encoded = msgspec.msgpack.encode(raw)
+    decoded = msgspec.msgpack.decode(encoded, type=LookupRequestMsg)
+    assert decoded.chunk_lengths == ([2, 3] if with_lengths else None)
+    server = LMCacheAsyncLookupServer.__new__(LMCacheAsyncLookupServer)
+    server.running = True
+    server.lmcache_engine = SimpleNamespace(async_lookup_and_prefetch=MagicMock())
+
+    def recv(**_kwargs):
+        server.running = False
+        return encoded
+
+    server.pull_socket = SimpleNamespace(recv=recv)
+    server.process_requests_from_scheduler()
+    kwargs = server.lmcache_engine.async_lookup_and_prefetch.call_args.kwargs
+    assert ("chunk_lengths" in kwargs) is with_lengths
+    if with_lengths:
+        assert kwargs["chunk_lengths"] == [2, 3]
+
+
+def test_old_request_schema_ignores_optional_segment_lengths():
+    class OldRequest(msgspec.Struct, tag="LookupRequestMsg"):
+        lookup_id: str
+        hashes: list[int]
+        offsets: list[int]
+        request_configs: dict | None = None
+        epoch: int = 0
+
+    encoded = msgspec.msgpack.encode(
+        LookupRequestMsg("r", [11, 22], [2, 4], chunk_lengths=[2, 3])
+    )
+    decoded = msgspec.msgpack.decode(encoded, type=OldRequest)
+    assert decoded.lookup_id == "r" and decoded.offsets == [2, 4]

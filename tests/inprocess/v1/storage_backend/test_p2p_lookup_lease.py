@@ -1134,3 +1134,152 @@ def test_p2p_layerwise_short_final_chunk_allocates_each_layer():
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+def test_p2p_blending_allocates_actual_segment_lengths_per_layer():
+    peer = make_peer()
+    peer.config = SimpleNamespace(save_unfull_chunk=True, enable_blending=True)
+    peer.full_size_shapes = [torch.Size([8, 2, 1, 1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.KV_2TD
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+    peer._get_unfull_chunk_shapes = MagicMock(wraps=peer._get_unfull_chunk_shapes)
+    objects = [create_test_memory_obj() for _ in range(4)]
+    peer.local_cpu_backend = SimpleNamespace(allocate=MagicMock(side_effect=objects))
+    peer.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objs: list(range(len(objs)))
+    )
+    keys = [
+        layer
+        for chunk in (1, 2)
+        for layer in CacheEngineKey("test", 1, 0, chunk, torch.bfloat16).split_layers(2)
+    ]
+
+    class Socket:
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            return msgspec.msgpack.encode(BatchedLookupAndGetRetMsg(num_hit_chunks=4))
+
+    async def run():
+        peer.lookup_id_to_peer_mapping["r"] = ("peer", "cpu")
+        peer.target_peer_info_mapping = {
+            "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+        }
+        return await peer.batched_get_non_blocking(
+            "r",
+            keys,
+            {
+                "cum_chunk_lengths": [0, 2, 6],
+                "chunk_lengths": [2, 3],
+                "keys_per_chunk": 2,
+            },
+        )
+
+    try:
+        assert asyncio.run(run()) == objects
+        assert peer._get_unfull_chunk_shapes.call_args_list == [
+            call(2),
+            call(2),
+            call(3),
+            call(3),
+        ]
+        assert [
+            entry.args[0] for entry in peer.local_cpu_backend.allocate.call_args_list
+        ] == [
+            [torch.Size([2, 2, 1, 1])],
+            [torch.Size([2, 2, 1, 1])],
+            [torch.Size([3, 2, 1, 1])],
+            [torch.Size([3, 2, 1, 1])],
+        ]
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+@pytest.mark.parametrize("lengths", [None, [2], [2, 0], [2, True], [3, 3]])
+def test_p2p_blending_rejects_missing_or_invalid_segment_lengths(lengths):
+    peer = make_peer()
+    peer.config = SimpleNamespace(save_unfull_chunk=True, enable_blending=True)
+    peer.max_retry_count = 1
+    peer.local_cpu_backend = SimpleNamespace(allocate=MagicMock())
+    keys = [CacheEngineKey("test", 1, 0, chunk, torch.bfloat16) for chunk in (1, 2)]
+
+    async def run():
+        peer.lookup_id_to_peer_mapping["r"] = ("peer", "cpu")
+        peer.target_peer_info_mapping = {"peer": SimpleNamespace()}
+        with pytest.raises(ValueError, match="actual segment lengths"):
+            await peer.batched_get_non_blocking(
+                "r", keys, {"cum_chunk_lengths": [0, 2, 6], "chunk_lengths": lengths}
+            )
+
+    asyncio.run(run())
+    peer.local_cpu_backend.allocate.assert_not_called()
+
+
+def test_split_tiers_preserve_segment_lengths_across_backends():
+    manager = make_manager(None, split=True)
+
+    class Backend:
+        def __init__(self):
+            self.batched_async_contains = AsyncMock(return_value=2)
+
+    first, second = Backend(), Backend()
+    manager.get_active_storage_backends = lambda search_range=None: [
+        ("first", first),
+        ("second", second),
+    ]
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in range(4)]
+
+    async def run():
+        await manager.async_lookup_and_prefetch(
+            "r", keys, [0, 2, 6], keys_per_chunk=2, chunk_lengths=[2, 3], epoch=4
+        )
+        _, load = manager.tier_queue.take_next_fitting(lambda _: True)
+        assert [tier.chunk_lengths for tier in load.tiers] == [[2], [3]]
+        assert [tier.cum_chunk_lengths for tier in load.tiers] == [[0, 2], [2, 6]]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_segment_lengths_follow_each_backend_to_get(split):
+    manager = make_manager(None, split=split)
+
+    class Backend:
+        def __init__(self):
+            self.batched_async_contains = AsyncMock(return_value=2)
+
+    first, second = Backend(), Backend()
+    manager.get_active_storage_backends = lambda search_range=None: [
+        ("first", first),
+        ("second", second),
+    ]
+    manager._register_prefetch_event = MagicMock()
+    manager.prefetch_single_done_callback = MagicMock()
+    manager.prefetch_all_done_callback = MagicMock()
+    observed = []
+
+    def schedule(backend, lookup_id, keys, spec, chunks, lease):
+        observed.append((backend, spec["chunk_lengths"]))
+        return asyncio.create_task(asyncio.sleep(0, result=[]))
+
+    manager._schedule_prefetch_get = schedule
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in range(4)]
+
+    async def run():
+        await manager.async_lookup_and_prefetch(
+            "r", keys, [0, 2, 6], keys_per_chunk=2, chunk_lengths=[2, 3], epoch=4
+        )
+        if split:
+            _, load = manager.tier_queue.take_next_fitting(lambda _: True)
+            manager._launch_tier_get("r", load)
+        await asyncio.sleep(0.01)
+        assert observed == [(first, [2]), (second, [3])]
+
+    asyncio.run(run())

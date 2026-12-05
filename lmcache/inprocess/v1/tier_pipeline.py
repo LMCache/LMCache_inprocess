@@ -48,6 +48,7 @@ class TierRead:
     keys: list["CacheEngineKey"]
     num_chunks: int
     cum_chunk_lengths: list[int]
+    chunk_lengths: Optional[list[int]] = None
 
 
 @dataclass

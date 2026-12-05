@@ -6033,8 +6033,9 @@ def test_vllm_blending_passes_request_context(cache_case, epoch):
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("disk", [False, True])
 @pytest.mark.parametrize("missing_layer", [False, True])
+@pytest.mark.parametrize("wire", [False, True])
 def test_blending_segment_prefetch_retrieves_twice(
-    cache_case, monkeypatch, tmp_path, split, disk, missing_layer
+    cache_case, monkeypatch, tmp_path, split, disk, missing_layer, wire
 ):
     # First Party
     from lmcache.inprocess.v1.token_database import SegmentTokenDatabase
@@ -6120,9 +6121,15 @@ def test_blending_segment_prefetch_retrieves_twice(
 
         cache_case.connector.batched_to_gpu.side_effect = consumer
         epoch = 7 if split else 0
+        segments = list(database.process_tokens(tokens=tokens, make_key=False))
+        wire_query = {
+            "hashes": [item[2] for item in segments],
+            "offsets": [segments[0][1], segments[1][1] - segments[0][1]],
+            "chunk_lengths": [end - start for start, end, _ in segments],
+        }
         engine.async_lookup_and_prefetch(
             "blend",
-            tokens=tokens,
+            **(wire_query if wire else {"tokens": tokens}),
             request_configs=request_configs,
             search_range=["LocalDiskBackend" if disk else "LocalCPUBackend"],
             pin=True,

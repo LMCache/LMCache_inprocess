@@ -1651,6 +1651,7 @@ class LMCacheEngine:
         pin: bool = False,
         request_configs: Optional[dict] = None,
         epoch: int = 0,
+        chunk_lengths: Optional[list[int]] = None,
     ) -> None:
         """
         An async version of lookup + prefetch.
@@ -1659,10 +1660,16 @@ class LMCacheEngine:
         (1) sync lookup + sync retrieval (e.g., cpu)
         (2) sync lookup + async retrieval (e.g., disk)
         (3) async lookup + async retrieval (e.g., p2p)
+
+        ``chunk_lengths`` gives the actual token count of each segment, excluding
+        separators. It is required for P2P blending when only hashes and offsets
+        are supplied. A legacy hash-only request may omit it, but P2P blending
+        cannot allocate segment buffers for that request.
         """
         assert self.storage_manager is not None
         keys: list[CacheEngineKey] = []
         cum_chunk_lengths = [0]
+        derived_chunk_lengths = []
 
         if search_range is None:
             search_range = self.retrieve_locations
@@ -1686,10 +1693,36 @@ class LMCacheEngine:
             else:
                 keys.append(key)
             cum_chunk_lengths.append(end)
+            derived_chunk_lengths.append(end - start)
+
+        if chunk_lengths is not None:
+            if (
+                len(chunk_lengths) != len(derived_chunk_lengths)
+                or any(
+                    isinstance(length, bool)
+                    or not isinstance(length, int)
+                    or length <= 0
+                    for length in chunk_lengths
+                )
+                or any(
+                    actual > span
+                    for actual, span in zip(
+                        chunk_lengths, derived_chunk_lengths, strict=True
+                    )
+                )
+            ):
+                raise ValueError("chunk_lengths must fit each positive token span")
+        elif tokens is not None:
+            chunk_lengths = derived_chunk_lengths
 
         leases = getattr(self, "_repeat_retrieval_leases", None)
         token = None
         extra = {}
+        if (
+            getattr(getattr(self, "config", None), "enable_blending", False)
+            and chunk_lengths is not None
+        ):
+            extra["chunk_lengths"] = chunk_lengths
         if leases is not None:
             token = leases.begin_lookup(lookup_id, int(epoch))
             if token is None:

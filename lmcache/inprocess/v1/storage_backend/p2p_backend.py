@@ -692,9 +692,28 @@ class P2PBackend(StorageBackendInterface):
             num_chunks = keys_len // keys_per_chunk
             if len(cum_chunk_lengths) != num_chunks + 1:
                 raise ValueError("P2P chunk lengths do not match keys")
+            segment_lengths = transfer_spec.get("chunk_lengths")
+            blending = bool(getattr(self.config, "enable_blending", False))
+            if blending and (
+                not isinstance(segment_lengths, list)
+                or len(segment_lengths) != num_chunks
+                or any(
+                    isinstance(length, bool)
+                    or not isinstance(length, int)
+                    or length <= 0
+                    for length in segment_lengths
+                )
+                or any(
+                    length > cum_chunk_lengths[index + 1] - cum_chunk_lengths[index]
+                    for index, length in enumerate(segment_lengths)
+                )
+            ):
+                raise ValueError("P2P blending requires actual segment lengths")
             for idx, key in enumerate(keys):
                 chunk_index = idx // keys_per_chunk
-                if not self.config.save_unfull_chunk or chunk_index < num_chunks - 1:
+                if blending:
+                    shapes = self._get_unfull_chunk_shapes(segment_lengths[chunk_index])
+                elif not self.config.save_unfull_chunk or chunk_index < num_chunks - 1:
                     shapes = self.full_size_shapes
                 else:
                     shapes = self._get_unfull_chunk_shapes(

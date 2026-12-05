@@ -31,6 +31,8 @@ class LookupRequestMsg(AsyncLookupMsg):
     # Bumped when the scheduler retires a lookup. The worker echoes it so a
     # response from the previous prefix cannot be applied to the next one.
     epoch: int = 0
+    # Actual lengths exclude gaps such as blending separators.
+    chunk_lengths: Optional[list[int]] = None
 
     def describe(self) -> str:
         return (

@@ -235,8 +235,10 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   generator, including a missing-layer case. Missing segment blocks are reported
   to vLLM; 357 related tests passed and 4 skipped with model/device substitutes.
   Real GPU/vLLM behavior remains unverified.
-- Async segmented lookups preserve separator positions in cumulative hit lengths;
-  query and lifecycle regressions passed 129 tests, with 2 skipped.
+- Async segmented lookups preserve separator positions and send actual segment
+  lengths separately for P2P buffer allocation. Old requests lacking lengths
+  cannot use P2P blending; mixed-version workers need separate verification.
+  Focused regressions passed 192 tests and local IPC passed 2 tests.
 - Legacy lookup retains the failing worker after an ambiguous send error, so
   its response can be cleaned up; an unanswered send remains tracked. The
   existing worker-failure regressions are retained. Cleanup retries skip workers

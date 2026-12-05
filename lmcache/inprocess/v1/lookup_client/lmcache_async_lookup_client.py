@@ -316,11 +316,13 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         try:
             hashes: list[int] = []
             offsets = []
+            chunk_lengths = []
             previous_end = 0
-            for _start, end, hash_val in self.token_database.process_tokens(
+            for start, end, hash_val in self.token_database.process_tokens(
                 token_ids, make_key=False
             ):
                 hashes.append(hash_val)  # type: ignore[arg-type]
+                chunk_lengths.append(end - start)
                 # Include gaps such as CacheBlend separators so worker-side
                 # cumulative offsets still refer to the original token positions.
                 offsets.append(end - previous_end)
@@ -332,6 +334,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 offsets=offsets,
                 request_configs=request_configs,
                 epoch=epoch,
+                chunk_lengths=(
+                    chunk_lengths
+                    if getattr(getattr(self, "config", None), "enable_blending", False)
+                    or chunk_lengths != offsets
+                    else None
+                ),
             )
             msg_buf = msgspec.msgpack.encode(msg)
             for i in range(self.world_size):
@@ -934,6 +942,11 @@ class LMCacheAsyncLookupServer:
                         pin=True,
                         request_configs=msg.request_configs,
                         epoch=int(getattr(msg, "epoch", 0)),
+                        **(
+                            {"chunk_lengths": msg.chunk_lengths}
+                            if msg.chunk_lengths is not None
+                            else {}
+                        ),
                     )
 
                 elif isinstance(msg, LookupCleanupMsg):

@@ -911,6 +911,10 @@ def test_segment_lookup_preserves_token_positions(tokens, separator, expected_en
         )
     )
     assert [end for _, end, _ in rebuilt] == expected_ends
+    assert message["chunk_lengths"] == [
+        2,
+        len(tokens) - expected_ends[0] - len(separator),
+    ]
     assert message["offsets"] == [expected_ends[0], expected_ends[1] - expected_ends[0]]
 
 
@@ -923,6 +927,7 @@ def test_contiguous_lookup_offsets_remain_chunk_lengths():
     assert client.submit_lookup(list(range(8)), "chunks")
     message = msgspec.msgpack.decode(client.push_sockets[0].send.call_args.args[0])
     assert message["offsets"] == [4, 4]
+    assert message["chunk_lengths"] is None
 
 
 @pytest.mark.parametrize("failure", [zmq.Again(), RuntimeError("ambiguous send")])
@@ -1053,3 +1058,12 @@ def test_legacy_close_cannot_overtake_cleanup_in_progress():
     assert not worker.is_alive()
     client.close()
     client.ctx.term.assert_called_once()
+
+
+def test_blending_single_segment_sends_actual_length_without_gap():
+    client = make_client()
+    client.config = SimpleNamespace(enable_blending=True)
+    assert client.submit_lookup([1, 2, 3, 4], "single")
+    message = msgspec.msgpack.decode(client.push_sockets[0].send.call_args.args[0])
+    assert message["offsets"] == [4]
+    assert message["chunk_lengths"] == [4]

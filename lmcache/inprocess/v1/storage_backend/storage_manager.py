@@ -1060,6 +1060,7 @@ class StorageManager:
         split_lookup=None,
         legacy_reservation=None,
         tier_pre_registered: bool = False,
+        chunk_lengths: Optional[list[int]] = None,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -1075,6 +1076,8 @@ class StorageManager:
                 - chunk 2: 128 tokens (tokens 512-639)
             Then cum_chunk_lengths = [0, 256, 512, 640]
             Note: len(cum_chunk_lengths) = (len(keys) // keys_per_chunk) + 1
+        :param Optional[list[int]] chunk_lengths: Actual token counts for each
+            logical chunk, excluding separators between blending segments.
         :param Optional[list[str]] search_range: The range of storage backends
         to search in. Should be a subset of ["LocalCPUBackend",
         "LocalDiskBackend"] for now. If None, search in all backends.
@@ -1114,6 +1117,18 @@ class StorageManager:
                     f"len(keys)={len(keys)} is not a multiple of "
                     f"keys_per_chunk={keys_per_chunk}"
                 )
+            if chunk_lengths is not None and (
+                len(chunk_lengths) != len(keys) // keys_per_chunk
+                or any(
+                    isinstance(length, bool)
+                    or not isinstance(length, int)
+                    or length <= 0
+                    for length in chunk_lengths
+                )
+            ):
+                raise ValueError(
+                    "chunk_lengths must contain a positive length per chunk"
+                )
         except BaseException:
             if tier_pre_registered:
                 self.rollback_tier_lookup_start(lookup_id, int(epoch))
@@ -1128,6 +1143,9 @@ class StorageManager:
         # If we retrieve 2 chunks, the retrieved token count is:
         #     cum_chunk_lengths_total[2] = 512 tokens
         cum_chunk_lengths_total = cum_chunk_lengths[:]
+        remaining_chunk_lengths = (
+            chunk_lengths[:] if chunk_lengths is not None else None
+        )
         loading_tasks = []
         tier_expected_chunks = []
         # we also keep track of the keys for each tier and each chunk
@@ -1231,9 +1249,18 @@ class StorageManager:
                             cum_chunk_lengths=list(
                                 cum_chunk_lengths[: num_hit_chunks + 1]
                             ),
+                            chunk_lengths=(
+                                remaining_chunk_lengths[:num_hit_chunks]
+                                if remaining_chunk_lengths is not None
+                                else None
+                            ),
                         )
                     )
                     cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
+                    if remaining_chunk_lengths is not None:
+                        remaining_chunk_lengths = remaining_chunk_lengths[
+                            num_hit_chunks:
+                        ]
                     if num_total_hit_chunks == num_total_chunks:
                         break
                     keys = keys[num_hit_keys:]
@@ -1244,6 +1271,10 @@ class StorageManager:
                     "cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1],
                     "keys_per_chunk": keys_per_chunk,
                 }
+                if remaining_chunk_lengths is not None:
+                    transfer_spec["chunk_lengths"] = remaining_chunk_lengths[
+                        :num_hit_chunks
+                    ]
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
                     if retain_current_cpu_pins:
@@ -1272,6 +1303,8 @@ class StorageManager:
                 loading_task_keys.append(backend_keys)
 
                 cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
+                if remaining_chunk_lengths is not None:
+                    remaining_chunk_lengths = remaining_chunk_lengths[num_hit_chunks:]
 
                 if num_total_hit_chunks == num_total_chunks:
                     break
@@ -1707,6 +1740,8 @@ class StorageManager:
                     "cum_chunk_lengths": tier.cum_chunk_lengths,
                     "keys_per_chunk": load.keys_per_chunk,
                 }
+                if tier.chunk_lengths is not None:
+                    transfer_spec["chunk_lengths"] = tier.chunk_lengths
                 if lookup_lease is not None:
                     transfer_spec["lookup_pin_lease"] = lookup_lease
                     if load.retain_cpu_pin_leases and isinstance(
