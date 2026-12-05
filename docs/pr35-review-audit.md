@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | 1 | blocker | Unconditional pre-evict/drop drops every store when pre_evict_for_save returns 0 (PD, Maru, local_cpu off, hidden free list) | 容量不可测返回未知，适配器回退普通保存；PD 类型、CPU 热缓存关闭、单池和分层关闭均覆盖普通/逐层保存，已知零容量仍按准入跳过。相关回归 101 项通过、2 项跳过；PD 网络、GPU 与 vLLM 为替身，见 [验证计划](pr35-save-fallback-integration-plan.md) |
 | 2 | blocker | Prefetched buffers are never released when retrieve() is not called (can_load=False, layerwise, blending) | `test_pr35_unused_prefetch.py` 覆盖无法读取、逐层、blending、正在进行及缺失注意力元数据；普通引擎关闭的未消费结果和失败重试见 [计划](pr35-close-unconsumed-prefetch-plan.md)。远程预取独立 pin 保护已通过受控测试；S3 批量获取取消或启动失败时等待已启动下载再回收；大小不符、下载失败或取消的释放均可重试。真实 GPU/vLLM、S3 服务与全部并发交错尚未验证 |
-| 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | 上游 `5ce4eeb` 已合入当前分支；安装后分别使用 LMCache 0.5.9 和 dev `b9e597f` 的 CPU 构建，冒烟测试均为 6 项通过，dev 的两个命令入口帮助正常。vLLM 为替身，其他 Python 版本及 GitHub CI 仍未验证 |
+| 3 | blocker | Branch is not rebased onto main (#54 module-layout move); new test imports break on lmcache>=0.5.9 | PR 当前基线 `5ce4eeb` 已合入；最新代码在固定 LMCache `d1823b1` 的 Python 3.10/3.12/3.13 安装后 smoke 各 6 项通过，3.12 指定 CPU 回归 137 项通过。最新 dev `9a0f077` 的 CPU 构建叠加 wheel 后 smoke 6 项通过。真实 GPU 和 GitHub CI 未验证 |
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | 工作端取消与完成交接共用状态锁；新增 DONE 发布时并发取消测试，核对引用和 pin 各释放一次并保留另一持有者的 pin |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 预取池默认 0 并显式配置，磁盘并发可配置且有用户文档；真实 CPU 分配器满池测试可回收并分配 65 块。配置与保存相关回归 91 项通过，真实 GPU 未验证 |
 | 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 统计与命中率限制包装器转发分层协议，bypass 与外部客户端按邮件建议在配置时明确拒绝。配置、包装器及本机跨进程 ZeroMQ 组合回归 59 项通过；工作端引擎和统计记录器为替身，真实 vLLM/GPU 尚未验证 |
@@ -76,3 +76,5 @@
 - 2026-12-05 针对提交 `770aa7e` 重新构建并安装 wheel，在 `.git` 下的隔离运行目录按 CI Python 3.12 固定 LMCache 源码 `d1823b1` 执行：smoke 6 项通过，指定 CPU 测试 137 项通过、4 项按标记排除；两个命令入口的 `--help` 通过。依赖来自本地已准备环境，运行有 OpenTelemetry 弃用及 Prometheus 多进程标签警告，不代表 GitHub CI、GPU 或真实多机通过。
 
 - 2026-12-05 针对代码提交 `3b52491` 重新构建并安装 wheel，在独立 Python 3.12 环境以 CI 固定的 LMCache 源码 `d1823b1` CPU 构建运行：smoke 6 项、指定 CPU 测试 137 项通过，4 项按标记排除；两个命令入口帮助均通过。确认导入的是安装后的 in-process 包。存在 OpenTelemetry 弃用及 Prometheus 多进程标签警告；GitHub CI、真实 GPU 和多机尚未验证。
+
+- 2026-12-05 针对代码提交 `2536409`：固定源码 `d1823b1` 在 Python 3.10、3.12、3.13 的安装后 smoke 各 6 项及两个命令入口帮助均通过；3.12 另有 CI 指定 CPU 测试 137 项通过、4 项排除。上游 dev 最新提交 `9a0f077` 以 CPU 扩展构建，wheel 内容解压合并到隔离目录后 smoke 6 项及两个入口帮助通过。依赖由现有环境提供，不能等同于 GitHub CI 全新安装；真实 GPU 未验证。
