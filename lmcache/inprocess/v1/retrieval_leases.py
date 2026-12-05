@@ -248,7 +248,7 @@ class RetrievalLeases:
                 self.retire(req_id, current, remove=remove)
                 return None
             return event_manager.abandon_or_take_done(
-                EventType.LOADING, req_id, epoch=current or None
+                EventType.LOADING, req_id, epoch=current
             )
 
     def retire_or_adopt_event(
@@ -265,7 +265,7 @@ class RetrievalLeases:
                 self.retire(req_id, current, remove=remove)
                 return True
             future = event_manager.abandon_or_take_done(
-                EventType.LOADING, req_id, epoch=current or None
+                EventType.LOADING, req_id, epoch=current
             )
             if future is None:
                 return pending is not None

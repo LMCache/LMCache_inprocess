@@ -252,7 +252,7 @@ class EventManager:
                     return statuses[status].pop(event_id)
                 self._abandoned.add(future)
                 return None
-            if epoch is None:
+            if epoch is None or epoch == 0:
                 pending = self._pending_lookups.get((event_type, event_id))
                 if pending is not None:
                     pending.abandoned = True

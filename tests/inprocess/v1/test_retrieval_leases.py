@@ -521,3 +521,65 @@ def test_zero_epoch_retries_failed_lease_release(monkeypatch):
             obj.unpin()
         while obj.get_ref_count():
             obj.ref_count_down()
+
+
+def test_zero_epoch_does_not_take_new_event_after_epoch_selection(monkeypatch):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.lookup_pins = {}
+    engine._drain_after_host_return = MagicMock()
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        setattr(future, LOADING_EPOCH_ATTR, 2)
+        original = engine.event_manager.abandon_or_take_done
+
+        def publish_before_take(event_type, event_id, epoch=None):
+            assert engine.event_manager.add_event(event_type, event_id, future)[0]
+            engine.event_manager.update_event_status(
+                event_type, event_id, EventStatus.DONE
+            )
+            monkeypatch.setattr(engine.event_manager, "abandon_or_take_done", original)
+            return original(event_type, event_id, epoch=epoch)
+
+        monkeypatch.setattr(
+            engine.event_manager, "abandon_or_take_done", publish_before_take
+        )
+        assert engine.cleanup_memory_objs("r", epoch=0)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "r")
+            == EventStatus.DONE
+        )
+        assert obj.is_pinned and obj.get_ref_count() == 2
+        assert engine.cleanup_memory_objs("r", epoch=2)
+        assert not obj.is_pinned and obj.get_ref_count() == 1
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_zero_epoch_abandons_unversioned_pending_reservation():
+    events = EventManager()
+    leases = RetrievalLeases()
+    token = events.reserve_lookup(EventType.LOADING, "r")
+    assert token is not None
+    assert not leases.retire_or_adopt_event(events, "r", 0)
+    assert token.abandoned
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        assert events.register_reserved(EventType.LOADING, "r", token, future)
+        assert events.publish_or_take_abandoned(EventType.LOADING, "r", future)
+    finally:
+        loop.close()
