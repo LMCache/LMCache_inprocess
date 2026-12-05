@@ -209,7 +209,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   reports blocks missing from the final layerwise retrieval mask.
   Zero-epoch cleanup selects the current request generation across events and
   repeat-read leases and does not take a newer stamped event arriving during
-  cleanup. Lookup phase APIs document all six states and their return semantics. The
+  cleanup; worker cancellation uses that same selected generation. Lookup phase
+  APIs document all six states and their return semantics. The
   tier pipeline groups its public classes before module functions.
   Finished requests clear their preemption state directly and idempotently;
   the focused regression passed 68 tests and installed-wheel smoke passed 6.

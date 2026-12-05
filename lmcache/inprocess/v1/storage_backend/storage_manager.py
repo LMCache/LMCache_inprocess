@@ -1903,17 +1903,21 @@ class StorageManager:
             self._tier_open.discard(lookup_id)
 
     @_locked_tier_state
-    def abort_tier_load(self, lookup_id: str, epoch: int = 0) -> bool:
+    def abort_tier_load(
+        self, lookup_id: str, epoch: int = 0, *, exact_epoch: bool = False
+    ) -> bool:
         """Cancel a tier lookup or queued GET, deferring cleanup of active reads.
 
-        A nonzero epoch targets only that attempt. Return True when the
-        cancellation is handled without caller cleanup; False leaves completed
+        A nonzero epoch targets only that attempt. Zero targets the current
+        attempt unless ``exact_epoch`` is true, in which case it targets only
+        the unversioned attempt. Return True when the cancellation is handled
+        without caller cleanup; False leaves completed
         prefetch cleanup to the caller.
         """
         queue = getattr(self, "tier_queue", None)
         if queue is None:
             return False
-        if int(epoch) != 0:
+        if int(epoch) != 0 or exact_epoch:
             return self._abort_one_epoch(lookup_id, int(epoch))
         job = queue.drop_if_waiting(lookup_id)
         if job is not None:

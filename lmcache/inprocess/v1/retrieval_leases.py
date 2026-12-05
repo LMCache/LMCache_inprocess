@@ -252,11 +252,16 @@ class RetrievalLeases:
             )
 
     def retire_or_adopt_event(
-        self, event_manager, req_id: str, epoch: int, remove=None
+        self, event_manager, req_id: str, epoch: int, remove=None, epoch_out=None
     ):
-        """Retain unclaimed event ownership until all releases succeed."""
+        """Retain unclaimed event ownership until all releases succeed.
+
+        Append the selected generation to ``epoch_out`` when provided.
+        """
         with self._lock:
             current = self._current_epoch_locked(req_id, epoch, event_manager)
+            if epoch_out is not None:
+                epoch_out.append(current)
             key = (req_id, current)
             pending = self._pending.get(key)
             if pending is not None:

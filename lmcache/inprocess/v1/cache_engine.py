@@ -1911,12 +1911,14 @@ class LMCacheEngine:
             leases = getattr(self, "_repeat_retrieval_leases", None)
             future = None
             handled = False
+            selected_epoch = []
             if leases is not None:
                 handled = leases.retire_or_adopt_event(
                     self.event_manager,
                     lookup_id,
                     int(epoch),
                     remove=self._repeat_remove_callback(),
+                    epoch_out=selected_epoch,
                 )
             storage = getattr(self, "storage_manager", None)
             if leases is not None:
@@ -1928,7 +1930,11 @@ class LMCacheEngine:
             # event cleanup instead of leaving those pins held.
             if callable(abort):
                 try:
-                    if abort(lookup_id, epoch) and not handled:
+                    if leases is not None and isinstance(storage, StorageManager):
+                        aborted = abort(lookup_id, selected_epoch[0], exact_epoch=True)
+                    else:
+                        aborted = abort(lookup_id, epoch)
+                    if aborted and not handled:
                         return True
                 except Exception:
                     accepted = False

@@ -14,7 +14,7 @@
 | 4 | major | Unsynchronised abort state between lookup-server thread and storage loop allows a double release | 工作端取消与完成交接共用状态锁；新增 DONE 发布时并发取消测试，核对引用和 pin 各释放一次并保留另一持有者的 pin |
 | 5 | major | Benchmark-specific magic values change behaviour for everyone: 20GiB pool split and 32-chunk eviction cap | 显式预取池配置计划；移除 32 块预驱逐预算上限计划；磁盘预取并发显式配置计划 |
 | 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 统计与命中率限制包装器转发分层协议，bypass 与外部客户端按邮件建议在配置时明确拒绝。配置、包装器及本机跨进程 ZeroMQ 组合回归 59 项通过；工作端引擎和统计记录器为替身，真实 vLLM/GPU 尚未验证 |
-| 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | 零代次同时解析当前事件、在途请求及重复读取租约；测试覆盖新旧代次交错、选择后新事件到达、释放重试与旧协议。真实多机时序尚未验证 |
+| 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | 零代次同时解析当前事件、在途请求及重复读取租约；测试覆盖新旧代次交错、选择后新事件和工作端任务到达、释放重试与旧协议。真实多机时序尚未验证 |
 | 8 | major | Per-request tier dictionaries grow without bound | scheduler 代次清理及 worker 命中/未命中各 1,000 个请求的在途代次清理有回归；未匹配取消有 TTL、容量限制及指标，超限后迟到消息不再保证拦截。失败释放队列在持续故障时仍可能增长 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |
 | 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 磁盘部分读取前缀与准备失败回滚计划 |

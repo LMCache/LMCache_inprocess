@@ -18,7 +18,7 @@ from lmcache.inprocess.v1.event_manager import (
 )
 from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
-from lmcache.inprocess.v1.tier_pipeline import TierWorkerQueue
+from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierWorkerQueue
 from tests.inprocess.utils import create_test_memory_obj
 
 
@@ -583,3 +583,80 @@ def test_zero_epoch_abandons_unversioned_pending_reservation():
         assert events.publish_or_take_abandoned(EventType.LOADING, "r", future)
     finally:
         loop.close()
+
+
+def test_zero_epoch_cleanup_does_not_abort_new_worker_after_selection(monkeypatch):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.lookup_pins = {}
+    engine._drain_after_host_return = MagicMock()
+    manager = StorageManager.__new__(StorageManager)
+    manager._tier_state_lock = threading.RLock()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_active_epochs = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.tier_queue = TierWorkerQueue()
+    manager.storage_backends = {}
+    engine.storage_manager = manager
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("key", obj)]])
+        setattr(future, LOADING_EPOCH_ATTR, 2)
+        original = engine.event_manager.abandon_or_take_done
+
+        def publish_after_selection(event_type, event_id, epoch=None):
+            assert engine.event_manager.add_event(event_type, event_id, future)[0]
+            engine.event_manager.update_event_status(
+                event_type, event_id, EventStatus.DONE
+            )
+            load = TierLoad(1, [], [0, 4], [1], 1, epoch=2)
+            assert manager.tier_queue.note_lookup("r", 4, load)[0]
+            assert manager.tier_queue.take_next_fitting(lambda _: True) is not None
+            monkeypatch.setattr(engine.event_manager, "abandon_or_take_done", original)
+            return original(event_type, event_id, epoch=epoch)
+
+        monkeypatch.setattr(
+            engine.event_manager, "abandon_or_take_done", publish_after_selection
+        )
+        assert engine.cleanup_memory_objs("r", epoch=0)
+        assert manager.tier_queue.is_reading("r")
+        assert not manager._tier_abort
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "r")
+            == EventStatus.DONE
+        )
+        assert obj.is_pinned and obj.get_ref_count() == 2
+        manager.tier_queue.finish("r")
+        assert engine.cleanup_memory_objs("r", epoch=2)
+        assert not obj.is_pinned and obj.get_ref_count() == 1
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_exact_zero_epoch_cancels_legacy_waiting_worker():
+    manager = StorageManager.__new__(StorageManager)
+    manager._tier_state_lock = threading.RLock()
+    manager._tier_abort = {}
+    manager._tier_cancelled = {}
+    manager._tier_active_epochs = {}
+    manager._tier_open = set()
+    manager._tier_epoch_inflight = {}
+    manager.tier_queue = TierWorkerQueue()
+    load = TierLoad(1, [], [0, 4], [1], 1, epoch=0)
+    assert manager.tier_queue.note_lookup("r", 4, load)[0]
+    assert manager.abort_tier_load("r", 0, exact_epoch=True)
+    assert not manager.tier_queue.has_waiting()
