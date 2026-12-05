@@ -1283,3 +1283,53 @@ def test_segment_lengths_follow_each_backend_to_get(split):
         assert observed == [(first, [2]), (second, [3])]
 
     asyncio.run(run())
+
+
+def test_long_segment_budget_counts_layers_and_rounded_segment_size():
+    manager = make_manager(None, split=True)
+    manager.config.chunk_size = 4
+
+    class Backend:
+        def __init__(self):
+            self.batched_async_contains = AsyncMock(return_value=4)
+
+    backend = Backend()
+    manager.get_active_storage_backends = lambda search_range=None: [("peer", backend)]
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in range(4)]
+
+    async def run():
+        await manager.async_lookup_and_prefetch(
+            "r", keys, [0, 3, 13], keys_per_chunk=2, chunk_lengths=[3, 9], epoch=4
+        )
+        _, load = manager.tier_queue.take_next_fitting(lambda _: True)
+        assert load.num_chunks == 2
+        assert load.allocation_slots() == 8
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("include_second_tier", [False, True])
+def test_segment_budget_excludes_resident_cpu_tier(include_second_tier):
+    manager = make_manager(None, split=True)
+    manager.config.chunk_size = 4
+    cpu = LocalCPUBackend.__new__(LocalCPUBackend)
+    cpu.batched_async_contains = AsyncMock(return_value=2)
+
+    class Backend:
+        def __init__(self):
+            self.batched_async_contains = AsyncMock(return_value=2)
+
+    other = Backend()
+    manager.get_active_storage_backends = lambda search_range=None: (
+        [("cpu", cpu), ("disk", other)] if include_second_tier else [("cpu", cpu)]
+    )
+    keys = [CacheEngineKey("test", 1, 0, i, torch.bfloat16) for i in range(4)]
+
+    async def run():
+        await manager.async_lookup_and_prefetch(
+            "r", keys, [0, 3, 13], keys_per_chunk=2, chunk_lengths=[3, 9], epoch=4
+        )
+        _, load = manager.tier_queue.take_next_fitting(lambda _: True)
+        assert load.allocation_slots() == (6 if include_second_tier else 0)
+
+    asyncio.run(run())

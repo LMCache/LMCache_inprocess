@@ -247,6 +247,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   whose sends already succeeded; ambiguous failures can still be delivered twice.
   Client close retains connections while registered legacy cleanup is pending,
   and can be retried once responses and local sends complete.
+- Split-prefetch capacity counts layer objects and rounds long segments up,
+  while excluding CPU objects already resident. Fragmented free slots do not
+  guarantee a contiguous allocation; ordinary failure handling still applies.
 - Remaining: the wheel includes the existing TensorRT compatibility shim, which
   smoke tests require but the repository guidance does not currently list;
   resolve that packaging-guidance mismatch. Real GPU/vLLM, S3, RDMA and multi-host validation; repeat

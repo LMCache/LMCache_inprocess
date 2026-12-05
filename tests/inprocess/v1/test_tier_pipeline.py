@@ -218,10 +218,10 @@ def test_worker_claims_the_oldest_prefix_that_fits():
     assert claimed is not None
     assert claimed[0] == "small"
     assert queue.has_waiting() is True
-    assert queue.smallest_waiting_chunks() == 4
+    assert queue.smallest_waiting_slots() == 4
     assert queue.drop_if_waiting("large") is large
     assert queue.is_reading("small") is True
-    assert queue.smallest_waiting_chunks() is None
+    assert queue.smallest_waiting_slots() is None
 
 
 class _Request:
@@ -976,3 +976,67 @@ def test_new_lookup_drains_while_a_release_hold_is_set(patch_review_method):
     assert schedules == ["drain"]
     manager.notify_host_memory_returned()
     assert schedules == ["drain"]
+
+
+def test_layerwise_drain_requires_one_slot_per_layer(patch_review_method):
+    manager = _manager(True, _Backend(0))
+    manager._tier_release_hold = 0
+    manager._tier_drain_again = False
+    load = _load(2)
+    load.keys_per_chunk = 3
+    manager.tier_queue.note_lookup("r", 8, load)
+    free = {"bytes": 500}
+    launched = []
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: free["bytes"])
+    patch_review_method(manager, "_send_tier_ack", lambda *args, **kwargs: None)
+    patch_review_method(
+        manager, "_launch_tier_get", lambda req_id, _load: launched.append(req_id)
+    )
+    asyncio.run(manager._tier_drain_once())
+    assert launched == [] and manager._tier_release_hold == 600
+    free["bytes"] = 600
+    patch_review_method(
+        manager, "_schedule_tier_drain", lambda: asyncio.run(manager._tier_drain_once())
+    )
+    manager.notify_host_memory_returned()
+    assert launched == ["r"]
+
+
+def test_layerwise_drain_reserves_slots_for_each_started_request(patch_review_method):
+    manager = _manager(True, _Backend(0))
+    manager._tier_release_hold = 0
+    manager._tier_drain_again = False
+    for req_id in ("a", "b"):
+        load = _load(1)
+        load.keys_per_chunk = 3
+        manager.tier_queue.note_lookup(req_id, 4, load)
+    launched = []
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: 500)
+    patch_review_method(manager, "_send_tier_ack", lambda *args, **kwargs: None)
+    patch_review_method(
+        manager, "_launch_tier_get", lambda req_id, _load: launched.append(req_id)
+    )
+    asyncio.run(manager._tier_drain_once())
+    assert launched == ["a"]
+    assert manager.tier_queue.is_reading("a")
+    assert manager.tier_queue.has_waiting()
+
+
+def test_resident_cpu_hit_drains_with_no_free_slots(patch_review_method):
+    manager = _manager(True, _Backend(0))
+    manager._tier_release_hold = 0
+    manager._tier_drain_again = False
+    load = _load(1)
+    load.required_slots = 0
+    manager.tier_queue.note_lookup("resident", 4, load)
+    launched = []
+    patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: 0)
+    patch_review_method(manager, "_send_tier_ack", lambda *args, **kwargs: None)
+    patch_review_method(
+        manager, "_launch_tier_get", lambda req_id, _load: launched.append(req_id)
+    )
+    asyncio.run(manager._tier_drain_once())
+    assert launched == ["resident"]

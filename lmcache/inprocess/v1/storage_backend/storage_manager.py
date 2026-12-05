@@ -1350,6 +1350,26 @@ class StorageManager:
                         self._send_tier_ack(lookup_id, 0, "lookup", epoch)
                         self.tier_queue.note_lookup(lookup_id, 0, None)
                         return
+                    slot_budget = 0
+                    chunk_size = getattr(self.config, "chunk_size", None)
+                    for tier in deferred_tiers:
+                        # CPU hits already occupy their buffers; only reads
+                        # from other tiers need fresh staging allocations.
+                        if isinstance(tier.backend, LocalCPUBackend):
+                            continue
+                        if (
+                            tier.chunk_lengths is not None
+                            and isinstance(chunk_size, int)
+                            and not isinstance(chunk_size, bool)
+                            and chunk_size > 0
+                        ):
+                            slots = sum(
+                                (length + chunk_size - 1) // chunk_size
+                                for length in tier.chunk_lengths
+                            )
+                        else:
+                            slots = tier.num_chunks
+                        slot_budget += keys_per_chunk * slots
                     load = TierLoad(
                         num_chunks=num_total_hit_chunks,
                         tiers=deferred_tiers,
@@ -1361,6 +1381,7 @@ class StorageManager:
                         lookup_pin_leases=lookup_pin_leases,
                         retain_cpu_pin_leases=retain_cpu_pin_leases,
                         shutdown_leases=split_lookup[0] if split_lookup else None,
+                        required_slots=slot_budget,
                     )
                     accepted, replaced = self.tier_queue.note_lookup(
                         lookup_id, hit_tokens, load
@@ -1673,9 +1694,10 @@ class StorageManager:
                     chunk_bytes: Optional[int] = aligned,
                     free_now: Optional[int] = free,
                 ) -> bool:
-                    if chunk_bytes is None or free_now is None or load.num_chunks <= 0:
+                    slots = load.allocation_slots()
+                    if chunk_bytes is None or free_now is None or slots <= 0:
                         return True
-                    return free_now - reserved_bytes >= chunk_bytes * load.num_chunks
+                    return free_now - reserved_bytes >= chunk_bytes * slots
 
                 with self._tier_state_lock:
                     item = self.tier_queue.take_next_fitting(fits)
@@ -1688,7 +1710,7 @@ class StorageManager:
                         self._unpin_tier_load(load)
                         continue
                     if aligned is not None:
-                        reserved += aligned * load.num_chunks
+                        reserved += aligned * load.allocation_slots()
                     self._send_tier_ack(lookup_id, 0, "reading", load.epoch)
                     self._launch_tier_get(lookup_id, load)
                     started = True
@@ -1699,10 +1721,10 @@ class StorageManager:
                     return
                 self._tier_drain_again = False
                 continue
-            chunks = self.tier_queue.smallest_waiting_chunks()
+            slots = self.tier_queue.smallest_waiting_slots()
             hold = 0
-            if aligned is not None and chunks is not None and chunks > 0:
-                hold = aligned * chunks
+            if aligned is not None and slots is not None and slots > 0:
+                hold = aligned * slots
             free_now = self._preload_allocatable_bytes() if hold > 0 else None
             if (
                 not retried_for_net_free

@@ -65,6 +65,13 @@ class TierLoad:
     lookup_pin_leases: dict[Any, list[Any]] = field(default_factory=dict)
     retain_cpu_pin_leases: bool = False
     shutdown_leases: Any = None
+    required_slots: Optional[int] = None
+
+    def allocation_slots(self) -> int:
+        """Conservative count of full-chunk allocator slots for the prefix."""
+        if self.required_slots is not None:
+            return self.required_slots
+        return self.num_chunks * self.keys_per_chunk
 
 
 class TierWorkerQueue:
@@ -132,15 +139,18 @@ class TierWorkerQueue:
                 if status == STATUS_INIT and job is not None
             ]
 
-    def smallest_waiting_chunks(self) -> Optional[int]:
-        """Smallest queued prefix, in chunks. None when nothing is waiting."""
+    def smallest_waiting_slots(self) -> Optional[int]:
+        """Smallest queued prefix, in allocator slots; None when empty."""
         with self._lock:
             smallest: Optional[int] = None
             for status, job in self._entries.values():
-                if status != STATUS_INIT or job is None or job.num_chunks <= 0:
+                if status != STATUS_INIT or job is None:
                     continue
-                if smallest is None or job.num_chunks < smallest:
-                    smallest = int(job.num_chunks)
+                slots = job.allocation_slots()
+                if slots <= 0:
+                    continue
+                if smallest is None or slots < smallest:
+                    smallest = int(slots)
             return smallest
 
     def drop_if_waiting(self, req_id: str) -> Optional[TierLoad]:
