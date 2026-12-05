@@ -224,6 +224,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   that fails to close remains registered for retry instead of being replaced.
 - Tier scheduler capacity and drain tests restore patched methods after each test.
   Related scheduling, concurrency and storage regressions passed 179 tests.
+- The allocatable-capacity API documents its allocator type and unknown-capacity
+  behavior; 76 CPU allocator and tier scheduler regression tests passed.
 - Remaining: the wheel includes the existing TensorRT compatibility shim, which
   smoke tests require but the repository guidance does not currently list;
   resolve that packaging-guidance mismatch. Real GPU/vLLM, S3, RDMA and multi-host validation; repeat

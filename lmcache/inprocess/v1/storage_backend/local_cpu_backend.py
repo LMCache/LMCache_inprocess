@@ -1232,12 +1232,21 @@ class LocalCPUBackend(AllocatorBackendInterface):
         with lock:
             return aligned_free_slot_count(free_blocks, aligned_bytes)
 
-    def allocatable_bytes(self, allocator, aligned_bytes: int) -> Optional[int]:
-        """Bytes covered by one-chunk holes in ``allocator``.
+    def allocatable_bytes(
+        self, allocator: MemoryAllocatorInterface, aligned_bytes: int
+    ) -> Optional[int]:
+        """Count bytes usable for individually allocated chunks in a pool.
 
-        A hole smaller than ``aligned_bytes`` adds nothing. ``None`` means
-        the free list is hidden or the chunk size is unknown. Several holes
-        add, because ``allocate`` takes one chunk at a time.
+        Args:
+            allocator: Allocator whose free spans are inspected.
+            aligned_bytes: Size of one chunk including allocator alignment.
+
+        Returns:
+            Usable bytes across spans, ignoring fragments smaller than a
+            chunk; None if the size is non-positive or spans are unavailable.
+
+        Raises:
+            Exception: Propagates errors while inspecting allocator spans.
         """
         if aligned_bytes <= 0:
             return None
