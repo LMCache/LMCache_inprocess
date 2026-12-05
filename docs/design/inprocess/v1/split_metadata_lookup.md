@@ -10,8 +10,10 @@ lookup response identifies a cached prefix before slow-tier reads are admitted.
    scheduler and worker track the request through lookup, queued, reading, and
    preloaded states. A miss, timeout or unavailable capacity can cause normal
    recomputation.
-3. Once a prefix is admitted according to the available host-memory budget,
-   the worker starts prefetch. Completion is reported back to the scheduler.
+3. When host-memory capacity is measurable, the worker admits a prefix that
+   fits that budget and starts prefetch. If capacity cannot be measured, it
+   attempts the GET without a capacity check. Completion is reported back to
+   the scheduler.
 4. Retrieval consumes the prefetch result. Cancellation or request completion
    releases unconsumed buffers and pins; cleanup can be retried after failure.
    Split-mode generations distinguish responses from different attempts.
@@ -21,7 +23,9 @@ of the effective CPU capacity for prefetch, leaving the remainder for stores.
 The reservation is explicit and must fit within the effective capacity; it is
 not chosen from benchmark-specific sizes. Unsupported allocator combinations
 are rejected. The free-span calculation currently relies on upstream private
-allocator fields and falls back when they are unavailable.
+allocator fields. If these fields are unavailable, store admission uses the
+ordinary allocation path, while preload admission attempts the GET without a
+measured capacity check; the full prefix is not guaranteed to fit.
 
 Worker cleanup and protocol behavior have local regression coverage; real
 GPU/vLLM and multi-host execution have not yet been validated. Legacy messages

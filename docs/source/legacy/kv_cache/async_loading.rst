@@ -51,7 +51,9 @@ prefetch behavior described below. Local disk prefetch batch concurrency is
 controlled by ``extra_config.disk_prefetch_concurrency`` (default 128).
 
 The scheduler waits for, admits or treats an unavailable prefix as a miss based
-on its state and available capacity. A miss permits normal recomputation. The
+on its state and available capacity. When host capacity cannot be measured, the
+worker attempts the GET without a capacity check; the full prefix may not fit.
+A miss permits normal recomputation. The
 implementation has not been validated with real vLLM/GPU execution or all
 remote deployment configurations; see the repository README for current
 limitations. The protocol and ownership model are described in the
