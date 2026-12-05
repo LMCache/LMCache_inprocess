@@ -1287,51 +1287,42 @@ class StorageManager:
                             ),
                         )
                     )
-                    cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
+                else:
+                    # num_hit_chunks is only used for the multi serializer
+                    transfer_spec = {
+                        "cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1],
+                        "keys_per_chunk": keys_per_chunk,
+                    }
                     if remaining_chunk_lengths is not None:
-                        remaining_chunk_lengths = remaining_chunk_lengths[
-                            num_hit_chunks:
+                        transfer_spec["chunk_lengths"] = remaining_chunk_lengths[
+                            :num_hit_chunks
                         ]
-                    if num_total_hit_chunks == num_total_chunks:
-                        break
-                    keys = keys[num_hit_keys:]
-                    continue
-
-                # num_hit_chunks is only used for the multi serializer
-                transfer_spec = {
-                    "cum_chunk_lengths": cum_chunk_lengths[: num_hit_chunks + 1],
-                    "keys_per_chunk": keys_per_chunk,
-                }
-                if remaining_chunk_lengths is not None:
-                    transfer_spec["chunk_lengths"] = remaining_chunk_lengths[
-                        :num_hit_chunks
-                    ]
-                if lookup_lease is not None:
-                    transfer_spec["lookup_pin_lease"] = lookup_lease
-                    if retain_current_cpu_pins:
-                        transfer_spec["retain_lookup_pin_lease"] = True
-                loading_task = self._schedule_prefetch_get(
-                    backend,
-                    lookup_id,
-                    backend_keys,
-                    transfer_spec,
-                    num_hit_chunks,
-                    lookup_lease,
-                )
-                if retain_current_cpu_pins:
-                    loading_task.lmcache_pin_owners = lookup_lease
-                elif isinstance(backend, RemoteBackend):
-                    loading_task.lmcache_pin_owners = [False] * len(backend_keys)
-                loading_task.add_done_callback(
-                    functools.partial(
-                        self.prefetch_single_done_callback,
-                        keys=keys,
-                        backend_name=backend_name,
+                    if lookup_lease is not None:
+                        transfer_spec["lookup_pin_lease"] = lookup_lease
+                        if retain_current_cpu_pins:
+                            transfer_spec["retain_lookup_pin_lease"] = True
+                    loading_task = self._schedule_prefetch_get(
+                        backend,
+                        lookup_id,
+                        backend_keys,
+                        transfer_spec,
+                        num_hit_chunks,
+                        lookup_lease,
                     )
-                )
+                    if retain_current_cpu_pins:
+                        loading_task.lmcache_pin_owners = lookup_lease
+                    elif isinstance(backend, RemoteBackend):
+                        loading_task.lmcache_pin_owners = [False] * len(backend_keys)
+                    loading_task.add_done_callback(
+                        functools.partial(
+                            self.prefetch_single_done_callback,
+                            keys=keys,
+                            backend_name=backend_name,
+                        )
+                    )
 
-                loading_tasks.append(loading_task)
-                loading_task_keys.append(backend_keys)
+                    loading_tasks.append(loading_task)
+                    loading_task_keys.append(backend_keys)
 
                 cum_chunk_lengths = cum_chunk_lengths[num_hit_chunks:]
                 if remaining_chunk_lengths is not None:
