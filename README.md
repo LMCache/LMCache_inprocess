@@ -127,10 +127,9 @@ single-use behavior. Layerwise async repeated retrieval is supported for local
 CPU, disk, P2P and standard Redis or S3. Blending with layerwise retrieval
 also enables repeat retrieval; segmented local CPU prefetch and the blending
 generator have been tested on CPU and local disk with device and model
-substitutes, including a missing layer. The blending generator does not report
-the final retrieval mask to the vLLM adapter, so missing-block reporting is
-not yet verified or implemented for blending. Other backends and real
-GPU/vLLM remain unverified. PD, other remote protocols,
+substitutes, including a missing layer. The adapter reports missing segment
+blocks from the final retrieval mask, excluding separators and already-cached
+tokens. Other backends and real GPU/vLLM remain unverified. PD, other remote protocols,
 GDS, Maru, NIXL, plugin storage and non-layerwise blending do not auto-enable
 repeated retrieval; explicitly enabling it in those configurations is rejected. Controlled P2P get tests
 cover engine/storage-manager handoff, sender request handling, data bytes,
@@ -233,8 +232,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   behavior; 76 CPU allocator and tier scheduler regression tests passed.
 - Blending forwards request identity, configuration and epoch; local CPU
   segmented CPU and disk prefetch can be read repeatedly through the blending
-  generator, including a missing-layer case; 352 related tests passed and 4
-  skipped. Blending missing-block reporting and real GPU remain incomplete.
+  generator, including a missing-layer case. Missing segment blocks are reported
+  to vLLM; 357 related tests passed and 4 skipped with model/device substitutes.
+  Real GPU/vLLM behavior remains unverified.
 - Async segmented lookups preserve separator positions in cumulative hit lengths;
   query and lifecycle regressions passed 129 tests, with 2 skipped.
 - Remaining: the wheel includes the existing TensorRT compatibility shim, which

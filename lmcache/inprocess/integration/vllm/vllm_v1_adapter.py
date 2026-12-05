@@ -892,7 +892,7 @@ class LMCacheConnectorV1Impl:
                 # NOTE(Jiayi): Perform blending before layerwise prefix caching
                 if self.enable_blending:
                     # TODO(Jiayi): Need to make prefix caching and blending compatible
-                    self.blender.blend(
+                    retrieved_mask = self.blender.blend(
                         tokens[:lmcache_cached_tokens],
                         token_mask[:lmcache_cached_tokens],
                         kvcaches=kvcaches,
@@ -905,6 +905,33 @@ class LMCacheConnectorV1Impl:
                             if getattr(request.load_spec, "lookup_epoch", 0)
                             else {}
                         ),
+                    )
+                    expected_mask = torch.zeros_like(token_mask[:lmcache_cached_tokens])
+                    for (
+                        start,
+                        end,
+                        _,
+                    ) in self.lmcache_engine.token_database.process_tokens(
+                        tokens=tokens[:lmcache_cached_tokens],
+                        mask=token_mask[:lmcache_cached_tokens],
+                        request_configs=request.request_configs,
+                    ):
+                        expected_mask[start:end] = token_mask[start:end]
+                    if not isinstance(retrieved_mask, torch.Tensor) or (
+                        retrieved_mask.shape != expected_mask.shape
+                    ):
+                        logger.warning(
+                            "Blending returned an invalid retrieval mask for %s",
+                            request.req_id,
+                        )
+                        retrieved_mask = torch.zeros_like(expected_mask)
+                    self._invalid_block_ids.update(
+                        self.record_failed_blocks(
+                            request.req_id,
+                            expected_mask,
+                            retrieved_mask,
+                            slot_mapping[:lmcache_cached_tokens],
+                        )
                     )
                 else:
                     layerwise_retriever = self.lmcache_engine.retrieve_layer(

@@ -6016,7 +6016,11 @@ def test_vllm_blending_passes_request_context(cache_case, epoch):
     adapter._lmcache_chunk_size = CHUNK_SIZE
     adapter.use_layerwise = True
     adapter.enable_blending = True
-    adapter.blender = SimpleNamespace(blend=MagicMock())
+    adapter._invalid_block_ids = set()
+    adapter._block_size = 1
+    adapter.blender = SimpleNamespace(
+        blend=MagicMock(return_value=torch.ones(CHUNK_SIZE, dtype=torch.bool))
+    )
 
     adapter.start_load_kv(SimpleNamespace(attn_metadata=object()))
 
@@ -6183,6 +6187,11 @@ def test_blending_segment_prefetch_retrieves_twice(
                 )
             )
             assert len(steps) == 4
+            assert steps[-1].tolist() == (
+                [True, True, False, False, False]
+                if missing_layer
+                else [True, True, False, True, True]
+            )
         assert copied == [expected] * 4
         assert blender.metadata.clean.call_count == 2
         engine.lookup_unpin("blend", epoch=epoch)
@@ -6197,3 +6206,73 @@ def test_blending_segment_prefetch_retrieves_twice(
             )
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize(
+    ("cached", "returned", "expected_blocks"),
+    [
+        (0, [True, True, False, True, True], set()),
+        (0, [True, True, False, False, False], {13, 14}),
+        (2, [False, False, False, False, False], {13, 14}),
+        (0, None, {10, 11, 13, 14}),
+        (0, [True], {10, 11, 13, 14}),
+    ],
+)
+def test_blending_reports_missing_segment_blocks(
+    cache_case, cached, returned, expected_blocks
+):
+    # First Party
+    from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
+        LMCacheConnectorMetadata,
+        LMCacheConnectorV1Impl,
+    )
+    from lmcache.inprocess.v1.token_database import SegmentTokenDatabase
+
+    database = SegmentTokenDatabase.__new__(SegmentTokenDatabase)
+    database.__dict__.update(cache_case.engine.token_database.__dict__)
+    database.sep_tokens = torch.tensor([99])
+    database.sep_len = 1
+    request = SimpleNamespace(
+        req_id="segment",
+        token_ids=[1, 2, 99, 3, 4],
+        request_configs={"lmcache.tag.test": "tenant"},
+        slot_mapping=torch.tensor([10, 11, 12, 13, 14]),
+        load_spec=SimpleNamespace(
+            can_load=True, vllm_cached_tokens=cached, lmcache_cached_tokens=5
+        ),
+    )
+    second_request = SimpleNamespace(
+        req_id="other",
+        token_ids=[1, 2, 99, 3, 4],
+        request_configs=request.request_configs,
+        slot_mapping=torch.tensor([20, 21, 22, 23, 24]),
+        load_spec=SimpleNamespace(
+            can_load=True, vllm_cached_tokens=0, lmcache_cached_tokens=5
+        ),
+    )
+    adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    adapter._parent = SimpleNamespace(
+        _get_connector_metadata=lambda: LMCacheConnectorMetadata(
+            requests=[request, second_request]
+        )
+    )
+    adapter._manager = SimpleNamespace(
+        lmcache_engine=SimpleNamespace(token_database=database)
+    )
+    adapter._stats_monitor = MagicMock()
+    adapter.kv_caches = {"layer": torch.empty(1)}
+    adapter.device = "cpu"
+    adapter._lmcache_chunk_size = 1
+    adapter._block_size = 1
+    adapter._invalid_block_ids = set()
+    adapter.use_layerwise = True
+    adapter.enable_blending = True
+    result = None if returned is None else torch.tensor(returned, dtype=torch.bool)
+    adapter.blender = SimpleNamespace(
+        blend=MagicMock(
+            side_effect=[result, torch.tensor([True, True, False, True, True])]
+        )
+    )
+
+    adapter.start_load_kv(SimpleNamespace(attn_metadata=object()))
+    assert adapter._invalid_block_ids == expected_blocks
