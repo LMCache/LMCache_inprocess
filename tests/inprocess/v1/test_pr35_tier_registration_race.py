@@ -18,7 +18,7 @@ from lmcache.inprocess.v1.tier_pipeline import TierLoad, TierWorkerQueue
 from tests.inprocess.utils import create_test_memory_obj
 
 
-def test_cancel_waits_for_read_event_registration():
+def test_cancel_waits_for_read_event_registration(patch_review_method):
     obj = create_test_memory_obj()
     obj.pin()
     obj.ref_count_up()
@@ -50,8 +50,8 @@ def test_cancel_waits_for_read_event_registration():
         manager.async_lookup_server = SimpleNamespace(
             send_response_to_scheduler=MagicMock()
         )
-        manager._aligned_chunk_bytes = lambda: None
-        manager._send_tier_ack = MagicMock()
+        patch_review_method(manager, "_aligned_chunk_bytes", lambda: None)
+        patch_review_method(manager, "_send_tier_ack", MagicMock())
         load = TierLoad(
             num_chunks=1,
             tiers=[],
@@ -67,7 +67,7 @@ def test_cancel_waits_for_read_event_registration():
             assert proceed.wait(3)
             events.add_event(EventType.LOADING, lookup_id, future)
 
-        manager._launch_tier_get = launch
+        patch_review_method(manager, "_launch_tier_get", launch)
         engine = LMCacheEngine.__new__(LMCacheEngine)
         engine.event_manager = events
         engine.storage_manager = manager

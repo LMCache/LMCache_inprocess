@@ -183,7 +183,8 @@ retryable cleanup, repeated retrieval, cache-policy-aware eviction, and disk
 failure handling. Mail-identified allocator, scheduler, and lookup-wrapper helpers
 have type annotations;
 worker memory-release notifications use the lock initialized at startup;
-the repeat-retrieval test fixture initializes that lock as well.
+the repeat-retrieval test fixture initializes that lock as well. Targeted race
+and shutdown tests restore patched methods when each test ends.
 LFU batch eviction keeps unselected or ineligible layer groups
 in the policy index. Layerwise and blending prefetch account for per-layer buffer
 sizes; controlled tests cover local CPU and disk, Redis, loopback S3, P2P,

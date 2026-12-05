@@ -506,7 +506,7 @@ def test_close_discards_unpinned_queued_split_load():
     assert not manager.tier_queue.has_waiting()
 
 
-def test_close_blocks_while_split_drain_is_queued():
+def test_close_blocks_while_split_drain_is_queued(patch_review_method):
     # Standard
     from types import SimpleNamespace
     import asyncio
@@ -521,8 +521,8 @@ def test_close_blocks_while_split_drain_is_queued():
         manager._prefetch_closing = False
         manager._tier_drain_task = None
         manager._tier_drain_again = False
-        manager._aligned_chunk_bytes = lambda: 4
-        manager._preload_allocatable_bytes = lambda: 0
+        patch_review_method(manager, "_aligned_chunk_bytes", lambda: 4)
+        patch_review_method(manager, "_preload_allocatable_bytes", lambda: 0)
         manager.storage_backends = {}
         manager.thread = MagicMock()
         manager.thread.is_alive.return_value = False
