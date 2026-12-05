@@ -804,7 +804,7 @@ def test_empty_drain_does_not_rescan_when_rearmed(patch_review_method):
 
     patch_review_method(manager.tier_queue, "take_next_fitting", counting)
     patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
-    manager._preload_allocatable_bytes = lambda: 50
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: 50)
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 1
     assert manager._tier_release_hold == 800
@@ -824,9 +824,9 @@ def test_empty_drain_takes_the_prefix_when_net_free_appears(patch_review_method)
         return 50 if seen["n"] == 1 else 800
 
     patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
-    manager._preload_allocatable_bytes = free
+    patch_review_method(manager, "_preload_allocatable_bytes", free)
     launched: list[str] = []
-    manager._send_tier_ack = lambda *args, **kwargs: None
+    patch_review_method(manager, "_send_tier_ack", lambda *args, **kwargs: None)
     patch_review_method(
         manager, "_launch_tier_get", lambda lookup_id, load: launched.append(lookup_id)
     )
@@ -849,7 +849,7 @@ def test_empty_queue_does_not_retry_when_free_is_large(patch_review_method):
 
     patch_review_method(manager.tier_queue, "take_next_fitting", counting)
     patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
-    manager._preload_allocatable_bytes = lambda: 10_000
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: 10_000)
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 1
     assert manager._tier_release_hold == 0
@@ -868,7 +868,7 @@ def test_net_free_retry_does_not_loop_when_nothing_can_start(patch_review_method
 
     patch_review_method(manager.tier_queue, "take_next_fitting", never)
     patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
-    manager._preload_allocatable_bytes = lambda: 800
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: 800)
     asyncio.run(manager._tier_drain_once())
     assert passes["n"] == 2
     assert manager._tier_release_hold == 800
@@ -882,9 +882,9 @@ def test_net_free_drains_only_when_the_prefix_still_fits(patch_review_method):
     manager.tier_queue.note_lookup("r", 32, _load(8))
     free = {"n": 50}
     patch_review_method(manager, "_aligned_chunk_bytes", lambda: 100)
-    manager._preload_allocatable_bytes = lambda: free["n"]
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: free["n"])
     launched: list[str] = []
-    manager._send_tier_ack = lambda *args, **kwargs: None
+    patch_review_method(manager, "_send_tier_ack", lambda *args, **kwargs: None)
     patch_review_method(
         manager, "_launch_tier_get", lambda lookup_id, load: launched.append(lookup_id)
     )
@@ -897,7 +897,7 @@ def test_net_free_drains_only_when_the_prefix_still_fits(patch_review_method):
     asyncio.run(manager._tier_drain_once())
     assert manager._tier_release_hold == 800
     assert launched == []
-    manager._schedule_tier_drain = schedule
+    patch_review_method(manager, "_schedule_tier_drain", schedule)
     for _ in range(8):
         manager.notify_host_memory_returned()
     assert schedules["n"] == 0
@@ -962,13 +962,15 @@ def test_preload_allocatable_bytes_follows_preload_when_the_store_pool_is_full()
         LMCStatsMonitor.DestroyInstance()
 
 
-def test_new_lookup_drains_while_a_release_hold_is_set():
+def test_new_lookup_drains_while_a_release_hold_is_set(patch_review_method):
     manager = _manager(True, _Backend(0))
     manager._tier_release_hold = 800
     manager._tier_drain_again = False
-    manager._preload_allocatable_bytes = lambda: 10
+    patch_review_method(manager, "_preload_allocatable_bytes", lambda: 10)
     schedules: list[str] = []
-    manager._schedule_tier_drain = lambda: schedules.append("drain")
+    patch_review_method(
+        manager, "_schedule_tier_drain", lambda: schedules.append("drain")
+    )
     manager.tier_queue.note_lookup("n", 4, _load(1))
     manager._schedule_tier_drain()
     assert schedules == ["drain"]

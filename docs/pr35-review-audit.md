@@ -34,7 +34,7 @@
 | 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的 `cache_policy.get_evict_candidates`；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
 | 25 | minor | _tier_hbm_free goes stale within a schedule pass | 调度期间 HBM 空闲状态刷新计划；另见 vllm-hook 计划 |
 | 26 | minor | The submit_put failure branch has no test | 已覆盖提交失败、引用释放失败重试、容量与在途登记回滚；磁盘关闭在写线程结束后再次检查释放队列 |
-| 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；其他测试仍有直接赋值，需要继续逐处检查 |
+| 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度（含更名后的空闲容量方法）、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；相关调度、并发和存储回归 179 项通过。其他测试仍有直接赋值，需要继续逐处检查 |
 | 28 | minor | get_event_future may have no remaining callers | 项目内生产代码已无调用，但上游已有公开接口且测试用于检查事件；保留以免破坏外部使用者，不能证明仓库外无调用 |
 | 29 | minor | Contains pins keys that are then unpinned when a GET is already reading | 检查到同 ID 正在读取时在 contains 前返回；若读取在检查后启动，则释放本次新取得的 pin。对应状态、竞态和 CPU/磁盘/P2P 所有权回归 140 项通过；真实多机未验证 |
 | 30 | minor | TierLoad.tiers uses positional tuples | 分层加载条目命名和类型计划 |
