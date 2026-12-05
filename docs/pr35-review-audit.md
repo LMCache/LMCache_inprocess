@@ -51,7 +51,7 @@
 | 41 | minor | Reaches into private members of other classes and packages | 引擎已改用 `notify_host_memory_returned`；CPU 后端仍读取上游地址管理器的私有 `_explicit_list` 和 `_lock`。固定版 `d1823b1` 与 dev `9a0f077` 的公开 `get_free_size` 只给总字节数，不能区分碎片，不能准确替代可分配块数。缺少私有字段时回退普通分配；碎片、配置和回退回归 83 项通过。仍需上游公开空闲区间接口或其他可靠方案，其他私有访问也需核实 |
 | 42 | minor | Duplicated alignment helpers and imports inside functions | 邮件点名的对齐计算由 CPU 后端统一提供，`_chunk_size_bytes` 使用模块级导入；其他导入仍需逐项核实 |
 | 43 | minor | Stringly-typed protocol and weak typing on new APIs | 用途、响应 kind 和查询阶段已有明确类型；邮件点名的 serializer 和缺失磁盘 key 使用显式处理，磁盘预取缺失 shape/dtype 与写入缺失 tensor 也改为运行时校验，优化模式回归通过。其他接口仍需逐项核实 |
-| 44 | nit | Benchmark changelog prepended to package README | README 已删除逐次工作流水，保留简短完成与未完成状态；历史可在 Git 记录中查看 |
+| 44 | nit | Benchmark changelog prepended to package README | 已移除基准日志及后续重复的开发过程记录；README 保留简短完成与未完成状态，用户配置移至异步加载使用页，历史可在 Git 记录中查看 |
 
 ## 当前交付缺口（核对时点：2026-12-05）
 

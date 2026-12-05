@@ -50,6 +50,23 @@ rejected. Chunk-statistics and hit-rate-limit wrappers are supported. With
 prefetch behavior described below. Local disk prefetch batch concurrency is
 controlled by ``extra_config.disk_prefetch_concurrency`` (default 128).
 
+For supported async local CPU configurations, including optional local disk,
+P2P, standard ``redis://`` or ``s3://`` storage, repeated retrieval is enabled
+by default. Layerwise retrieval and layerwise blending are included. Set
+``extra_config.experimental_repeat_retrieval`` to ``false`` for single-use
+behavior. PD, GDS, Maru, NIXL, plugin storage, other remote protocols and
+non-layerwise blending do not enable it automatically and reject an explicit
+``true``. Real GPU/model, cross-host P2P and cloud S3 remain unverified.
+
+``extra_config.lookup_zmq_send_timeout_ms`` sets the positive scheduler-to-worker send
+timeout in milliseconds (default 1000). Unmatched split-mode cancellations
+are retained for at most 300 seconds and 8192 entries by default; the positive
+integer ``extra_config.tier_cancelled_epoch_ttl_seconds`` and
+``extra_config.tier_cancelled_epoch_limit`` adjust those limits. A request
+arriving after its cancellation record expires may run. In-flight cancellation
+records remain until completion. Legacy cleanup messages have no delivery
+acknowledgement or generation protection.
+
 The scheduler waits for, admits or treats an unavailable prefix as a miss based
 on its state and available capacity. When host capacity cannot be measured, the
 worker attempts the GET without a capacity check; the full prefix may not fit.
