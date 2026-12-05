@@ -118,6 +118,7 @@ class _SynchronousStorageManager(StorageManager):
         self._freeze_lock = threading.RLock()
         self._bypassed_backends: set[str] = set()
         self._bypass_lock = threading.RLock()
+        self._tier_release_lock = threading.Lock()
 
 
 @dataclass
