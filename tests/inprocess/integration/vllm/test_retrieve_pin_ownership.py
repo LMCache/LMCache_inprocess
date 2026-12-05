@@ -6027,7 +6027,11 @@ def test_vllm_blending_passes_request_context(cache_case, epoch):
 
 
 @pytest.mark.parametrize("split", [False, True])
-def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, split):
+@pytest.mark.parametrize("disk", [False, True])
+@pytest.mark.parametrize("missing_layer", [False, True])
+def test_blending_segment_prefetch_retrieves_twice(
+    cache_case, monkeypatch, tmp_path, split, disk, missing_layer
+):
     # First Party
     from lmcache.inprocess.v1.token_database import SegmentTokenDatabase
 
@@ -6037,6 +6041,8 @@ def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, spli
     config.use_layerwise = True
     config.enable_blending = True
     config.split_metadata_lookup = split
+    config.local_disk = str(tmp_path) if disk else None
+    config.max_local_disk_size = 1.0 if disk else 0
     config.extra_config = {}
     monkeypatch.setattr(
         LocalCPUBackend,
@@ -6078,15 +6084,27 @@ def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, spli
     try:
         for chunk, row in enumerate(layer_keys):
             for layer, key in enumerate(row):
-                obj = create_test_memory_obj(shape=torch.Size([2, 2, 1, 1]))
+                if missing_layer and chunk == 1 and layer == 1:
+                    continue
+                shape = torch.Size([2, 2, 1, 1])
+                obj = create_test_memory_obj(shape=shape)
                 data = bytes([70 + chunk * 2 + layer]) * len(obj.byte_array)
-                obj.byte_array.cast("B")[:] = data
                 payloads[key] = data
-                manager.local_cpu_backend.submit_put_task(key, obj)
+                if disk:
+                    backend = manager.storage_backends["LocalDiskBackend"]
+                    with open(backend._key_to_path(key), "wb") as stream:
+                        stream.write(data)
+                    backend.insert_key(
+                        key, len(data), shape, torch.bfloat16, MemoryFormat.KV_2TD
+                    )
+                else:
+                    obj.byte_array.cast("B")[:] = data
+                    manager.local_cpu_backend.submit_put_task(key, obj)
                 obj.ref_count_down()
 
         def consumer(starts, ends, **kwargs):
-            assert starts == [0, 3] and ends == [2, 5]
+            assert starts == ([0] if missing_layer else [0, 3])
+            assert ends == ([2] if missing_layer else [2, 5])
             assert kwargs["request_configs"] == request_configs
             layers = []
             copied.append(layers)
@@ -6102,6 +6120,7 @@ def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, spli
             "blend",
             tokens=tokens,
             request_configs=request_configs,
+            search_range=["LocalDiskBackend" if disk else "LocalCPUBackend"],
             pin=True,
             epoch=epoch,
         )
@@ -6135,8 +6154,13 @@ def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, spli
                     request_configs=request_configs,
                 )
             )
-            assert steps[-1].tolist() == [True, True, False, True, True]
-        expected = [[payloads[row[layer]] for row in layer_keys] for layer in range(2)]
+            assert steps[-1].tolist() == (
+                [True, True, False, False, False]
+                if missing_layer
+                else [True, True, False, True, True]
+            )
+        rows = layer_keys[:1] if missing_layer else layer_keys
+        expected = [[payloads[row[layer]] for row in rows] for layer in range(2)]
         assert copied == [expected, expected]
 
         # First Party
@@ -6163,5 +6187,13 @@ def test_blending_segment_prefetch_retrieves_twice(cache_case, monkeypatch, spli
         assert blender.metadata.clean.call_count == 2
         engine.lookup_unpin("blend", epoch=epoch)
         assert not engine._repeat_retrieval_leases._entries
+        if disk:
+            backend = manager.storage_backends["LocalDiskBackend"]
+            assert all(backend.dict[key].pin_count == 0 for key in payloads)
+        else:
+            backend = manager.local_cpu_backend
+            assert all(
+                backend.hot_cache[key].metadata.pin_count == 0 for key in payloads
+            )
     finally:
         engine.close()
