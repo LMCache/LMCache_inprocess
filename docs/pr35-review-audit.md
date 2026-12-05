@@ -17,7 +17,7 @@
 | 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | 零代次同时解析当前事件、在途请求及重复读取租约；测试覆盖新旧代次交错、选择后新事件和工作端任务到达、释放重试与旧协议。真实多机时序尚未验证 |
 | 8 | major | Per-request tier dictionaries grow without bound | scheduler 代次清理及 worker 命中/未命中各 1,000 个请求的在途代次清理有回归；未匹配取消有 TTL、容量限制及指标，超限后迟到消息不再保证拦截。失败释放队列在持续故障时仍可能增长 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |
-| 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 磁盘部分读取前缀与准备失败回滚计划 |
+| 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 缺键返回连续前缀；准备失败和取消回收暂存及磁盘 pin。真实临时文件、并发取消及失败释放重试相关 64 项回归通过；真实 GPU 尚未验证 |
 | 11 | major | Split-pool eviction ignores the configured cache policy | 分池淘汰遵循缓存策略计划 |
 | 12 | major | PR mixes six independent changes; split it | 用户明确决定暂不拆分，当前 PR 保持完整改动；维护者是否接受尚未知 |
 | 13 | major | Tier abort state is changed from two threads without a lock | 工作端 tier 状态交接使用 RLock；客户端响应、取消及 retire 使用客户端锁。竞态回归涵盖结果发布、读取注册和代次响应；真实多机运行尚未验证 |

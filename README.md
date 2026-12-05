@@ -193,7 +193,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   the engine-to-storage-manager repeat-read path. Failed CPU lookup pin rollbacks
   are retained for retry without affecting independently held pins; disk lookup
   pin rollbacks and failed disk prefetch buffer releases use the same retry
-  mechanism, including preparation failures and cancelled reads. Failed disk
+  mechanism, including preparation failures and cancelled reads. Disk-tail
+  cleanup tests verify failed pin releases are retried without affecting others. Failed disk
   write reference releases are retried after capacity and task rollback.
   Missing disk metadata and write tensors use explicit runtime validation,
   including when Python optimization disables assertions.

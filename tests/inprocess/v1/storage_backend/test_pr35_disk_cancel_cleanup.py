@@ -202,10 +202,16 @@ def test_failed_tail_cleanup_continues_to_other_buffers(monkeypatch, caplog):
             )
             == []
         )
-        assert "Failed to release disk buffer pin" in caplog.text
+        assert "Failed to release prefetch pin" in caplog.text
         assert [obj.get_ref_count() for obj in objects] == [1, 2, 1]
         assert [obj.metadata.pin_count for obj in objects] == [1, 2, 1]
         assert [metas[key].pin_count for key in keys] == [1, 1, 1]
+        queue = disk._disk_release_queue()
+        assert queue.pending_count() == 1
+        monkeypatch.setattr(objects[1], "unpin", original)
+        assert queue.retry()
+        assert [obj.get_ref_count() for obj in objects] == [1, 1, 1]
+        assert [obj.metadata.pin_count for obj in objects] == [1, 1, 1]
     finally:
         monkeypatch.setattr(objects[1], "unpin", original)
         disk._read_thread_pool.shutdown(wait=True)
