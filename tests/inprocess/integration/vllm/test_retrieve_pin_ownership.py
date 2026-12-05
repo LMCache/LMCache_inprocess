@@ -5983,3 +5983,39 @@ def test_vllm_layerwise_reports_missing_blocks_per_request(cache_case, monkeypat
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+def test_vllm_blending_passes_request_context(cache_case):
+    # First Party
+    from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
+        LMCacheConnectorMetadata,
+        LMCacheConnectorV1Impl,
+    )
+
+    request = SimpleNamespace(
+        req_id="blend-request",
+        token_ids=cache_case.tokens[:CHUNK_SIZE],
+        request_configs={"tenant": "one"},
+        slot_mapping=torch.arange(CHUNK_SIZE),
+        load_spec=SimpleNamespace(
+            can_load=True, vllm_cached_tokens=0, lmcache_cached_tokens=CHUNK_SIZE
+        ),
+    )
+    adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    adapter._parent = SimpleNamespace(
+        _get_connector_metadata=lambda: LMCacheConnectorMetadata(requests=[request])
+    )
+    adapter._manager = SimpleNamespace(lmcache_engine=cache_case.engine)
+    adapter._stats_monitor = MagicMock()
+    adapter.kv_caches = {"layer": torch.empty(1)}
+    adapter.device = "cpu"
+    adapter._lmcache_chunk_size = CHUNK_SIZE
+    adapter.use_layerwise = True
+    adapter.enable_blending = True
+    adapter.blender = SimpleNamespace(blend=MagicMock())
+
+    adapter.start_load_kv(SimpleNamespace(attn_metadata=object()))
+
+    kwargs = adapter.blender.blend.call_args.kwargs
+    assert kwargs["req_id"] == "blend-request"
+    assert kwargs["request_configs"] == {"tenant": "one"}
