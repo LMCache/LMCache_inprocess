@@ -154,6 +154,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._legacy_untracked_aborts: OrderedDict[str, float] = OrderedDict()
         self._legacy_retiring: set[str] = set()
         self._legacy_partial_ranks: dict[str, tuple[int, ...]] = {}
+        self._legacy_cleanup_remaining: dict[str, set[int]] = {}
         self.tier_admission: Optional[TierAdmission] = None
         self._tier_parts: dict[tuple[str, str], dict[int, int]] = {}
         self._tier_completed: set[tuple[str, str]] = set()
@@ -690,15 +691,22 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 return False
             self._legacy_retiring.add(lookup_id)
             ranks = getattr(self, "_legacy_partial_ranks", {}).get(lookup_id)
+            pending = getattr(self, "_legacy_cleanup_remaining", None)
+            if pending is None:
+                pending = self._legacy_cleanup_remaining = {}
+            remaining = pending.setdefault(
+                lookup_id, set(range(self.world_size) if ranks is None else ranks)
+            )
+            targets = tuple(sorted(remaining))
         try:
-            if ranks is not None:
+            for rank in targets:
                 self._send_cleanup_message(
-                    lookup_id, flags=zmq.NOBLOCK if nonblocking else 0, ranks=ranks
+                    lookup_id,
+                    flags=zmq.NOBLOCK if nonblocking else 0,
+                    ranks=(rank,),
                 )
-            elif nonblocking:
-                self._send_cleanup_message(lookup_id, flags=zmq.NOBLOCK)
-            else:
-                self._send_cleanup_message(lookup_id)
+                with self.lock:
+                    remaining.discard(rank)
         except Exception:
             logger.warning("Failed to send completed legacy cleanup", exc_info=True)
             with self.lock:
@@ -713,6 +721,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.aborted_lookups.discard(lookup_id)
             self._legacy_retiring.discard(lookup_id)
             getattr(self, "_legacy_partial_ranks", {}).pop(lookup_id, None)
+            getattr(self, "_legacy_cleanup_remaining", {}).pop(lookup_id, None)
         return True
 
     def retire_lookup(self, lookup_id: str) -> None:

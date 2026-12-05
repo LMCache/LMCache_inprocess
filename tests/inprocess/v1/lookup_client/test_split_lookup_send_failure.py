@@ -742,7 +742,9 @@ def test_legacy_abort_before_submission_retained_until_cleanup():
     client._send_cleanup_message.assert_not_called()
     client.reqs_status["r"] = 4
     client._cleanup_finished_aborted_lookups()
-    client._send_cleanup_message.assert_called_once_with("r")
+    assert [
+        call.kwargs["ranks"] for call in client._send_cleanup_message.call_args_list
+    ] == [(0,), (1,)]
     assert "r" not in client.aborted_lookups
     assert "r" not in client.reqs_status
 
@@ -921,3 +923,54 @@ def test_contiguous_lookup_offsets_remain_chunk_lengths():
     assert client.submit_lookup(list(range(8)), "chunks")
     message = msgspec.msgpack.decode(client.push_sockets[0].send.call_args.args[0])
     assert message["offsets"] == [4, 4]
+
+
+@pytest.mark.parametrize("failure", [zmq.Again(), RuntimeError("ambiguous send")])
+def test_legacy_cleanup_retries_only_unsent_workers(failure):
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status["r"] = 8
+    client.aborted_lookups.add("r")
+    client.push_sockets[1].send.side_effect = [failure, None]
+
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert client._legacy_cleanup_remaining["r"] == {1}
+    assert "r" in client.reqs_status
+    assert client.push_sockets[0].send.call_count == 1
+    assert client.push_sockets[1].send.call_count == 1
+
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
+    assert client.push_sockets[0].send.call_count == 1
+    assert client.push_sockets[1].send.call_count == 2
+    assert "r" not in client.reqs_status
+    assert "r" not in client._legacy_cleanup_remaining
+
+
+def test_legacy_concurrent_cleanup_has_one_sender():
+    client = make_client()
+    client.tier_admission = None
+    client.reqs_status["r"] = 8
+    client.aborted_lookups.add("r")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def first_send(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+
+    client.push_sockets[0].send.side_effect = first_send
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(client.retire_completed_legacy_lookup("r"))
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert not client.retire_completed_legacy_lookup("r")
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert results == [True]
+    assert all(socket.send.call_count == 1 for socket in client.push_sockets)
+    assert "r" not in client.reqs_status
