@@ -26,7 +26,7 @@
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
 | 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询覆盖 pending/queued/timeout/ready/miss，核对结果相同及清理消息不重复；异步 CPU/磁盘、本机 Redis、受控 P2P 和回环 HTTP 上真实 S3 客户端的重复读取已测试。GPU 复制为替身；vLLM 逐层适配器传递请求 ID、配置与代次，并按最终掩码上报缺失块，本地 CPU/磁盘、Redis、S3 和受控 P2P 逐层异步预取重复读取已支持；blending 请求 ID、配置和代次已传递给逐层读取，异步分段查询保留分隔符位置；本机 CPU/磁盘分段预取与 blending 生成器重复读取通过，含缺层前缀；生成器向适配器返回命中掩码，按分段位置排除分隔符和已缓存前缀后上报缺失块；CPU 替身回归覆盖缺层、无效掩码和多请求，真实 GPU 和其他 blending 后端未验证，其他远程后端、云 S3 和真实 P2P 网络未完成，显式关闭重复读取时仍为单次消费 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | `test_pr35_store_rollback.py` 对普通与逐层保存注入部分分配后失败，核对所有对象引用归零、真实 CPU 分配器空闲槽恢复、未执行 GPU 复制或提交、原有事件保留；含保存准入回退的相关回归 72 项通过。GPU 复制采用替身，真实设备未验证 |
-| 19 | minor | Other in-flight containers need the same safeguard | `LocalDiskWorker.prefetch_tasks` 是基线已有字段，项目内仅初始化、没有读写调用；旧协议未知/完成后的迟到响应已过滤并跟踪部分发送。同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，外部使用该字段不能排除 |
+| 19 | minor | Other in-flight containers need the same safeguard | `LocalDiskWorker.prefetch_tasks` 是基线已有字段，项目内仅初始化、没有读写调用；旧协议未知/完成后的迟到响应已过滤并跟踪部分发送；非超时发送错误将出错工作端视为可能收到请求并保留清理责任。同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，外部使用该字段不能排除 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。部分启动失败时 CPU 预取引用释放失败也进入重试队列；不能据此声称全部代码中的异常都已逐处核查 |
 | 21 | minor | Unused parameters, methods and fields are kept | 无用预算、前缀助手及 TierAdmission 只写入的 `_order` 已移除；磁盘 `write_back` 属上游已有公开签名而保留，取消跟踪仍有实际调用。其他项继续核对 |
 | 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |

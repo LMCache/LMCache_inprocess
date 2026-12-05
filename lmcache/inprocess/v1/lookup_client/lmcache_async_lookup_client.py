@@ -350,6 +350,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         pending.move_to_end(lookup_id)
                         self._prune_untracked_legacy_aborts_locked(time.monotonic())
             if self.tier_admission is None and attempted_send:
+                # A timeout guarantees that this socket did not accept the
+                # message. Other errors may occur after acceptance, so retain
+                # the failing rank until its response can be cleaned up.
+                if not isinstance(exc, zmq.Again):
+                    sent_ranks.append(i)
                 with self.lock:
                     if not hasattr(self, "_legacy_partial_ranks"):
                         self._legacy_partial_ranks = {}

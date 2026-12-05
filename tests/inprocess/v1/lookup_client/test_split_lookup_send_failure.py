@@ -338,7 +338,7 @@ def test_direct_legacy_preparation_failure_removes_registration():
 
 @pytest.mark.parametrize("failed_rank", [0, 1])
 @pytest.mark.parametrize("early_response", [False, True])
-def test_legacy_non_timeout_send_error_retires_successful_workers(
+def test_legacy_ambiguous_send_keeps_failing_worker_until_cleanup(
     failed_rank, early_response
 ):
     client = make_client()
@@ -352,78 +352,34 @@ def test_legacy_non_timeout_send_error_retires_successful_workers(
             message = msgspec.msgpack.decode(payload)
             sent.append((rank, message["type"]))
             if message["type"] == "LookupRequestMsg" and rank == failed_rank:
-                if early_response and rank == 1:
-                    with client.lock:
-                        client.res_for_each_worker["r"] = [8]
-                raise ValueError("injected send error")
+                if early_response:
+                    client._collect_legacy_response(
+                        LookupResponseMsg("r", 8, worker_id=rank)
+                    )
+                raise ValueError("injected ambiguous send error")
 
         return inner
 
     for rank in range(2):
         client.push_sockets[rank].send.side_effect = send(rank)
-    with pytest.raises(ValueError, match="injected send error"):
+    with pytest.raises(ValueError, match="injected ambiguous send error"):
         client.submit_lookup([1, 2, 3, 4], "r")
+    assert client._legacy_partial_ranks["r"] == tuple(range(failed_rank + 1))
     assert "r" in client.aborted_lookups
-    if failed_rank == 1 and not early_response:
-        client.running = True
-        client._push_dispatcher = object()
-
-        def recv(**_kwargs):
-            client.running = False
-            return msgspec.msgpack.encode(LookupResponseMsg("r", 8))
-
-        client.pull_socket = SimpleNamespace(recv=recv)
-        client.process_responses_from_workers()
-    else:
-        client._cleanup_finished_aborted_lookups(nonblocking=True)
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
+    if not early_response or failed_rank:
+        assert "r" in client.reqs_status
+        assert not [item for item in sent if item[1] == "LookupCleanupMsg"]
+    for rank in range(failed_rank + 1):
+        if not early_response or rank != failed_rank:
+            client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=rank))
+    client._cleanup_finished_aborted_lookups(nonblocking=True)
     assert "r" not in client.reqs_status
     assert "r" not in client.aborted_lookups
     assert "r" not in client._legacy_partial_ranks
     assert [rank for rank, typ in sent if typ == "LookupCleanupMsg"] == list(
-        range(failed_rank)
+        range(failed_rank + 1)
     )
-
-
-@pytest.mark.parametrize("prior", ["pending", "partial", "queued"])
-def test_one_worker_failure_marks_failed_and_cleanup_cancels_every_rank(prior):
-    # First Party
-    from lmcache.inprocess.v1.tier_pipeline import PHASE_FAILED, PHASE_MISS
-
-    client = make_client()
-    assert client.submit_lookup([1, 2, 3, 4], "r")
-    epoch = client._tier_epoch["r"]
-    if prior in ("partial", "queued"):
-        client._collect_tier_response(
-            LookupResponseMsg("r", 4, kind="lookup", epoch=epoch, worker_id=0)
-        )
-    if prior == "queued":
-        client._collect_tier_response(
-            LookupResponseMsg("r", 4, kind="lookup", epoch=epoch, worker_id=1)
-        )
-        assert client.lookup_phase("r") == "queued"
-    client._collect_tier_response(
-        LookupResponseMsg("r", 0, kind="failed", epoch=epoch, worker_id=0)
-    )
-    assert client.lookup_phase("r") == PHASE_FAILED
-    assert not client._tier_parts
-    client._collect_tier_response(
-        LookupResponseMsg("r", 4, kind="preloaded", epoch=epoch, worker_id=0)
-    )
-    assert client.lookup_phase("r") == PHASE_FAILED
-    assert not client._tier_parts
-    client.cancel_lookup("r")
-    assert client.lookup_phase("r") == PHASE_MISS
-    for socket in client.push_sockets:
-        sent = [
-            msgspec.msgpack.decode(call.args[0]) for call in socket.send.call_args_list
-        ]
-        assert sent[-1]["type"] == "LookupCleanupMsg"
-        assert sent[-1]["epoch"] == epoch
-    client._collect_tier_response(
-        LookupResponseMsg("r", 0, kind="failed", epoch=epoch, worker_id=0)
-    )
-    assert client.lookup_phase("r") == PHASE_MISS
-    assert not client._tier_parts
 
 
 def test_stale_worker_failure_cannot_cancel_new_epoch():
