@@ -765,6 +765,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self._retry_tier_cleanups(force=True)
             return
         with self.lock:
+            if not getattr(self, "running", True):
+                raise RuntimeError("Cannot cancel lookup after client has stopped")
             self.aborted_lookups.add(lookup_id)
             pending = getattr(self, "_legacy_untracked_aborts", None)
             if pending is None:
@@ -814,7 +816,15 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         if self.thread is threading.current_thread():
             raise RuntimeError("Cannot close async lookup client from its own thread")
         self._retry_tier_cleanups(force=True)
+        if self.tier_admission is None:
+            self._cleanup_finished_aborted_lookups(nonblocking=True)
         with self.lock:
+            if self.tier_admission is None and (
+                getattr(self, "_legacy_retiring", set())
+                or getattr(self, "_legacy_cleanup_remaining", {})
+                or any(key in self.reqs_status for key in self.aborted_lookups)
+            ):
+                raise RuntimeError("Cannot close with pending legacy cleanups")
             if getattr(self, "_tier_cleanup_pending", {}):
                 # Keep the receive thread running so acknowledgements can arrive.
                 raise RuntimeError("Cannot close with pending tier cleanups")

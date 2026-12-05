@@ -974,3 +974,82 @@ def test_legacy_concurrent_cleanup_has_one_sender():
     assert results == [True]
     assert all(socket.send.call_count == 1 for socket in client.push_sockets)
     assert "r" not in client.reqs_status
+
+
+def _legacy_client_ready_to_close():
+    client = make_client()
+    client.tier_admission = None
+    client.running = True
+    client.thread = MagicMock()
+    client.thread.is_alive.return_value = False
+    client.pull_socket = MagicMock()
+    client.ctx = MagicMock()
+    for socket in client.push_sockets:
+        socket.close = MagicMock()
+    return client
+
+
+def test_legacy_close_waits_for_aborted_lookup_response():
+    client = _legacy_client_ready_to_close()
+    client.reqs_status["r"] = None
+    client.aborted_lookups.add("r")
+    with pytest.raises(RuntimeError, match="pending legacy cleanups"):
+        client.close()
+    assert client.running
+    client.ctx.term.assert_not_called()
+    for rank in range(2):
+        client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=rank))
+    client.close()
+    assert not client.running
+    assert all(socket.send.call_count == 1 for socket in client.push_sockets)
+    client.ctx.term.assert_called_once()
+    with pytest.raises(RuntimeError, match="client has stopped"):
+        client.cancel_lookup("late")
+
+
+def test_legacy_close_retry_preserves_cleanup_send_progress():
+    client = _legacy_client_ready_to_close()
+    client.reqs_status["r"] = 8
+    client.aborted_lookups.add("r")
+    client.push_sockets[1].send.side_effect = [zmq.Again(), None]
+    with pytest.raises(RuntimeError, match="pending legacy cleanups"):
+        client.close()
+    assert client.running and client._legacy_cleanup_remaining["r"] == {1}
+    client.close()
+    assert client.push_sockets[0].send.call_count == 1
+    assert client.push_sockets[1].send.call_count == 2
+    client.ctx.term.assert_called_once()
+
+
+def test_legacy_close_ignores_untracked_abort():
+    client = _legacy_client_ready_to_close()
+    client.cancel_lookup("not-sent")
+    client.close()
+    client.ctx.term.assert_called_once()
+
+
+def test_legacy_close_cannot_overtake_cleanup_in_progress():
+    client = _legacy_client_ready_to_close()
+    client.reqs_status["r"] = 8
+    client.aborted_lookups.add("r")
+    entered, release = threading.Event(), threading.Event()
+
+    def send(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+
+    client.push_sockets[0].send.side_effect = send
+    worker = threading.Thread(target=client.retire_completed_legacy_lookup, args=("r",))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        with pytest.raises(RuntimeError, match="pending legacy cleanups"):
+            client.close()
+        assert client.running
+        client.ctx.term.assert_not_called()
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    client.close()
+    client.ctx.term.assert_called_once()
