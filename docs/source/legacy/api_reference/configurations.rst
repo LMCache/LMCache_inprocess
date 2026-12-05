@@ -44,7 +44,7 @@ Basic cache settings that control the core functionality of LMCache.
      - Preload pool size in GiB within the effective CPU cache capacity. Default: 0 (single pool). A positive value requires local CPU caching, async loading and split metadata lookup; P2P, CPU NIXL and io_uring allocator modes do not support it.
    * - split_metadata_lookup
      - LMCACHE_SPLIT_METADATA_LOOKUP
-     - Split metadata lookup from asynchronous preload when async loading is enabled. Scheduler bypass, chunk statistics, hit/miss limiting and external lookup clients are not supported with this mode.
+     - Split metadata lookup from asynchronous preload when async loading is enabled. Default: false. Requires async loading to take effect. Chunk statistics and hit/miss limiting are supported; scheduler bypass and external lookup clients are not supported when both flags are enabled. See :doc:`../kv_cache/async_loading`.
    * - local_cpu_use_hugepages
      - LMCACHE_LOCAL_CPU_USE_HUGEPAGES
      - Whether to use Linux hugepages (2 MB) for CPU-pinned KV cache memory. Not compatible with P2P mode or shared memory (multiprocess). Requires pre-allocated hugepages (``sysctl vm.nr_hugepages``). Values: true/false. Default: false

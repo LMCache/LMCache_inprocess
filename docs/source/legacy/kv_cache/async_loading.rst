@@ -23,10 +23,44 @@ Key change of components in this feature include:
 - Cache engine async API entrypoints
 - vLLM adapter integration points
 
+Split metadata lookup
+---------------------
+
+The optional split mode reports the cached prefix before starting slow-tier
+reads. It is disabled by default. Enable it in the LMCache YAML configuration:
+
+.. code-block:: yaml
+
+   local_cpu: true
+   max_local_cpu_size: 20
+   enable_async_loading: true
+   split_metadata_lookup: true
+   preload_pool_size: 0  # GiB; 0 keeps a single shared CPU pool
+
+Set ``LMCACHE_CONFIG_FILE`` to the configuration file. A positive
+``preload_pool_size`` reserves that many GiB within the effective CPU cache
+capacity for preload and must be smaller than that capacity. It requires local
+CPU storage and both flags above. P2P, CPU NIXL, io_uring and injected allocator
+configurations do not support a separate pool. There is no automatic 8/12 GiB
+split for a 20 GiB cache.
+
+When both flags are enabled, scheduler bypass and external lookup clients are
+rejected. Chunk-statistics and hit-rate-limit wrappers are supported. With
+``split_metadata_lookup`` false, asynchronous loading uses the existing eager
+prefetch behavior described below. Local disk prefetch batch concurrency is
+controlled by ``extra_config.disk_prefetch_concurrency`` (default 128).
+
+The scheduler waits for, admits or treats an unavailable prefix as a miss based
+on its state and available capacity. A miss permits normal recomputation. The
+implementation has not been validated with real vLLM/GPU execution or all
+remote deployment configurations; see the repository README for current
+limitations. The protocol and ownership model are described in the
+`in-process split lookup design <../../../design/inprocess/v1/split_metadata_lookup.md>`_.
+
 Principle and Theory
 --------------------
 
-At a high level, ``async_loading`` decouples scheduler-side lookup from worker-side prefetch/retrieval, allowing overlap between I/O and computation while preserving prefix-based correctness.
+With split metadata lookup disabled, ``async_loading`` decouples scheduler-side lookup from worker-side prefetch/retrieval, allowing overlap between I/O and computation while preserving prefix-based correctness.
 
 - The scheduler sends lookup requests with token chunk hashes and offsets.
 - Worker-side servers perform tiered ``batched_async_contains`` over available backends and eagerly launch non-blocking batched get operations for hit prefixes.
