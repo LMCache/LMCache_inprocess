@@ -1067,3 +1067,73 @@ def test_blending_single_segment_sends_actual_length_without_gap():
     message = msgspec.msgpack.decode(client.push_sockets[0].send.call_args.args[0])
     assert message["offsets"] == [4]
     assert message["chunk_lengths"] == [4]
+
+
+def test_legacy_response_timeout_stays_miss_through_late_cleanup():
+    client = make_client()
+    client.tier_admission = None
+    client.config = SimpleNamespace(lookup_timeout_ms=1)
+    client.lookup_backoff_time = 0
+    client.reqs_status["r"] = None
+    client.first_lookup_time["r"] = time.time() - 1
+
+    assert client.lookup_cache("r") == 0
+    assert client.lookup_cache("r") == 0
+    assert client.lookup([1, 2, 3, 4], "r") == 0
+    assert all(socket.send.call_count == 0 for socket in client.push_sockets)
+    for rank in range(2):
+        client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=rank))
+    assert client.lookup_cache("r") == 0
+    assert "r" not in client.reqs_status
+    assert client.lookup_cache("r") == 0
+    client.clear_lookup_status("r")
+    assert client.lookup_cache("r") == -1
+
+
+@pytest.mark.parametrize("failed_rank", [0, 1])
+def test_legacy_send_timeout_stays_miss_until_scheduler_advances(failed_rank):
+    client = make_client()
+    client.tier_admission = None
+    client.lookup_backoff_time = 0
+    client.push_sockets[failed_rank].send.side_effect = zmq.Again()
+    assert client.lookup([1, 2, 3, 4], "r") == 0
+    counts = [socket.send.call_count for socket in client.push_sockets]
+    client.push_sockets[failed_rank].send.side_effect = None
+    assert client.lookup_cache("r") == 0
+    assert client.lookup([1, 2, 3, 4], "r") == 0
+    assert [socket.send.call_count for socket in client.push_sockets] == counts
+    for rank in range(failed_rank):
+        client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=rank))
+    client._cleanup_finished_aborted_lookups()
+    assert client.lookup_cache("r") == 0
+    client.clear_lookup_status("r")
+    assert client.lookup_cache("r") == -1
+
+
+def test_legacy_timeout_advance_keeps_cleanup_until_late_response():
+    client = make_client()
+    client.tier_admission = None
+    client.config = SimpleNamespace(lookup_timeout_ms=1)
+    client.lookup_backoff_time = 0
+    client.reqs_status["r"] = None
+    client.first_lookup_time["r"] = time.time() - 1
+    assert client.lookup_cache("r") == 0
+    client.clear_lookup_status("r")
+    assert client.lookup_cache("r") is None
+    for rank in range(2):
+        client._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=rank))
+    client._cleanup_finished_aborted_lookups()
+    assert client.lookup_cache("r") == -1
+
+
+def test_legacy_timeout_abort_releases_result_marker():
+    client = make_client()
+    client.tier_admission = None
+    client.config = SimpleNamespace(lookup_timeout_ms=1)
+    client.lookup_backoff_time = 0
+    client.reqs_status["r"] = None
+    client.first_lookup_time["r"] = time.time() - 1
+    assert client.lookup_cache("r") == 0
+    client.cancel_lookup("r")
+    assert "r" not in client._legacy_misses
+    assert "r" in client.aborted_lookups

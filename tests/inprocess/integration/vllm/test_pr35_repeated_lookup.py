@@ -136,3 +136,30 @@ def test_same_schedule_pass_uses_current_hbm_availability(missing):
     )
     assert admission.phase("second") == "pending"
     client._send_cleanup_message.assert_called_once()
+
+
+def test_legacy_timeout_repeated_scheduler_lookup_stays_miss():
+    # First Party
+    from tests.inprocess.v1.lookup_client.test_split_lookup_send_failure import (
+        make_client,
+    )
+
+    client = make_client()
+    client.tier_admission = None
+    client.config = SimpleNamespace(lookup_timeout_ms=1)
+    client.lookup_backoff_time = 0
+    client.reqs_status["request"] = None
+    client.first_lookup_time["request"] = time.time() - 1
+    impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    impl._manager = SimpleNamespace(lookup_client=client)
+    impl.config = SimpleNamespace(
+        split_metadata_lookup=False, enable_async_loading=True, min_retrieve_tokens=0
+    )
+    impl.kv_role = "kv_both"
+    impl._max_tokens_per_load = 0
+    impl.load_specs = {}
+    request = SimpleNamespace(request_id="request", num_tokens=12)
+
+    assert impl.get_num_new_matched_tokens(request, 0) == 0
+    assert impl.get_num_new_matched_tokens(request, 0) == 0
+    assert all(socket.send.call_count == 0 for socket in client.push_sockets)

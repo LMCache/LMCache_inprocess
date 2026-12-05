@@ -154,6 +154,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._legacy_untracked_aborts: OrderedDict[str, float] = OrderedDict()
         self._legacy_retiring: set[str] = set()
         self._legacy_partial_ranks: dict[str, tuple[int, ...]] = {}
+        self._legacy_misses: set[str] = set()
         self._legacy_cleanup_remaining: dict[str, set[int]] = {}
         self.tier_admission: Optional[TierAdmission] = None
         self._tier_parts: dict[tuple[str, str], dict[int, int]] = {}
@@ -249,6 +250,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self._cleanup_finished_aborted_lookups()
 
         with self.lock:
+            if lookup_id in getattr(self, "_legacy_misses", ()):
+                return 0
             if (
                 lookup_id in getattr(self, "_legacy_retiring", ())
                 or lookup_id in self.aborted_lookups
@@ -275,6 +278,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         self.config.lookup_timeout_ms // 1000,
                     )
                     self.aborted_lookups.add(lookup_id)
+                    if not hasattr(self, "_legacy_misses"):
+                        self._legacy_misses = set()
+                    self._legacy_misses.add(lookup_id)
                     self.first_lookup_time.pop(lookup_id, None)
                     return 0
 
@@ -306,6 +312,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             # an unsolicited or already retired request.
             with self.lock:
                 self._prune_untracked_legacy_aborts_locked(time.monotonic())
+                if lookup_id in getattr(self, "_legacy_misses", ()):
+                    return False
                 if lookup_id not in self.reqs_status:
                     self.reqs_status[lookup_id] = None
                     self.first_lookup_time[lookup_id] = time.time()
@@ -493,10 +501,16 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         request_configs: Optional[dict] = None,
     ) -> Optional[int]:
         try:
-            self.submit_lookup(
+            submitted = self.submit_lookup(
                 token_ids, lookup_id=lookup_id, request_configs=request_configs
             )
+            if not submitted and self.tier_admission is None:
+                return 0
         except LegacyLookupSendTimeout:
+            with self.lock:
+                if not hasattr(self, "_legacy_misses"):
+                    self._legacy_misses = set()
+                self._legacy_misses.add(lookup_id)
             logger.warning(
                 "Legacy lookup send timed out for %s; recomputing", lookup_id
             )
@@ -653,6 +667,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         with self.lock:
+            getattr(self, "_legacy_misses", set()).discard(lookup_id)
             if lookup_id in getattr(
                 self, "_legacy_retiring", ()
             ) or lookup_id in getattr(self, "aborted_lookups", ()):
@@ -775,6 +790,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         with self.lock:
             if not getattr(self, "running", True):
                 raise RuntimeError("Cannot cancel lookup after client has stopped")
+            getattr(self, "_legacy_misses", set()).discard(lookup_id)
             self.aborted_lookups.add(lookup_id)
             pending = getattr(self, "_legacy_untracked_aborts", None)
             if pending is None:

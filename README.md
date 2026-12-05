@@ -87,9 +87,9 @@ same worker socket dispatcher used by queries; request IDs remain reserved
 while cleanup sends are pending or retrying. Worker PUSH sends have a finite
 timeout (default 1000 ms), configurable with the positive integer extra config
 `lookup_zmq_send_timeout_ms`; split lookup send timeouts fall back to a cache
-miss for that request. Legacy lookup also returns a miss and retains the ID
-until the workers that received the partial lookup have replied and their
-cleanup messages have been queued. Lost or duplicate legacy replies can
+miss for that request. Legacy lookup returns a stable miss on timeout until the
+scheduler advances the request, and retains the ID until workers that received
+the lookup have replied and their cleanup messages have been queued. Lost or duplicate legacy replies can
 prevent or compromise safe ID reuse. CPU tests include a real client
 and a separate local ZeroMQ worker process with a stub storage engine.
 
