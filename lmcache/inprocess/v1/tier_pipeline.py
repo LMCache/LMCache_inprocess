@@ -185,13 +185,12 @@ class TierWorkerQueue:
 
 
 class TierAdmission:
-    """Scheduler-side phases, in the order lookups were offered."""
+    """Scheduler-side phases and generations for offered lookups."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._phase: dict[str, LookupPhase] = {}
         self._preloaded: dict[str, int] = {}
-        self._order: list[str] = []
         self._generation: dict[str, int] = {}
         self._generation_counter = 0
         self._offered_at: dict[str, float] = {}
@@ -207,7 +206,6 @@ class TierAdmission:
             self._generation[key] = self._generation_counter
             self._phase[key] = PHASE_PENDING
             self._offered_at[key] = time.monotonic()
-            self._order.append(key)
             return True
 
     def generation(self, req_id: str) -> int:
@@ -329,7 +327,6 @@ class TierAdmission:
         self._phase.pop(key, None)
         self._preloaded.pop(key, None)
         self._offered_at.pop(key, None)
-        self._order = [item for item in self._order if item != key]
 
 
 def admission_tokens(

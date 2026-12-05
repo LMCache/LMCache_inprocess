@@ -23,7 +23,8 @@ def test_completed_ids_do_not_leave_generation_entries(finish):
         getattr(admission, finish)(req_id)
     assert not admission._generation
     assert not admission._phase
-    assert not admission._order
+    assert not admission._offered_at
+    assert not admission._preloaded
 
 
 def test_reused_id_ignores_old_ack_after_clear():

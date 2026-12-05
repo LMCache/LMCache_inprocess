@@ -212,7 +212,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   repeat-read leases and does not take a newer stamped event arriving during
   cleanup; worker cancellation uses that same selected generation. Lookup phase
   APIs document all six states and their return semantics. The
-  tier pipeline groups its public classes before module functions.
+  tier pipeline groups its public classes before module functions. Admission
+  keeps only request state used for scheduling.
   Finished requests clear their preemption state directly and idempotently;
   the focused regression passed 68 tests and installed-wheel smoke passed 6.
   S3 batch cancellation waits for started downloads before releasing buffers;

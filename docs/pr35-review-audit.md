@@ -28,7 +28,7 @@
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | `test_pr35_store_rollback.py` 对普通与逐层保存注入部分分配后失败，核对所有对象引用归零、真实 CPU 分配器空闲槽恢复、未执行 GPU 复制或提交、原有事件保留；含保存准入回退的相关回归 72 项通过。GPU 复制采用替身，真实设备未验证 |
 | 19 | minor | Other in-flight containers need the same safeguard | `LocalDiskWorker.prefetch_tasks` 是基线已有字段，项目内仅初始化、没有读写调用；旧协议未知/完成后的迟到响应已过滤并跟踪部分发送。同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，外部使用该字段不能排除 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。部分启动失败时 CPU 预取引用释放失败也进入重试队列；不能据此声称全部代码中的异常都已逐处核查 |
-| 21 | minor | Unused parameters, methods and fields are kept | 删除审查指出的无用预算与前缀助手计划；仍需逐项核对 |
+| 21 | minor | Unused parameters, methods and fields are kept | 无用预算、前缀助手及 TierAdmission 只写入的 `_order` 已移除；磁盘 `write_back` 属上游已有公开签名而保留，取消跟踪仍有实际调用。其他项继续核对 |
 | 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |
 | 23 | minor | StorageManager re-derives the aligned chunk size | 统一保存与预取 chunk 对齐计划 |
 | 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的 `cache_policy.get_evict_candidates`；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
