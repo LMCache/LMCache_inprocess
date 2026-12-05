@@ -238,7 +238,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - Async segmented lookups preserve separator positions in cumulative hit lengths;
   query and lifecycle regressions passed 129 tests, with 2 skipped.
 - Legacy lookup retains the failing worker after an ambiguous send error, so
-  its response can be cleaned up; an unanswered send remains tracked.
+  its response can be cleaned up; an unanswered send remains tracked. The
+  existing worker-failure regressions are retained; lookup tests passed 54 cases.
 - Remaining: the wheel includes the existing TensorRT compatibility shim, which
   smoke tests require but the repository guidance does not currently list;
   resolve that packaging-guidance mismatch. Real GPU/vLLM, S3, RDMA and multi-host validation; repeat
