@@ -238,7 +238,9 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 - Async segmented lookups preserve separator positions and send actual segment
   lengths separately for P2P buffer allocation. Old requests lacking lengths
   cannot use P2P blending; mixed-version workers need separate verification.
-  Focused regressions passed 192 tests and local IPC passed 2 tests.
+  Controlled P2P tests cover engine-to-backend segment prefetch, repeated reads,
+  partial hits and cleanup; real network and GPU remain unverified. Related
+  regressions passed 428 tests with 2 skipped.
 - Legacy lookup retains the failing worker after an ambiguous send error, so
   its response can be cleaned up; an unanswered send remains tracked. The
   existing worker-failure regressions are retained. Cleanup retries skip workers

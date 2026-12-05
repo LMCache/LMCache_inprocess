@@ -6283,3 +6283,166 @@ def test_blending_reports_missing_segment_blocks(
 
     adapter.start_load_kv(SimpleNamespace(attn_metadata=object()))
     assert adapter._invalid_block_ids == expected_blocks
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("hits", [1, 2])
+def test_segment_p2p_prefetch_repeats_through_engine(
+    cache_case, monkeypatch, split, hits
+):
+    # Third Party
+    import msgspec
+
+    # First Party
+    from lmcache.inprocess.v1.cache_controller.message import BatchedP2PLookupRetMsg
+    from lmcache.inprocess.v1.storage_backend.p2p_backend import (
+        BatchedLookupAndGetRetMsg,
+    )
+    from lmcache.inprocess.v1.token_database import SegmentTokenDatabase
+    from tests.inprocess.v1.storage_backend.test_p2p_lookup_lease import make_peer
+
+    original = cache_case.engine
+    config = copy.copy(original.config)
+    config.enable_async_loading = True
+    config.use_layerwise = True
+    config.enable_blending = True
+    config.split_metadata_lookup = split
+    config.extra_config = {}
+    monkeypatch.setattr(
+        LocalCPUBackend,
+        "initialize_allocator",
+        lambda self, config, metadata: AdHocMemoryAllocator(device="cpu"),
+    )
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    database = SegmentTokenDatabase.__new__(SegmentTokenDatabase)
+    database.__dict__.update(original.token_database.__dict__)
+    database.sep_tokens = torch.tensor([99])
+    database.sep_len = 1
+    tokens = [1, 2, 99, 3, 4, 5]
+    segments = list(database.process_tokens(tokens=tokens, make_key=False))
+    engine = LMCacheEngine(
+        config,
+        original.metadata,
+        database,
+        cache_case.connector,
+        MagicMock(),
+        MagicMock(),
+    )
+    engine.num_layers = 2
+    response = SimpleNamespace(send_response_to_scheduler=MagicMock())
+    engine.post_init(async_lookup_server=response)
+    manager = engine.storage_manager
+    cpu = manager.storage_backends["LocalCPUBackend"]
+    peer = make_peer()
+    peer.config = SimpleNamespace(save_unfull_chunk=True, enable_blending=True)
+    peer.full_size_shapes = [torch.Size([8, 2, 1, 1])]
+    peer.dtypes = [torch.bfloat16]
+    peer.fmt = MemoryFormat.KV_2TD
+    peer.local_cpu_backend = cpu
+    peer.transfer_channel = SimpleNamespace(
+        get_local_mem_indices=lambda objects: list(range(len(objects)))
+    )
+    peer.peer_init_url = "local"
+    peer.max_retry_count = 1
+
+    async def controller(_message):
+        return BatchedP2PLookupRetMsg(layout_info=[("remote", "cpu", 4, "peer")])
+
+    peer.lmcache_worker = SimpleNamespace(async_put_and_wait_msg=controller)
+    sent = []
+
+    class Socket:
+        async def send(self, message):
+            sent.append(message)
+
+        async def recv(self):
+            return msgspec.msgpack.encode(
+                BatchedLookupAndGetRetMsg(num_hit_chunks=hits * 2)
+            )
+
+    peer.target_peer_info_mapping = {
+        "peer": SimpleNamespace(lookup_lock=asyncio.Lock(), lookup_socket=Socket())
+    }
+    manager.storage_backends["P2PBackend"] = peer
+    allocations = []
+    allocate = cpu.allocate
+
+    def record_allocate(*args, **kwargs):
+        obj = allocate(*args, **kwargs)
+        allocations.append((args[0], obj))
+        return obj
+
+    monkeypatch.setattr(cpu, "allocate", record_allocate)
+    copied = []
+
+    def consumer(starts, ends, **kwargs):
+        assert starts == ([0] if hits == 1 else [0, 3])
+        assert ends == ([2] if hits == 1 else [2, 6])
+        layers = []
+        copied.append(layers)
+        for _ in range(2):
+            layers.append([obj for obj in (yield)])
+        yield
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    epoch = 9 if split else 0
+    try:
+        engine.async_lookup_and_prefetch(
+            "segment",
+            hashes=[item[2] for item in segments],
+            offsets=[2, 4],
+            chunk_lengths=[2, 3],
+            search_range=["P2PBackend"],
+            pin=True,
+            epoch=epoch,
+        )
+        for _ in range(500):
+            if (
+                engine.event_manager.get_event_status(EventType.LOADING, "segment")
+                == EventStatus.DONE
+            ):
+                break
+            threading.Event().wait(0.01)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "segment")
+            == EventStatus.DONE
+        )
+        for _ in range(500):
+            replies = response.send_response_to_scheduler.call_args_list
+            if any(
+                call.args[1] == (2 if hits == 1 else 6)
+                and (not split or len(call.args) > 2 and call.args[2] == "preloaded")
+                for call in replies
+            ):
+                break
+            threading.Event().wait(0.01)
+        else:
+            raise AssertionError("worker did not report the retrieved token position")
+        for _ in range(2):
+            mask = list(
+                engine.retrieve_layer(tokens, req_id="segment", lookup_epoch=epoch)
+            )[-1]
+            assert mask.tolist() == (
+                [True, True, False, False, False, False]
+                if hits == 1
+                else [True, True, False, True, True, True]
+            )
+        assert len(sent) == 1 and len(copied) == 2
+        assert [shapes for shapes, _obj in allocations] == [
+            [torch.Size([2, 2, 1, 1])],
+            [torch.Size([2, 2, 1, 1])],
+            [torch.Size([3, 2, 1, 1])],
+            [torch.Size([3, 2, 1, 1])],
+        ]
+        engine.lookup_unpin("segment", epoch=epoch)
+        assert all(
+            obj.get_ref_count() == 0 and obj.metadata.pin_count == 0
+            for _, obj in allocations
+        )
+        assert not peer.lookup_id_to_peer_mapping
+    finally:
+        manager.storage_backends.pop("P2PBackend", None)
+        engine.close()
