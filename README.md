@@ -112,11 +112,14 @@ supported configurations. See the [usage documentation](docs/source/legacy/kv_ca
 and [review audit](docs/pr35-review-audit.md) for configuration and coverage.
 
 Local validation covers CPU and disk, local Redis, loopback S3, controlled P2P
-and local ZeroMQ. Real GPU/vLLM, cloud S3, RDMA and cross-host behavior remain
-unverified. The allocator still uses private upstream free-span fields, and the
+and local ZeroMQ. Limited real GPU/vLLM inference and CPU cache retrieval have
+also been exercised; full GPU coverage, cloud S3, RDMA and cross-host behavior
+remain unverified. The allocator still uses private upstream free-span fields, and the
 legacy protocol lacks generation and cleanup acknowledgements. Continuous
 failures or unanswered requests may retain cleanup state. PR #35 remains one
 large change and awaits maintainer review. The deferred queueing phase has been
 separated, along with legacy completion and partial-start cleanup; the lookup
-loop shares chunk advancement across both modes. The main loop remains long. Performance against upstream has
-not yet been measured for the current implementation.
+loop shares chunk advancement across both modes. The main loop remains long.
+One small historical-baseline comparison did not show a throughput improvement;
+the common LMCache dependency versions differed. Performance above upstream
+remains unverified, including for larger working sets.
