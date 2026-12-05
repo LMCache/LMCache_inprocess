@@ -16,13 +16,13 @@
 | 6 | major | Worker enables the split protocol from config while the scheduler also requires lookup_phase on the client; wrapped clients hang | 统计与命中率限制包装器转发分层协议，bypass 与外部客户端按邮件建议在配置时明确拒绝。配置、包装器及本机跨进程 ZeroMQ 组合回归 59 项通过；工作端引擎和统计记录器为替身，真实 vLLM/GPU 尚未验证 |
 | 7 | major | Cleanup with epoch 0 never releases an epoch-stamped prefetch, contradicting the documented '0 = current' semantics | 零代次同时解析当前事件、在途请求及重复读取租约；测试覆盖新旧代次交错、选择后新事件和工作端任务到达、释放重试与旧协议。真实多机时序尚未验证 |
 | 8 | major | Per-request tier dictionaries grow without bound | scheduler 代次清理及 worker 命中/未命中各 1,000 个请求的在途代次清理有回归；未匹配取消有 TTL、容量限制及指标，超限后迟到消息不再保证拦截。失败释放队列在持续故障时仍可能增长 |
-| 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 独立候选：移除 vLLM 类级调度补丁计划；另见 vllm-hook 计划 |
+| 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 已移除类级补丁，查询从公开请求 hook 发起；`mock_req` 跳过规则来自上游基线并保留。公开 hook、vLLM 0.33 源码契约及调度回归 71 项通过，完整 vLLM/GPU 未验证 |
 | 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 缺键返回连续前缀；准备失败和取消回收暂存及磁盘 pin。真实临时文件、并发取消及失败释放重试相关 64 项回归通过；真实 GPU 尚未验证 |
 | 11 | major | Split-pool eviction ignores the configured cache policy | 分池淘汰遵循缓存策略计划 |
 | 12 | major | PR mixes six independent changes; split it | 用户明确决定暂不拆分，当前 PR 保持完整改动；维护者是否接受尚未知 |
 | 13 | major | Tier abort state is changed from two threads without a lock | 工作端 tier 状态交接使用 RLock；客户端响应、取消及 retire 使用客户端锁。竞态回归涵盖结果发布、读取注册和代次响应；真实多机运行尚未验证 |
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理、代次和状态指标已实现；worker/scheduler 生命周期、取消上限及响应竞态测试共 57 项通过。并发异常和长期运行边界仍需核查，见 [计划](pr35-scheduler-metrics-plan.md) |
-| 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM 调度代码模块边界计划 |
+| 15 | major | vLLM-specific scheduler code sits in the shared tier_pipeline.py module | vLLM block pool 和请求处理位于 integration/vllm；共享模块保留队列及准入逻辑。相关 hook 和状态回归 71 项通过 |
 | 16 | major | The new setting and pool split have no user docs | 显式预取池配置计划；磁盘预取并发显式配置计划 |
 | 17 | major | No test calls get_num_new_matched_tokens or retrieve twice for the same request | 重复查询覆盖 pending/queued/timeout/ready/miss，核对结果相同及清理消息不重复；异步 CPU/磁盘、本机 Redis、受控 P2P 和回环 HTTP 上真实 S3 客户端的重复读取已测试。GPU 复制为替身；vLLM 逐层适配器传递请求 ID、配置与代次，并按最终掩码上报缺失块，本地 CPU/磁盘、Redis、S3 和受控 P2P 逐层异步预取重复读取已支持；blending、其他远程后端、云 S3 和真实 P2P 网络未完成，显式关闭重复读取时仍为单次消费 |
 | 18 | major | No test covers the drop-on-allocation-miss rollback in store | `test_pr35_store_rollback.py` 对普通与逐层保存注入部分分配后失败，核对所有对象引用归零、真实 CPU 分配器空闲槽恢复、未执行 GPU 复制或提交、原有事件保留；含保存准入回退的相关回归 72 项通过。GPU 复制采用替身，真实设备未验证 |
