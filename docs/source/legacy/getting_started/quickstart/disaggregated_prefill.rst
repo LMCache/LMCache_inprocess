@@ -19,7 +19,7 @@ Prerequisites
 
 Before you begin, ensure you have:
 
-* At least 2 GPUs 
+* At least 2 GPUs
 * Python packages installed:
     * ``lmcache`` (0.2.1 or above)
     * ``nixl`` (Install instructions `here <https://github.com/ai-dynamo/nixl>`_)
@@ -140,12 +140,12 @@ Step-by-Step Setup
 
     The ``UCX_TLS`` environment variable is used to specify the transport layer for UCX (the example uses NVLink)
     The ``CUDA_VISIBLE_DEVICES`` environment variable is used to specify the GPUs to use for the servers.
-    
+
 
 3. **Verify Setup**
 
    The servers are ready when you can access:
-   
+
    * Prefiller: ``http://localhost:7100/v1/completions``
    * Decoder: ``http://localhost:7200/v1/completions``
    * Proxy: ``http://localhost:9100/v1/completions``

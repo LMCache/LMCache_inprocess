@@ -9,7 +9,7 @@ Configuring LMCache
 LMCache supports two types of configurations:
 
 1. **Configuration file**: a YAML (recommended) or JSON file that contains the configuration items.
-2. **Environment variables**: environment variables that start with ``LMCACHE_``. 
+2. **Environment variables**: environment variables that start with ``LMCACHE_``.
 
 To use a configuration file, you can set the ``LMCACHE_CONFIG_FILE`` environment variable to the path of the configuration file.
 
@@ -39,6 +39,12 @@ Basic cache settings that control the core functionality of LMCache.
    * - max_local_cpu_size
      - LMCACHE_MAX_LOCAL_CPU_SIZE
      - Maximum CPU cache size in GB. Default: 5.0
+   * - preload_pool_size
+     - LMCACHE_PRELOAD_POOL_SIZE
+     - Preload pool size in GiB within the effective CPU cache capacity. Default: 0 (single pool). A positive value requires local CPU caching, async loading and split metadata lookup; P2P, CPU NIXL and io_uring allocator modes do not support it.
+   * - split_metadata_lookup
+     - LMCACHE_SPLIT_METADATA_LOOKUP
+     - Split metadata lookup from asynchronous preload when async loading is enabled. Default: false. Requires async loading to take effect. Chunk statistics and hit/miss limiting are supported; scheduler bypass and external lookup clients are not supported when both flags are enabled. See :doc:`../kv_cache/async_loading`.
    * - local_cpu_use_hugepages
      - LMCACHE_LOCAL_CPU_USE_HUGEPAGES
      - Whether to use Linux hugepages (2 MB) for CPU-pinned KV cache memory. Not compatible with P2P mode or shared memory (multiprocess). Requires pre-allocated hugepages (``sysctl vm.nr_hugepages``). Values: true/false. Default: false
@@ -108,9 +114,9 @@ Settings for the lazy memory allocator that enables gradual memory allocation to
 .. note::
 
     The lazy memory allocator is designed for scenarios with large CPU memory configurations. It starts with a small initial allocation and gradually expands as needed, reducing startup wait time and avoiding unnecessary memory consumption when the full capacity is not required.
-    
+
     **Key characteristics:**
-    
+
     - **One-time expansion**: Memory expands until target size is reached, then stops
     - **No shrinking**: Once allocated, memory is never released back to the system
     - **Automatic activation**: Only activates when ``max_local_cpu_size`` exceeds ``lazy_memory_safe_size``
@@ -140,7 +146,7 @@ Settings for the lazy memory allocator that enables gradual memory allocation to
    * - reserve_local_cpu_size
      - LMCACHE_RESERVE_LOCAL_CPU_SIZE
      - Reserved system memory in GB that should not be allocated by LMCache. Used to prevent out-of-memory conditions. Default: 0.0
-     
+
 Cache Blending Configurations
 -----------------------------
 
@@ -235,7 +241,7 @@ Settings for disaggregated prefill functionality. The latest/default PD is imple
 .. note::
 
     When PD is enabled, the following restrictions apply (welcome contributions to remove these restrictions):
-    
+
     - remote_url must be null
     - save_decode_cache must be false
     - enable_p2p must be false
@@ -340,6 +346,7 @@ Settings shared by disk-based storage backends (local disk and GDS). These confi
     extra_config:
       use_odirect: true
       disk_io_threads: 8
+      disk_prefetch_concurrency: 128
 
 .. list-table::
    :header-rows: 1
@@ -354,6 +361,9 @@ Settings shared by disk-based storage backends (local disk and GDS). These confi
    * - disk_io_threads
      - 4
      - Number of worker threads in the disk I/O thread pool. Applies to both the local disk backend and the GDS backend. Increase for higher parallelism on fast NVMe drives. (Replaces the deprecated ``gds_io_threads`` key.)
+   * - disk_prefetch_concurrency
+     - 128
+     - Positive integer limiting the number of concurrent local disk prefetch batches. Individual reads in each batch are also limited by ``disk_io_threads``.
 
 Nixl (as a storage backend) Configurations
 ------------------------------------------
@@ -366,8 +376,8 @@ Settings for using Nixl as a storage backend instead of disaggregated prefill. T
 
 .. code-block:: yaml
 
-  
-    extra_config: 
+
+    extra_config:
       # enable_nixl_storage will disable disaggregated prefill mode.
       enable_nixl_storage: true
       nixl_backend: "POSIX"  # Options: "GDS", "GDS_MT", "POSIX", "HF3FS", "OBJ"
@@ -492,8 +502,8 @@ Settings for the internal API server that provides management and debugging APIs
 .. note::
 
     The internal API server provides endpoints for:
-    
-    - **Metrics**: Performance and cache statistics 
+
+    - **Metrics**: Performance and cache statistics
     - **Configuration**: Runtime configuration inspection
     - **Metadata**: Engine and model metadata
     - **Threads**: Thread debugging information
@@ -563,4 +573,3 @@ These configurations are deprecated and may be removed in future versions.
    * - plugin_locations
      - LMCACHE_PLUGIN_LOCATIONS
      - Deprecated alias for ``runtime_plugin_locations``
-     

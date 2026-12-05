@@ -628,3 +628,4 @@ class RemoteBackend(StorageBackendInterface):
             logger.info("Remote backend closed.")
         except Exception as e:
             logger.warning("Error occurred when closing remote connection: %s", e)
+            raise

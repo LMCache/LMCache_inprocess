@@ -537,8 +537,12 @@ class PDBackendAsync(AllocatorBackendInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: str = "store",
     ) -> Optional[MemoryObj]:
         """Allocate a single memory object from the PD buffer.
+
+        ``purpose`` is accepted so the storage manager can name the pool.
+        This backend has one allocator and ignores it.
 
         For the sender role, this method enforces staging buffer flow control:
         it blocks until inflight chunks drop below the threshold, then attempts
@@ -604,8 +608,12 @@ class PDBackendAsync(AllocatorBackendInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: str = "store",
     ):
         """Allocate a batch of memory objects from the PD buffer.
+
+        ``purpose`` is accepted so the storage manager can name the pool.
+        This backend has one allocator and ignores it.
 
         Delegates directly to the underlying memory allocator without sender
         flow control. Currently a thin wrapper; see the TODO for planned
@@ -1569,6 +1577,35 @@ class PDBackendAsync(AllocatorBackendInterface):
                 return True
             logger.debug("[PD-FREE] remove: key=%s NOT FOUND", key)
             return False
+
+    def remove_if_owned(self, key: CacheEngineKey, memory_obj: MemoryObj) -> bool:
+        """Detach this exact PD object and release its backend-owned reference."""
+        with self.data_lock:
+            if self.data.get(key) is not memory_obj:
+                return False
+            memory_obj.ref_count_down()
+            del self.data[key]
+            freed = memory_obj.get_ref_count() == 0
+
+        if (
+            freed
+            and hasattr(self, "_alloc_freed_condition")
+            and hasattr(self, "_recv_loop")
+        ):
+            loop = self._recv_loop
+            if loop.is_running():
+
+                async def notify_freed() -> None:
+                    async with self._alloc_freed_condition:
+                        self._alloc_freed_condition.notify_all()
+
+                coro = notify_freed()
+                try:
+                    asyncio.run_coroutine_threadsafe(coro, loop)
+                except RuntimeError:
+                    coro.close()
+                    logger.warning("Could not notify PD allocator after removal")
+        return True
 
     def _get_free_chunks(self) -> int:
         """Return number of free chunks in the PD buffer allocator.

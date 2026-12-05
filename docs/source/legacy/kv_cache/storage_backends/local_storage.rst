@@ -144,20 +144,20 @@ The following diagram shows the overall architecture of the Local Disk Backend:
                 Dict["<b>self.dict: CacheEngineKey → DiskCacheMetadata</b>
                 (path, size, shape, dtype, pinned, positions)"]
             end
-            
+
             subgraph Policy["<b>Cache Policy</b>"]
                 CP["<b>Configurable Policy</b>
                 (LRU, LFU, FIFO, MRU)
                 Decides what to evict"]
             end
-            
+
             subgraph Worker["<b>LocalDiskWorker</b>"]
                 PQ["<b>Priority Queue Executor (configurable workers, default 4)</b>"]
                 P0["<b>Priority 0: PREFETCH</b>"]
                 P1["<b>Priority 1: DELETE</b>"]
                 P2["<b>Priority 2: PUT</b>"]
             end
-            
+
             CPU["<b>LocalCPUBackend</b>
             (memory allocator)"]
         end
@@ -223,7 +223,7 @@ Load Flow (GET)
         style A fill:#e1f5fe
         style H fill:#c8e6c9
         style C fill:#ffcdd2
-        
+
 .. _local-storage-online-inference-example:
 
 Online Inference Example

@@ -148,10 +148,10 @@ class LMCBlender:
             next(layerwise_model_executor)
             yield
 
-        next(layerwise_retriever)
+        retrieved_mask = next(layerwise_retriever)
 
         self.metadata.clean()
-        yield
+        yield retrieved_mask
 
     def blend(
         self,
@@ -168,5 +168,7 @@ class LMCBlender:
 
         layerwise_blender = self.blend_layer(tokens, mask, **kwargs)
 
+        retrieved_mask = None
         for i in range(self.num_layers + 2):
-            next(layerwise_blender)
+            retrieved_mask = next(layerwise_blender)
+        return retrieved_mask

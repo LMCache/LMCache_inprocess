@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
 import asyncio
 import enum
+import threading
 
 # Third Party
 import msgspec
@@ -13,13 +14,14 @@ import zmq.asyncio
 
 # First Party
 from lmcache.inprocess.observability import LMCStatsMonitor
-from lmcache.inprocess.utils import CacheEngineKey
+from lmcache.inprocess.utils import CacheEngineKey, parse_cache_key
 from lmcache.inprocess.v1.cache_controller.message import (
     BatchedP2PLookupMsg,
     BatchedP2PLookupRetMsg,
     ErrorMsg,
 )
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator import (
     PagedCpuGpuMemoryAllocator,
 )
@@ -131,6 +133,13 @@ P2PMsg = Union[
 ]
 
 
+@dataclass(eq=False)
+class P2PLookupLease:
+    lookup_id: str
+    mapping: tuple[str, str]
+    active: bool = True
+
+
 @dataclass
 class PeerInfo:
     """Peer information"""
@@ -212,6 +221,7 @@ class P2PBackend(StorageBackendInterface):
         # A lookup_id -> (peer_init_url, location)
         # TODO(chunxiaozheng): location is not used for now
         self.lookup_id_to_peer_mapping: dict[str, tuple[str, str]] = {}
+        self._lookup_mapping_lock = threading.Lock()
 
         # TODO(Jiayi): support gpu and local storage p2p as well.
         self.local_cpu_backend = local_cpu_backend
@@ -327,10 +337,11 @@ class P2PBackend(StorageBackendInterface):
         if num_hit_chunks > 0:
             try:
                 await self._ensure_peer_connection(target_peer_init_url)
-                self.lookup_id_to_peer_mapping[lookup_id] = (
-                    target_peer_init_url,
-                    location,
-                )
+                with self._lookup_mapping_lock:
+                    self.lookup_id_to_peer_mapping[lookup_id] = (
+                        target_peer_init_url,
+                        location,
+                    )
             except Exception as e:
                 logger.error(
                     "Failed to ensure peer connection for lookup_id %s: %s",
@@ -392,6 +403,7 @@ class P2PBackend(StorageBackendInterface):
     ) -> P2PMsgBase:
         lookup_id = msg.lookup_id
         mem_objs = None
+        pin_leases = []
         try:
             logger.info(
                 "Received P2P batched lookup and get msg, lookup_id: %s", lookup_id
@@ -407,30 +419,63 @@ class P2PBackend(StorageBackendInterface):
                 )
 
             remote_mem_indexes = msg.mem_indexes
-            keys = [CacheEngineKey.from_string(key) for key in msg.keys]
+            keys = [parse_cache_key(key) for key in msg.keys]
+            if len(remote_mem_indexes) != len(keys):
+                raise ValueError("P2P keys and remote indexes have different lengths")
 
             # TODO(Jiayi): Optimally, there's no need to use async call
             # for some backends (e.g., local cpu) as there's overhead for
             # async function call.
-            num_hit_chunks = await self.local_cpu_backend.batched_async_contains(
-                lookup_id=lookup_id,
-                keys=keys,
-                pin=True,
+            (
+                num_hit_chunks,
+                pin_leases,
+            ) = await self.local_cpu_backend.batched_async_contains_with_pin_lease(
+                lookup_id=lookup_id, keys=keys
             )
 
             mem_objs = await self.local_cpu_backend.batched_get_non_blocking(
                 lookup_id=lookup_id,
                 keys=keys[:num_hit_chunks],
+                transfer_spec={
+                    "lookup_pin_lease": pin_leases,
+                    "retain_lookup_pin_lease": True,
+                },
             )
 
+            if len(mem_objs) != num_hit_chunks:
+                raise RuntimeError("P2P local lookup and read counts differ")
             channel_transfer_spec = {
                 "receiver_id": receiver_id,
                 "remote_indexes": remote_mem_indexes[:num_hit_chunks],
             }
-            await self.transfer_channel.async_batched_write(
-                objects=mem_objs,
-                transfer_spec=channel_transfer_spec,
+            write_task = asyncio.ensure_future(
+                self.transfer_channel.async_batched_write(
+                    objects=mem_objs, transfer_spec=channel_transfer_spec
+                )
             )
+            try:
+                written = await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # A cancelled request does not prove that the transfer stopped.
+                while not write_task.done():
+                    try:
+                        await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not write_task.cancelled():
+                    try:
+                        write_task.result()
+                    except Exception:
+                        logger.warning(
+                            "P2P transfer failed after cancellation", exc_info=True
+                        )
+                raise
+            if written != num_hit_chunks:
+                raise RuntimeError(
+                    f"P2P transfer wrote {written} of {num_hit_chunks} objects"
+                )
 
             return BatchedLookupAndGetRetMsg(num_hit_chunks=num_hit_chunks)
         except Exception as e:
@@ -443,10 +488,7 @@ class P2PBackend(StorageBackendInterface):
             )
             return P2PErrorMsg(error_code=P2PErrorCode.P2P_SERVER_ERROR)
         finally:
-            if mem_objs is not None:
-                for mem_obj in mem_objs:
-                    mem_obj.ref_count_down()
-                    mem_obj.unpin()
+            self._release_sender_lookup(lookup_id, pin_leases, mem_objs or [])
 
     async def _handle_batched_lookup_and_put(
         self, msg: BatchedLookupAndPutMsg
@@ -455,7 +497,7 @@ class P2PBackend(StorageBackendInterface):
             logger.info("Received P2P batched lookup and put msg")
             sender_id = msg.sender_id
             r_mem_indexes = msg.mem_indexes
-            keys = [CacheEngineKey.from_string(key) for key in msg.keys]
+            keys = [parse_cache_key(key) for key in msg.keys]
             offsets = msg.offsets
 
             # TODO(Jiayi): Need to support more backend
@@ -553,46 +595,155 @@ class P2PBackend(StorageBackendInterface):
             peer_lookup_url,
         )
 
+    async def batched_async_contains_with_pin_lease(
+        self, lookup_id: str, keys: list[CacheEngineKey]
+    ) -> tuple[int, list[P2PLookupLease]]:
+        """Return a lease for the exact peer mapping created by this lookup."""
+        count = await self.batched_async_contains(lookup_id, keys, pin=False)
+        if count <= 0:
+            return count, []
+        with self._lookup_mapping_lock:
+            mapping = self.lookup_id_to_peer_mapping.pop(lookup_id, None)
+            if mapping is None:
+                raise RuntimeError("P2P lookup mapping disappeared")
+            return count, [P2PLookupLease(lookup_id, mapping)]
+
+    def release_lookup_pin_lease(self, leases: list[P2PLookupLease]) -> None:
+        """Invalidate only the mappings carried by these leases."""
+        with self._lookup_mapping_lock:
+            for lease in leases:
+                lease.active = False
+
     async def batched_get_non_blocking(
         self,
         lookup_id: str,
         keys: list[CacheEngineKey],
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
-        target_peer_init_url, _ = self.lookup_id_to_peer_mapping.pop(lookup_id)
+        """Keep transfer ownership until an accepted P2P read finishes."""
+        coro = self._batched_get_owned(lookup_id, keys, transfer_spec)
+        try:
+            task = asyncio.create_task(coro)
+        except BaseException:
+            coro.close()
+            if isinstance(transfer_spec, dict):
+                leases = transfer_spec.get("lookup_pin_lease")
+                if leases is not None:
+                    self.release_lookup_pin_lease(leases)
+            raise
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A caller cancelling does not establish that remote writes have
+            # stopped. Wait for the accepted operation before freeing buffers.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            try:
+                objects = task.result()
+            except (Exception, asyncio.CancelledError):
+                objects = []
+            self._release_memory_objects(objects, owns_pin=True)
+            raise
 
+    async def _batched_get_owned(
+        self,
+        lookup_id: str,
+        keys: list[CacheEngineKey],
+        transfer_spec: Any = None,
+    ) -> list[MemoryObj]:
         assert isinstance(transfer_spec, dict)
+        leases = transfer_spec.get("lookup_pin_lease")
+        with self._lookup_mapping_lock:
+            if leases is not None:
+                if len(leases) != 1 or not leases[0].active:
+                    raise RuntimeError("P2P lookup lease is not active")
+                lease = leases[0]
+                if lease.lookup_id != lookup_id:
+                    raise RuntimeError("P2P lookup ID does not match lease")
+                target_peer_init_url, _ = lease.mapping
+                lease.active = False
+            else:
+                target_peer_init_url, _ = self.lookup_id_to_peer_mapping.pop(lookup_id)
+
+        peer_info = self.target_peer_info_mapping.get(target_peer_init_url)
+        if peer_info is None:
+            logger.warning("P2P peer connection missing for lookup %s", lookup_id)
+            return []
+        if self.max_retry_count <= 0:
+            logger.warning("P2P retry count is not positive for lookup %s", lookup_id)
+            return []
+
         cum_chunk_lengths = transfer_spec.get("cum_chunk_lengths", None)
         assert cum_chunk_lengths is not None, "cum_chunk_lengths must be provided"
         assert isinstance(cum_chunk_lengths, list), "cum_chunk_lengths must be a list"
 
-        mem_objs = []
+        mem_objs: list[MemoryObj] = []
         str_keys = []
         keys_len = len(keys)
-        for idx, key in enumerate(keys):
-            if not self.config.save_unfull_chunk or idx < keys_len - 1:
-                shapes = self.full_size_shapes
-            else:
-                shapes = self._get_unfull_chunk_shapes(
-                    cum_chunk_lengths[idx + 1] - cum_chunk_lengths[idx]
+        keys_per_chunk = int(transfer_spec.get("keys_per_chunk", 1))
+        try:
+            if keys_per_chunk <= 0 or keys_len % keys_per_chunk:
+                raise ValueError("P2P keys must contain complete chunks")
+            num_chunks = keys_len // keys_per_chunk
+            if len(cum_chunk_lengths) != num_chunks + 1:
+                raise ValueError("P2P chunk lengths do not match keys")
+            segment_lengths = transfer_spec.get("chunk_lengths")
+            blending = bool(getattr(self.config, "enable_blending", False))
+            if blending and (
+                not isinstance(segment_lengths, list)
+                or len(segment_lengths) != num_chunks
+                or any(
+                    isinstance(length, bool)
+                    or not isinstance(length, int)
+                    or length <= 0
+                    for length in segment_lengths
                 )
-            mem_obj = self.local_cpu_backend.allocate(shapes, self.dtypes, self.fmt)
-            mem_objs.append(mem_obj)
-            str_keys.append(key.to_string())
+                or any(
+                    length > cum_chunk_lengths[index + 1] - cum_chunk_lengths[index]
+                    for index, length in enumerate(segment_lengths)
+                )
+            ):
+                raise ValueError("P2P blending requires actual segment lengths")
+            for idx, key in enumerate(keys):
+                chunk_index = idx // keys_per_chunk
+                if blending:
+                    shapes = self._get_unfull_chunk_shapes(segment_lengths[chunk_index])
+                elif not self.config.save_unfull_chunk or chunk_index < num_chunks - 1:
+                    shapes = self.full_size_shapes
+                else:
+                    shapes = self._get_unfull_chunk_shapes(
+                        cum_chunk_lengths[chunk_index + 1]
+                        - cum_chunk_lengths[chunk_index]
+                    )
+                mem_obj = self.local_cpu_backend.allocate(shapes, self.dtypes, self.fmt)
+                if mem_obj is None:
+                    logger.warning(
+                        "P2P staging allocation failed for lookup %s", lookup_id
+                    )
+                    self._cleanup_memory_objects(mem_objs)
+                    return []
+                mem_objs.append(mem_obj)
+                str_keys.append(key.to_string())
 
-        local_indexes = self.transfer_channel.get_local_mem_indices(mem_objs)
-
-        # NOTE(Jiayi): Tier 3 lookup is batched with retrieval.
-        msg = BatchedLookupAndGetMsg(
-            lookup_id=lookup_id,
-            receiver_id=self.peer_init_url,
-            keys=str_keys,
-            mem_indexes=local_indexes,
-        )
+            local_indexes = self.transfer_channel.get_local_mem_indices(mem_objs)
+            # No request has been sent while preparing these buffers and indexes.
+            msg = BatchedLookupAndGetMsg(
+                lookup_id=lookup_id,
+                receiver_id=self.peer_init_url,
+                keys=str_keys,
+                mem_indexes=local_indexes,
+            )
+        except BaseException:
+            self._cleanup_memory_objects(mem_objs)
+            raise
 
         retry_count = 0
         while retry_count < self.max_retry_count:
-            peer_info = self.target_peer_info_mapping[target_peer_init_url]
             lookup_lock = peer_info.lookup_lock
             async with lookup_lock:
                 lookup_socket = peer_info.lookup_socket
@@ -646,14 +797,31 @@ class P2PBackend(StorageBackendInterface):
                 ret_msg.error_code,
             )
             num_hit_chunks = 0
-        else:
+        elif isinstance(ret_msg, BatchedLookupAndGetRetMsg):
             num_hit_chunks = ret_msg.num_hit_chunks
+        else:
+            logger.warning(
+                "Unexpected P2P response type %s for lookup %s",
+                type(ret_msg).__name__,
+                lookup_id,
+            )
+            self._cleanup_memory_objects(mem_objs)
+            return []
+
+        if not 0 <= num_hit_chunks <= len(mem_objs):
+            logger.warning(
+                "Invalid P2P hit count %s for lookup %s with %s buffers",
+                num_hit_chunks,
+                lookup_id,
+                len(mem_objs),
+            )
+            self._cleanup_memory_objects(mem_objs)
+            return []
 
         hit_mem_objs = mem_objs[:num_hit_chunks]
         for hit_mem_obj in hit_mem_objs:
             hit_mem_obj.pin()
-        for missed_mem_obj in mem_objs[num_hit_chunks:]:
-            missed_mem_obj.ref_count_down()
+        self._cleanup_memory_objects(mem_objs[num_hit_chunks:])
         return hit_mem_objs
 
     def _get_unfull_chunk_shapes(self, num_tokens: int) -> list[torch.Size]:
@@ -706,13 +874,44 @@ class P2PBackend(StorageBackendInterface):
     def get_allocator_backend(self):
         return self.local_cpu_backend
 
+    def _release_sender_lookup(self, lookup_id, leases, mem_objs) -> None:
+        """Release exactly this lookup's pins and acquired read references."""
+        if not leases and not mem_objs:
+            return
+        queue = self._release_queue()
+        by_object = {}
+        for lease in leases:
+            by_object.setdefault(id(lease.memory_obj), []).append(lease)
+        pairs = []
+        for obj in mem_objs:
+            owners = by_object.get(id(obj), [])
+            owner = owners.pop() if owners else False
+            pairs.append((lookup_id, obj, owner))
+        queue.add(pairs)
+        queue.add(
+            (
+                (lookup_id, lease.memory_obj, lease)
+                for owners in by_object.values()
+                for lease in owners
+            ),
+            release_references=False,
+        )
+
+    def _release_queue(self):
+        queue = getattr(self.local_cpu_backend, "prefetch_release_queue", None)
+        if queue is None:
+            queue = PrefetchReleaseQueue()
+            self.local_cpu_backend.prefetch_release_queue = queue
+        return queue
+
+    def _release_memory_objects(
+        self, mem_objs: list[MemoryObj], *, owns_pin: bool
+    ) -> None:
+        """Retain ownership of buffers whose release must be retried."""
+        self._release_queue().add((None, obj, owns_pin) for obj in mem_objs)
+
     def _cleanup_memory_objects(self, mem_objs: list[MemoryObj]) -> None:
-        """Safely cleanup memory objects by decrementing reference counts"""
-        for mem_obj in mem_objs:
-            try:
-                mem_obj.ref_count_down()
-            except Exception as e:
-                logger.error("Error cleaning up memory object: %s", e)
+        self._release_memory_objects(mem_objs, owns_pin=False)
 
     def close(
         self,

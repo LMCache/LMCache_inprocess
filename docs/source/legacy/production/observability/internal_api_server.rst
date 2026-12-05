@@ -64,7 +64,7 @@ The following environment variables are used implicitly with their default value
        - Worker 1: port_start + 2 (7001)
 
 
-Therefore, the metrics endpoint curl command above uses port 7000. 
+Therefore, the metrics endpoint curl command above uses port 7000.
 
 Advanced Usage
 --------------

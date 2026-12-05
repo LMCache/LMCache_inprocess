@@ -75,3 +75,43 @@ class LookupClientInterface(metaclass=abc.ABCMeta):
             lookup_id: The lookup ID whose status needs to be cleared.
         """
         return
+
+
+class LegacyLookupWrapper:
+    """Forward optional legacy lifecycle methods through lookup wrappers."""
+
+    actual_lookup_client: LookupClientInterface
+
+    def abandon_pending_legacy_lookup(self, lookup_id: str) -> bool:
+        """Forward optional legacy cleanup while preserving older clients."""
+        method = getattr(
+            self.actual_lookup_client, "abandon_pending_legacy_lookup", None
+        )
+        return bool(method(lookup_id)) if callable(method) else False
+
+    def retire_completed_legacy_lookup(
+        self, lookup_id: str, *, nonblocking: bool = False
+    ) -> bool:
+        """Forward cleanup for a completed but unused legacy lookup."""
+        method = getattr(
+            self.actual_lookup_client, "retire_completed_legacy_lookup", None
+        )
+        return (
+            bool(method(lookup_id, nonblocking=nonblocking))
+            if callable(method)
+            else False
+        )
+
+    def drain_completed_legacy_aborts(self) -> None:
+        """Forward any ready legacy cleanup to the underlying client."""
+        method = getattr(
+            self.actual_lookup_client, "drain_completed_legacy_aborts", None
+        )
+        if callable(method):
+            method()
+
+    def forget_legacy_miss(self, lookup_id: str) -> None:
+        """Forget only the completed request's legacy timeout result."""
+        method = getattr(self.actual_lookup_client, "forget_legacy_miss", None)
+        if callable(method):
+            method(lookup_id)

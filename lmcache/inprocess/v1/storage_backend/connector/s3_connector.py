@@ -425,62 +425,79 @@ class S3Connector(RemoteConnector):
         futures = []
         future_to_memobj_idx = []
 
-        for idx, key in enumerate(keys):
-            key_str = key.to_string()
+        downloads = None
+        try:
+            for idx, key in enumerate(keys):
+                key_str = key.to_string()
 
-            obj_size = self.object_size_cache.get(key_str, None)
+                obj_size = self.object_size_cache.get(key_str, None)
 
-            if obj_size is None:
-                obj_size = await self._get_object_size_async(key_str)
-                if obj_size <= 0:
-                    self.object_size_cache[key_str] = 0
+                if obj_size is None:
+                    obj_size = await self._get_object_size_async(key_str)
+                    if obj_size <= 0:
+                        self.object_size_cache[key_str] = 0
+                        memory_objs.append(None)
+                        continue
+                    self.object_size_cache[key_str] = obj_size
+
+                memory_obj = self.local_cpu_backend.allocate(
+                    self.meta_shapes,
+                    self.meta_dtypes,
+                    self.meta_fmt,
+                )
+
+                if not memory_obj:
                     memory_objs.append(None)
                     continue
-                self.object_size_cache[key_str] = obj_size
 
-            memory_obj = self.local_cpu_backend.allocate(
-                self.meta_shapes,
-                self.meta_dtypes,
-                self.meta_fmt,
-            )
+                memory_objs.append(memory_obj)
+                # Check if stored size matches expected size
+                if obj_size != memory_obj.get_size():
+                    logger.error(
+                        "Size mismatch for %s: S3 has %s bytes, "
+                        "but current config expects %s bytes. "
+                        "Skipping this key.",
+                        key_str,
+                        obj_size,
+                        memory_obj.get_size(),
+                    )
+                    memory_objs[-1] = None
+                    self.local_cpu_backend.prefetch_release_queue.add(
+                        [(key, memory_obj, False)]
+                    )
+                    continue
 
-            if not memory_obj:
-                memory_objs.append(None)
-                continue
-
-            # Check if stored size matches expected size
-            if obj_size != memory_obj.get_size():
-                logger.error(
-                    "Size mismatch for %s: S3 has %s bytes, "
-                    "but current config expects %s bytes. "
-                    "Skipping this key.",
-                    key_str,
-                    obj_size,
-                    memory_obj.get_size(),
+                s3_req = self._s3_download(
+                    key_str=key_str,
+                    mem_obj=memory_obj,
                 )
-                memory_obj.ref_count_down()
-                memory_objs.append(None)
-                continue
+                fut = asyncio.wrap_future(s3_req.finished_future)
+                futures.append(fut)
+                future_to_memobj_idx.append(len(memory_objs) - 1)
 
-            memory_objs.append(memory_obj)
+            # Use return_exceptions to prevent one failure from stopping all downloads
+            downloads = asyncio.gather(*futures, return_exceptions=True)
+            results = await asyncio.shield(downloads)
 
-            s3_req = self._s3_download(
-                key_str=key_str,
-                mem_obj=memory_obj,
+        except BaseException:
+            if downloads is None:
+                downloads = asyncio.gather(*futures, return_exceptions=True)
+            while not downloads.done():
+                try:
+                    await asyncio.shield(downloads)
+                except asyncio.CancelledError:
+                    continue
+            self.local_cpu_backend.prefetch_release_queue.add(
+                (None, obj, False) for obj in memory_objs if obj is not None
             )
-            fut = asyncio.wrap_future(s3_req.finished_future)
-            futures.append(fut)
-            future_to_memobj_idx.append(len(memory_objs) - 1)
-
-        # Use return_exceptions to prevent one failure from stopping all downloads
-        results = await asyncio.gather(*futures, return_exceptions=True)
+            raise
 
         had_success = False
 
         for future_idx, result in enumerate(results):
             memobj_idx = future_to_memobj_idx[future_idx]
 
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 error_msg = str(result)
 
                 is_connection_error = self._update_connection_failures(error_msg)
@@ -495,8 +512,10 @@ class S3Connector(RemoteConnector):
                 # Release the memory object for failed download
                 memobj = memory_objs[memobj_idx]
                 if memobj is not None:
-                    memobj.ref_count_down()
                     memory_objs[memobj_idx] = None
+                    self.local_cpu_backend.prefetch_release_queue.add(
+                        [(keys[memobj_idx], memobj, False)]
+                    )
             else:
                 had_success = True
 
@@ -651,9 +670,20 @@ class S3Connector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
-        # batched get is already a coroutine
-        result = await self.batched_get(keys)
-        return [r for r in result if r is not None]
+        # Keep key/object positions aligned: a missing block ends the prefix.
+        results = await self.batched_get(keys)
+        prefix: List[MemoryObj] = []
+        missing = False
+        suffix = []
+        for index, memory_obj in enumerate(results):
+            if memory_obj is None:
+                missing = True
+            elif not missing:
+                prefix.append(memory_obj)
+            else:
+                suffix.append((keys[index], memory_obj, False))
+        self.local_cpu_backend.prefetch_release_queue.add(suffix)
+        return prefix
 
     async def batched_get_non_blocking(
         self, lookup_id: str, keys: List[CacheEngineKey]
@@ -714,4 +744,4 @@ class S3Connector(RemoteConnector):
             self.connection_failures = 0
 
     async def close(self):
-        await self.pq_executor.shutdown(wait=True)
+        await self.pq_executor.shutdown_async(wait=True)

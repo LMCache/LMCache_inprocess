@@ -1,8 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections.abc import Iterable
 from concurrent.futures import Future
-from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Union,
+)
+import math
 import threading
 import time
 
@@ -15,12 +27,15 @@ from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.cache_controller.message import OpType
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.event_manager import PrefetchReleaseQueue
 from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator import (
     PagedCpuGpuMemoryAllocator,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend.abstract_backend import (
+    AllocationPurpose,
     AllocatorBackendInterface,
+    validate_allocation_purpose,
 )
 from lmcache.inprocess.v1.storage_backend.batched_message_sender import (
     BatchedMessageSender,
@@ -44,6 +59,136 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+class _FreeSpan(Protocol):
+    """The size of one free allocator span."""
+
+    size: int
+
+
+@dataclass(eq=False)
+class CpuLookupPinLease:
+    backend: "LocalCPUBackend"
+    memory_obj: MemoryObj
+    active: bool = True
+
+    def release(self) -> None:
+        self.backend.release_transferred_pin(self)
+
+
+@dataclass(eq=False)
+class CpuTransferredPin:
+    backend: "LocalCPUBackend"
+    memory_obj: MemoryObj
+    active: bool = False
+
+    def release(self) -> None:
+        self.backend.release_transferred_pin(self)
+
+
+def _configured_preload_gib(config: LMCacheEngineConfig) -> float:
+    value = float(config.preload_pool_size)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("preload_pool_size must be finite and non-negative")
+    if value and not (
+        config.local_cpu
+        and config.enable_async_loading
+        and config.split_metadata_lookup
+    ):
+        raise ValueError(
+            "preload_pool_size requires local_cpu, enable_async_loading and "
+            "split_metadata_lookup"
+        )
+    return value
+
+
+def aligned_savable_tokens(
+    token_count: int,
+    skip_leading_tokens: int,
+    chunk_size: int,
+    *,
+    last_prefill: bool,
+    blending: bool,
+    slot_count: Optional[int] = None,
+    save_unfull_chunk: bool = False,
+) -> int:
+    """Tokens that will actually be stored after applying the save policy.
+
+    A slot-mapping length that does not match the tokens stores nothing.
+    The already-saved prefix is aligned down. A non-final prefill without
+    blending also drops the tail that does not fill a chunk. Other partial
+    tails are kept only when save_unfull_chunk is enabled.
+    """
+    if chunk_size <= 0 or token_count <= 0:
+        return 0
+    if slot_count is not None and int(slot_count) != int(token_count):
+        return 0
+    if skip_leading_tokens >= token_count:
+        return 0
+    skip = (int(skip_leading_tokens) // chunk_size) * chunk_size
+    end = int(token_count)
+    if not last_prefill and not blending:
+        end = (end // chunk_size) * chunk_size
+    savable = end - skip
+    if savable <= 0:
+        return 0
+    if save_unfull_chunk:
+        return savable
+    return (savable // chunk_size) * chunk_size
+
+
+def chunks_for_save_batch(
+    savable_tokens: list[int],
+    chunk_size: int,
+) -> int:
+    """Chunk count for one store batch.
+
+    ``savable_tokens`` is the token count of each request after save policy.
+    A partial tail needs one slot. The sum covers all requests in this batch.
+    """
+    if chunk_size <= 0:
+        return 0
+    total = 0
+    for count in savable_tokens:
+        if count <= 0:
+            continue
+        total += (int(count) + chunk_size - 1) // chunk_size
+    return total
+
+
+def aligned_slot_bytes(chunk_bytes: int, align_bytes: int) -> int:
+    """Round a chunk up to the allocator alignment. Zero when either is invalid."""
+    if chunk_bytes <= 0:
+        return 0
+    align = int(align_bytes) if align_bytes else 1
+    if align <= 0:
+        align = 1
+    return ((int(chunk_bytes) + align - 1) // align) * align
+
+
+def aligned_free_slot_count(
+    free_blocks: Iterable[_FreeSpan], aligned_bytes: int
+) -> int:
+    """How many aligned chunks fit in the free address list.
+
+    Each contiguous free block contributes ``size // aligned_bytes``. A
+    fragment smaller than one aligned chunk contributes nothing, so a large
+    total of tiny holes is not treated as free capacity.
+    """
+    if aligned_bytes <= 0:
+        return 0
+    slots = 0
+    for block in free_blocks:
+        size = int(getattr(block, "size", 0) or 0)
+        if size >= aligned_bytes:
+            slots += size // aligned_bytes
+    return slots
+
+
+def _chunk_size_bytes(shapes: list[torch.Size], dtypes: list[torch.dtype]) -> int:
+    """Return the size of one KV chunk in bytes."""
+    return int(get_size_bytes(shapes, dtypes))
+
+
 class LocalCPUBackend(AllocatorBackendInterface):
     """
     Even if local_cpu is False (the hot_cache is not used), contains(),
@@ -59,6 +204,11 @@ class LocalCPUBackend(AllocatorBackendInterface):
         lmcache_worker: Optional["LMCacheWorker"] = None,
         memory_allocator: Optional[MemoryAllocatorInterface] = None,
     ):
+        preload_gib = _configured_preload_gib(config)
+        if preload_gib and memory_allocator is not None:
+            raise ValueError(
+                "preload_pool_size is unsupported with an injected allocator"
+            )
         if torch_dev.is_available():
             super().__init__(dst_device)
         else:
@@ -72,14 +222,23 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # test compatibility
         # TODO: fix the tests to get rid the memory allocator
         assert metadata is not None or memory_allocator is not None
+        # initialize_allocator sets this when an explicit preload pool is used.
+        self._split_pools = False
         self.memory_allocator = (
             self.initialize_allocator(config, metadata)  # type: ignore
             if memory_allocator is None
             else memory_allocator
         )
+        if not hasattr(self, "preload_allocator"):
+            self.preload_allocator = self.memory_allocator
+        # Injected tests and P2P/NIXL/io_uring keep one allocator. purpose is
+        # then a no-op: store and preload allocate from the same object.
+        self.store_allocator = self.memory_allocator
         self.lmcache_worker = lmcache_worker
         self.instance_id = config.lmcache_instance_id
         self.cpu_lock = threading.Lock()
+        self._rollback_release_inflight = 0
+        self.prefetch_release_queue = PrefetchReleaseQueue()
 
         self.stats_monitor = LMCStatsMonitor.GetOrCreate()
 
@@ -94,6 +253,10 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # assumption: only one request is looked up at a time
         # (only one worker per cache engine)
         self.keys_in_request: List[CacheEngineKey] = []
+        self._lookup_pin_leases: dict[
+            int, list[Union[CpuLookupPinLease, CpuTransferredPin]]
+        ] = {}
+        self._deferred_removals: dict[CacheEngineKey, MemoryObj] = {}
 
         # Batched message sender for controller communication
         self.batched_msg_sender: Optional[BatchedMessageSender] = None
@@ -234,12 +397,163 @@ class LocalCPUBackend(AllocatorBackendInterface):
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
         mem_objs = []
-        with self.cpu_lock:
-            for key in keys:
-                mem_obj = self.hot_cache[key]
-                mem_obj.ref_count_up()
-                mem_objs.append(mem_obj)
+        leases = (
+            transfer_spec.get("lookup_pin_lease")
+            if isinstance(transfer_spec, dict)
+            else None
+        )
+        failed_refs = []
+        failed_pins = []
+        try:
+            with self.cpu_lock:
+                try:
+                    for index, key in enumerate(keys):
+                        mem_obj = self.hot_cache[key]
+                        if leases is not None and (
+                            not leases[index].active
+                            or leases[index].memory_obj is not mem_obj
+                        ):
+                            raise KeyError(
+                                f"CPU cache entry changed before prefetch: {key}"
+                            )
+                        mem_obj.ref_count_up()
+                        mem_objs.append(mem_obj)
+                except BaseException as error:
+                    for mem_obj in mem_objs:
+                        try:
+                            mem_obj.ref_count_down()
+                        except Exception:
+                            logger.warning(
+                                "Failed to roll back CPU reference", exc_info=True
+                            )
+                            failed_refs.append(mem_obj)
+                    if leases is not None:
+                        for lease in leases:
+                            try:
+                                self._finish_lookup_lease_locked(
+                                    lease, release_pin=True
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "Failed to release CPU lookup pin", exc_info=True
+                                )
+                                failed_pins.append(lease)
+                    if failed_refs or failed_pins:
+                        self._rollback_release_inflight = (
+                            getattr(self, "_rollback_release_inflight", 0) + 1
+                        )
+                    if leases is not None and isinstance(error, KeyError):
+                        return []
+                    raise
+                if leases is not None and not transfer_spec.get(
+                    "retain_lookup_pin_lease", False
+                ):
+                    for lease in leases:
+                        self._finish_lookup_lease_locked(lease, release_pin=False)
+        finally:
+            # The release queue can acquire cpu_lock through a pin lease.
+            # Transfer ownership only after releasing cpu_lock.
+            if failed_refs or failed_pins:
+                by_object = {}
+                for lease in failed_pins:
+                    by_object.setdefault(id(lease.memory_obj), []).append(lease)
+                refs = []
+                for obj in failed_refs:
+                    owners = by_object.get(id(obj), [])
+                    refs.append((lookup_id, obj, owners.pop() if owners else False))
+                self.prefetch_release_queue.add(refs)
+                self.prefetch_release_queue.add(
+                    (
+                        (lookup_id, lease.memory_obj, lease)
+                        for owners in by_object.values()
+                        for lease in owners
+                    ),
+                    release_references=False,
+                )
+                with self.cpu_lock:
+                    self._rollback_release_inflight -= 1
         return mem_objs
+
+    def _finish_lookup_lease_locked(
+        self, lease: Union[CpuLookupPinLease, CpuTransferredPin], *, release_pin: bool
+    ) -> None:
+        if not lease.active:
+            return
+        if release_pin:
+            lease.memory_obj.unpin()
+        lease.active = False
+        owner_id = id(lease.memory_obj)
+        leases = self._lookup_pin_leases[owner_id]
+        leases.remove(lease)
+        if not leases:
+            del self._lookup_pin_leases[owner_id]
+
+    def release_lookup_pin_lease(self, leases: list[CpuLookupPinLease]) -> None:
+        with self.cpu_lock:
+            for lease in leases:
+                try:
+                    self._finish_lookup_lease_locked(lease, release_pin=True)
+                except Exception:
+                    logger.warning("Failed to release CPU lookup pin", exc_info=True)
+
+    def bind_transferred_pin(
+        self, key: CacheEngineKey, memory_obj: MemoryObj
+    ) -> CpuTransferredPin:
+        """Track a prefetch pin if its original CPU cache entry still exists."""
+        with self.cpu_lock:
+            active = self.hot_cache.get(key) is memory_obj and memory_obj.is_pinned
+            lease = CpuTransferredPin(self, memory_obj, active)
+            if active:
+                self._lookup_pin_leases.setdefault(id(memory_obj), []).append(lease)
+            return lease
+
+    def release_transferred_pin(
+        self, lease: Union[CpuLookupPinLease, CpuTransferredPin]
+    ) -> None:
+        """Release only this transferred pin, unless force removal invalidated it."""
+        with self.cpu_lock:
+            self._finish_lookup_lease_locked(lease, release_pin=True)
+
+    async def batched_async_contains_with_pin_lease(
+        self, lookup_id: str, keys: List[CacheEngineKey]
+    ) -> tuple[int, list[CpuLookupPinLease]]:
+        leases: list[CpuLookupPinLease] = []
+        failed_pins = []
+        try:
+            with self.cpu_lock:
+                try:
+                    for key in keys:
+                        if key not in self.hot_cache:
+                            break
+                        memory_obj = self.hot_cache[key]
+                        memory_obj.pin()
+                        lease = CpuLookupPinLease(self, memory_obj)
+                        self._lookup_pin_leases.setdefault(id(memory_obj), []).append(
+                            lease
+                        )
+                        leases.append(lease)
+                except BaseException:
+                    for lease in reversed(leases):
+                        try:
+                            self._finish_lookup_lease_locked(lease, release_pin=True)
+                        except Exception:
+                            logger.warning("Failed to roll back CPU pin", exc_info=True)
+                            failed_pins.append(lease)
+                    if failed_pins:
+                        self._rollback_release_inflight = (
+                            getattr(self, "_rollback_release_inflight", 0) + 1
+                        )
+                    raise
+        finally:
+            # Queue retries acquire cpu_lock; hand off after releasing it.
+            if failed_pins:
+                self.prefetch_release_queue.add(
+                    ((lookup_id, lease.memory_obj, lease) for lease in failed_pins),
+                    release_references=False,
+                )
+                with self.cpu_lock:
+                    self._rollback_release_inflight -= 1
+        return len(leases), leases
 
     async def batched_async_contains(
         self,
@@ -274,7 +588,47 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 return False
             memory_obj = self.hot_cache[key]
             memory_obj.unpin()
+            self._finish_deferred_removal_locked(key, memory_obj)
             return True
+
+    def _finish_deferred_removal_locked(self, key, memory_obj) -> bool:
+        pending = getattr(self, "_deferred_removals", {})
+        if pending.get(key) is not memory_obj:
+            return False
+        if self.hot_cache.get(key) is not memory_obj:
+            pending.pop(key, None)
+            return False
+        if memory_obj.is_pinned:
+            return False
+        pending.pop(key, None)
+        try:
+            return self.remove(key, force=False)
+        finally:
+            self.cache_policy.update_on_force_evict(key)
+
+    def request_remove_if_owned(
+        self, key: CacheEngineKey, memory_obj: MemoryObj
+    ) -> bool:
+        """Request removal without clearing other holders' pins."""
+        with self.cpu_lock:
+            if self.hot_cache.get(key) is not memory_obj:
+                return False
+            if not hasattr(self, "_deferred_removals"):
+                self._deferred_removals = {}
+            self._deferred_removals[key] = memory_obj
+            self._finish_deferred_removal_locked(key, memory_obj)
+            return True
+
+    def reap_deferred_removals(self) -> None:
+        """Recheck requests after direct object unpins outside this backend."""
+        with self.cpu_lock:
+            for key, obj in list(getattr(self, "_deferred_removals", {}).items()):
+                self._finish_deferred_removal_locked(key, obj)
+
+    def has_deferred_removals(self) -> bool:
+        """Return whether any identity-scoped removals still await unpinning."""
+        with self.cpu_lock:
+            return bool(getattr(self, "_deferred_removals", {}))
 
     def remove(self, key: CacheEngineKey, force: bool = True) -> bool:
         """
@@ -297,7 +651,12 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 return False
 
             memory_obj = self.hot_cache.pop(key)
+            pending = getattr(self, "_deferred_removals", {})
+            if pending.get(key) is memory_obj:
+                pending.pop(key, None)
             if force:
+                for lease in self._lookup_pin_leases.pop(id(memory_obj), []):
+                    lease.active = False
                 # Forced removal abandons the entry, so no later key-based
                 # unpin can reach it. Release the lookup pins it still holds.
                 while memory_obj.is_pinned:
@@ -382,6 +741,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         config: LMCacheEngineConfig,
         metadata: Optional[LMCacheMetadata] = None,
     ) -> MemoryAllocatorInterface:
+        preload_gib = _configured_preload_gib(config)
         cpu_size = config.max_local_cpu_size
         use_hugepages = config.local_cpu_use_hugepages
 
@@ -415,6 +775,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             )
 
         if config.enable_p2p:
+            if preload_gib:
+                raise ValueError("preload_pool_size is unsupported with P2P")
             if use_hugepages:
                 raise ValueError("Hugepages are not supported with P2P mode")
 
@@ -425,7 +787,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
             dtypes = metadata.get_dtypes()
 
             paged_mem_allocator = PagedCpuGpuMemoryAllocator()
-            chunk_size_bytes = get_size_bytes(shapes, dtypes)
+            chunk_size_bytes = _chunk_size_bytes(shapes, dtypes)
             origin_cpu_size_bytes = cpu_size_bytes
             align_cpu_size_bytes = (
                 origin_cpu_size_bytes // chunk_size_bytes * chunk_size_bytes
@@ -453,9 +815,11 @@ class LocalCPUBackend(AllocatorBackendInterface):
             )
 
             if nixl_cpu_enabled:
+                if preload_gib:
+                    raise ValueError("preload_pool_size is unsupported with CPU NIXL")
                 if metadata is None:
                     raise ValueError("metadata required for NIXL CPU mode")
-                chunk_bytes = get_size_bytes(
+                chunk_bytes = _chunk_size_bytes(
                     metadata.get_shapes(), metadata.get_dtypes()
                 )
                 aligned_size = (cpu_size_bytes // chunk_bytes) * chunk_bytes
@@ -522,6 +886,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             # For io_uring, use paged memory allocator so that fixed buffer support
             # can be enabled
             if use_uring and metadata is not None:
+                if preload_gib:
+                    raise ValueError("preload_pool_size is unsupported with io_uring")
                 shapes = metadata.get_shapes()
                 dtypes = metadata.get_dtypes()
                 # Determine memory format based on layerwise and blending settings
@@ -534,7 +900,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                     fmt = MemoryFormat.KV_2LTD
 
                 # Calculate chunk size for alignment
-                chunk_size_bytes = get_size_bytes(shapes, dtypes)
+                chunk_size_bytes = _chunk_size_bytes(shapes, dtypes)
                 origin_cpu_size_bytes = cpu_size_bytes
                 # Align cpu_size_bytes to be a multiple of chunk_size_bytes
                 align_cpu_size_bytes = (
@@ -568,20 +934,34 @@ class LocalCPUBackend(AllocatorBackendInterface):
                     **kwargs,
                 )
 
-            # Default: use non-paged allocator
+            # A zero preload size keeps the legacy single allocator.
+            pool_kwargs: dict[str, Any] = {
+                "numa_mapping": numa_mapping,
+                "use_hugepages": use_hugepages,
+            }
             if allocator_align_bytes is not None:
-                return MixedMemoryAllocator(
-                    cpu_size_bytes,
-                    numa_mapping=numa_mapping,
-                    align_bytes=allocator_align_bytes,
-                    use_hugepages=use_hugepages,
+                pool_kwargs["align_bytes"] = allocator_align_bytes
+            else:
+                pool_kwargs["config"] = config
+            if preload_gib:
+                preload_bytes = int(preload_gib * 1024**3)
+                if preload_bytes <= 0 or preload_bytes >= cpu_size_bytes:
+                    raise ValueError(
+                        "preload_pool_size must be smaller than max_local_cpu_size"
+                    )
+                store_bytes = cpu_size_bytes - preload_bytes
+                logger.info(
+                    "LocalCPUBackend: hot cache split into store %d "
+                    "bytes and preload %d bytes",
+                    store_bytes,
+                    preload_bytes,
                 )
-            return MixedMemoryAllocator(
-                cpu_size_bytes,
-                numa_mapping=numa_mapping,
-                config=config,
-                use_hugepages=use_hugepages,
-            )
+                self._split_pools = True
+                self.preload_allocator = MixedMemoryAllocator(
+                    preload_bytes, **pool_kwargs
+                )
+                return MixedMemoryAllocator(store_bytes, **pool_kwargs)
+            return MixedMemoryAllocator(cpu_size_bytes, **pool_kwargs)
 
     @staticmethod
     def _is_power_of_two(value: int) -> bool:
@@ -653,6 +1033,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         fmt: Optional[MemoryFormat] = None,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: AllocationPurpose = "store",
     ) -> Optional[MemoryObj]:
         """
         Allocate a memory object of shape and dtype
@@ -673,7 +1054,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
         (we use the async serializer to handle this)
         """
         logger.debug(
-            "Allocating memory in local cpu backend with busy loop: %s", busy_loop
+            "Allocating memory in local cpu backend with busy loop: %s purpose: %s",
+            busy_loop,
+            purpose,
         )
         if fmt is None:
             if self.layerwise:
@@ -684,7 +1067,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             else:
                 fmt = MemoryFormat.KV_2LTD
 
-        memory_obj = self.memory_allocator.allocate(shapes, dtypes, fmt)
+        allocator = self._allocator_for(purpose)
+        memory_obj = allocator.allocate(shapes, dtypes, fmt)
         if memory_obj is not None or not eviction:
             return memory_obj
 
@@ -699,9 +1083,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 num_candidates = 1
                 evict_keys = None
                 with self.cpu_lock:
-                    evict_keys = self.cache_policy.get_evict_candidates(
-                        self.hot_cache, num_candidates=num_candidates
-                    )
+                    evict_keys = self._evict_keys(allocator, num_candidates)
                     if evict_keys:
                         # we can continue trying to evict from the hot_cache
                         # and don't need to wait for other requests yet
@@ -736,7 +1118,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 # do not hold the lock during sleep
                 time.sleep(time_to_wait)
 
-            memory_obj = self.memory_allocator.allocate(shapes, dtypes, fmt)
+            memory_obj = allocator.allocate(shapes, dtypes, fmt)
             if memory_obj is not None:
                 break
 
@@ -750,6 +1132,257 @@ class LocalCPUBackend(AllocatorBackendInterface):
         self.stats_monitor.update_local_cpu_evict_metrics(evict_keys_count)
         return memory_obj
 
+    def _store_chunk_bytes(self) -> Optional[int]:
+        """Bytes of one full chunk already sitting in the hot cache.
+
+        Store chunks are uniform when partial chunks are not saved, so one
+        resident object's physical size is the slot size ``allocate`` needs.
+        """
+        for memory_obj in self.hot_cache.values():
+            size_of = getattr(memory_obj, "get_physical_size", None)
+            if not callable(size_of):
+                continue
+            try:
+                size = int(size_of())
+            except Exception:
+                logger.warning("Failed to read cached store chunk size", exc_info=True)
+                continue
+            if size > 0:
+                return size
+        return None
+
+    def _aligned_slot_bytes(
+        self, purpose: AllocationPurpose = "store"
+    ) -> Optional[int]:
+        """One chunk rounded up to the selected allocator's alignment."""
+        chunk_bytes: Optional[int] = None
+        if (
+            self.metadata is not None
+            or getattr(self, "_full_chunk_size_bytes", None) is not None
+        ):
+            try:
+                chunk_bytes = int(self.get_full_chunk_size_bytes())
+            except Exception:
+                logger.warning("Failed to determine full chunk size", exc_info=True)
+        if (chunk_bytes is None or chunk_bytes <= 0) and purpose == "store":
+            chunk_bytes = self._store_chunk_bytes()
+        if chunk_bytes is None or chunk_bytes <= 0:
+            return None
+        allocator = self._allocator_for(purpose)
+        pin = getattr(allocator, "pin_allocator", allocator)
+        address_manager = getattr(pin, "address_manager", None)
+        align = getattr(allocator, "align_bytes", None)
+        if not align:
+            align = getattr(pin, "align_bytes", None)
+        if align:
+            return aligned_slot_bytes(chunk_bytes, int(align))
+        compute = getattr(address_manager, "compute_aligned_size", None)
+        if callable(compute):
+            try:
+                aligned = int(compute(chunk_bytes))
+                if aligned >= chunk_bytes:
+                    return aligned
+                logger.warning("Allocator returned an invalid aligned chunk size")
+            except Exception:
+                logger.warning("Failed to determine allocator alignment", exc_info=True)
+        return None
+
+    def _store_pool(self) -> MemoryAllocatorInterface:
+        """Allocator D2H allocates from. One allocator when pools are not split."""
+        if self._split_pools:
+            return self.store_allocator
+        return self.memory_allocator
+
+    def _allocator_for(self, purpose: AllocationPurpose) -> MemoryAllocatorInterface:
+        """Pick the pool for this allocate. One allocator ignores purpose."""
+        validate_allocation_purpose(purpose)
+        if not self._split_pools:
+            return self.memory_allocator
+        if purpose == "preload":
+            return self.preload_allocator
+        return self.store_allocator
+
+    def _obj_in_allocator(
+        self, memory_obj: MemoryObj, allocator: MemoryAllocatorInterface
+    ) -> bool:
+        """True when this hot-cache object lives in ``allocator``.
+
+        A single allocator owns every object. Split pools compare
+        ``parent_allocator``, which MixedMemoryAllocator sets at allocate.
+        """
+        if not self._split_pools:
+            return True
+        return getattr(memory_obj, "parent_allocator", None) is allocator
+
+    def _evict_keys(
+        self,
+        allocator: MemoryAllocatorInterface,
+        num_candidates: int,
+        *,
+        reserve: bool = True,
+    ) -> list[CacheEngineKey]:
+        """Evictable hot-cache keys whose memory is in ``allocator``.
+
+        In-flight disk writes have ref_count greater than 1, so ``can_evict``
+        is false and they stay. The other pool is not a victim source.
+        """
+        if num_candidates <= 0:
+            return []
+        candidates = self.hot_cache
+        if self._split_pools:
+            candidates = {
+                key: obj
+                for key, obj in self.hot_cache.items()
+                if self._obj_in_allocator(obj, allocator)
+            }
+        select = self.cache_policy.get_evict_candidates
+        if not reserve:
+            peek = getattr(self.cache_policy, "peek_evict_candidates", None)
+            if callable(peek):
+                select = peek
+        return select(candidates, num_candidates=num_candidates)
+
+    def _read_free_blocks(
+        self, allocator: MemoryAllocatorInterface
+    ) -> tuple[Optional[Iterable[_FreeSpan]], Optional[AbstractContextManager[object]]]:
+        """Free address list, or None when this allocator does not expose one."""
+        pin = getattr(allocator, "pin_allocator", allocator)
+        address_manager = getattr(pin, "address_manager", None)
+        free_blocks = getattr(address_manager, "_explicit_list", None)
+        if free_blocks is None:
+            return None, None
+        return free_blocks, getattr(address_manager, "_lock", None)
+
+    def _pool_allocatable_slots(
+        self, allocator: MemoryAllocatorInterface, aligned_bytes: int
+    ) -> Optional[int]:
+        """Return one-chunk slots across free spans, or None if unavailable."""
+        free_blocks, lock = self._read_free_blocks(allocator)
+        if free_blocks is None or lock is None:
+            return None
+        with lock:
+            return aligned_free_slot_count(free_blocks, aligned_bytes)
+
+    def allocatable_bytes(
+        self, allocator: MemoryAllocatorInterface, aligned_bytes: int
+    ) -> Optional[int]:
+        """Count bytes usable for individually allocated chunks in a pool.
+
+        Args:
+            allocator: Allocator whose free spans are inspected.
+            aligned_bytes: Size of one chunk including allocator alignment.
+
+        Returns:
+            Usable bytes across spans, ignoring fragments smaller than a
+            chunk; None if the size is non-positive or spans are unavailable.
+
+        Raises:
+            Exception: Propagates errors while inspecting allocator spans.
+        """
+        if aligned_bytes <= 0:
+            return None
+        stats = self._pool_allocatable_slots(allocator, aligned_bytes)
+        if stats is None:
+            return None
+        return int(stats) * int(aligned_bytes)
+
+    def host_allocatable_bytes(self, aligned_bytes: int) -> Optional[int]:
+        """Bytes a disk GET can pin. Split pools use the preload allocator."""
+        return self.allocatable_bytes(self._allocator_for("preload"), aligned_bytes)
+
+    def aligned_store_slot_bytes(self) -> int:
+        """One store chunk, aligned. Zero when the size cannot be known."""
+        size = self._aligned_slot_bytes()
+        if size is None or size <= 0:
+            return 0
+        return int(size)
+
+    def aligned_preload_slot_bytes(self) -> Optional[int]:
+        """Bytes needed for a full chunk in the preload allocator, if known."""
+        return self._aligned_slot_bytes("preload")
+
+    def _aligned_free_slots(self, aligned_bytes: int) -> Optional[int]:
+        """Sum of aligned chunks across free spans of the store pool.
+
+        ``None`` means the free list or its lock is unavailable. Admission
+        then falls back to the ordinary allocation path.
+        A hole smaller than one aligned chunk contributes nothing.
+        """
+        if aligned_bytes <= 0:
+            return None
+        return self._pool_allocatable_slots(self._store_pool(), aligned_bytes)
+
+    def supports_store_admission(self) -> bool:
+        return self.use_hot and self._split_pools
+
+    @_lmcache_nvtx_annotate
+    def ensure_free_chunks(
+        self,
+        num_chunks: int,
+        span_bytes: int = 0,
+    ) -> Optional[int]:
+        """Reclaim the store pool until this step has enough chunk slots.
+
+        ``span_bytes`` is one aligned chunk. ``store`` allocates one chunk at
+        a time, so a slot is one hole of at least that size, and several holes
+        add. Reclaim continues while the sum of those slots is below
+        ``num_chunks``. Raw free bytes are not the stop condition: a 7-chunk
+        hole plus fragments still short of the budget keeps evicting.
+        Victims are ``can_evict`` objects in the store pool only. Pinned
+        objects and in-flight disk writes stay. Returns how many one-chunk
+        allocations fit afterwards, which may be less than ``num_chunks``.
+        No sleep. An unavailable free list returns None.
+        """
+        if not self.use_hot:
+            return None
+        aligned_bytes = self._aligned_slot_bytes()
+        if aligned_bytes is None:
+            return None
+        # One slot is one chunk. The caller's span is that size when known.
+        slot_bytes = span_bytes if span_bytes > 0 else aligned_bytes
+
+        store_pool = self._store_pool()
+        evicted = 0
+        slot_count = 0
+        while True:
+            stats = self._pool_allocatable_slots(store_pool, slot_bytes)
+            if stats is None:
+                return None
+            slot_count = stats
+            if num_chunks <= 0 or slot_count >= num_chunks:
+                break
+            with self.cpu_lock:
+                evict_keys = self._evict_keys(
+                    store_pool, min(64, max(1, num_chunks - slot_count))
+                )
+                if not evict_keys:
+                    self.stats_monitor.update_local_cpu_evict_failed_count(
+                        max(num_chunks, 1)
+                    )
+                    break
+                # force=False keeps lookup pins. can_evict already skipped
+                # pinned and in-flight objects, and remove() does not take
+                # cpu_lock again when force is false.
+                removed = self.batched_remove(evict_keys, force=False)
+            if removed <= 0:
+                self.stats_monitor.update_local_cpu_evict_failed_count(
+                    max(num_chunks, 1)
+                )
+                break
+            evicted += removed
+
+        if evicted:
+            self.stats_monitor.update_local_cpu_evict_metrics(evicted)
+            logger.debug(
+                "Pre-evicted %d chunks from the store pool for a %d slot store",
+                evicted,
+                num_chunks,
+            )
+        stats = self._pool_allocatable_slots(store_pool, slot_bytes)
+        if stats is None:
+            return None
+        return stats
+
     @_lmcache_nvtx_annotate
     def batched_allocate(
         self,
@@ -759,6 +1392,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
         fmt: Optional[MemoryFormat] = None,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: AllocationPurpose = "store",
     ) -> Optional[List[MemoryObj]]:
         """
         Batched allocate `batch_size` memory objects of shape and dtype
@@ -779,8 +1413,10 @@ class LocalCPUBackend(AllocatorBackendInterface):
         (we use the async serializer to handle this)
         """
         logger.debug(
-            "Batched allocating memory in local cpu backend with busy loop: %s",
+            "Batched allocating memory in local cpu backend with busy loop: %s "
+            "purpose: %s",
             busy_loop,
+            purpose,
         )
         if fmt is None:
             if self.layerwise:
@@ -791,14 +1427,13 @@ class LocalCPUBackend(AllocatorBackendInterface):
             else:
                 fmt = MemoryFormat.KV_2LTD
 
-        memory_objs = self.memory_allocator.batched_allocate(
-            shapes, dtypes, batch_size, fmt
-        )
+        allocator = self._allocator_for(purpose)
+        memory_objs = allocator.batched_allocate(shapes, dtypes, batch_size, fmt)
 
         if memory_objs is not None or not eviction:
             return memory_objs
 
-        assert isinstance(self.memory_allocator, MixedMemoryAllocator)
+        assert isinstance(allocator, MixedMemoryAllocator)
 
         evict_keys_count = 0
         num_attempts = 0
@@ -810,8 +1445,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 num_candidates = min(64, max(1, len(self.hot_cache)))
                 evict_keys = None
                 with self.cpu_lock:
-                    evict_keys = self.cache_policy.get_evict_candidates(
-                        self.hot_cache, num_candidates=num_candidates
+                    evict_keys = self._evict_keys(
+                        allocator, num_candidates, reserve=False
                     )
 
                     # HACK: We assume batch_size=num_layers here.
@@ -828,7 +1463,13 @@ class LocalCPUBackend(AllocatorBackendInterface):
                             old_mem_objs: list[MemoryObj] = []
                             for key in evict_key_all_layer:
                                 old_mem_obj = self.hot_cache.get(key)
-                                if old_mem_obj is None or not old_mem_obj.can_evict:
+                                if (
+                                    old_mem_obj is None
+                                    or not old_mem_obj.can_evict
+                                    or not self._obj_in_allocator(
+                                        old_mem_obj, allocator
+                                    )
+                                ):
                                     old_mem_objs = []
                                     break
                                 old_mem_objs.append(old_mem_obj)
@@ -842,7 +1483,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                                 self.cache_policy.update_on_force_evict(key)
                                 self.hot_cache.pop(key, None)
 
-                            self.memory_allocator.batched_free(old_mem_objs)
+                            allocator.batched_free(old_mem_objs)
 
                             logger.debug(
                                 "Evicting %d chunks from cpu memory", len(old_mem_objs)
@@ -872,9 +1513,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 # do not hold the lock during sleep
                 time.sleep(time_to_wait)
 
-            memory_objs = self.memory_allocator.batched_allocate(
-                shapes, dtypes, batch_size, fmt
-            )
+            memory_objs = allocator.batched_allocate(shapes, dtypes, batch_size, fmt)
             if memory_objs is not None:
                 break
 
@@ -888,7 +1527,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
         return memory_objs
 
     def get_full_chunk_size_bytes(self) -> int:
-        logger.info("Calculating the size of a single LMCache chunk")
+        cached = getattr(self, "_full_chunk_size_bytes", None)
+        if cached is not None:
+            return int(cached)
         assert self.metadata is not None, (
             "metadata required for chunk budget calculation"
         )
@@ -925,7 +1566,8 @@ class LocalCPUBackend(AllocatorBackendInterface):
             hidden_dim,
         )
         logger.debug("Calculated bytes per chunk per rank: %s", chunk_bytes)
-        return chunk_bytes
+        self._full_chunk_size_bytes = int(chunk_bytes)
+        return int(chunk_bytes)
 
     def calculate_chunk_budget(self) -> int:
         """
@@ -989,7 +1631,26 @@ class LocalCPUBackend(AllocatorBackendInterface):
         return self.memory_allocator
 
     def close(self) -> None:
+        lock = getattr(self, "cpu_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_rollback_release_inflight", 0):
+                    raise RuntimeError("Cannot close during CPU rollback handoff")
+        queue = getattr(self, "prefetch_release_queue", None)
+        if queue is not None and not queue.retry():
+            raise RuntimeError("Cannot close with failed prefetch releases")
         if self.batched_msg_sender is not None:
             self.batched_msg_sender.close()
-        self.memory_allocator.close()
+        closed: set[int] = set()
+        for alloc in (
+            getattr(self, "memory_allocator", None),
+            getattr(self, "store_allocator", None),
+            getattr(self, "preload_allocator", None),
+        ):
+            if alloc is None or id(alloc) in closed:
+                continue
+            closed.add(id(alloc))
+            closer = getattr(alloc, "close", None)
+            if callable(closer):
+                closer()
         self.clear()

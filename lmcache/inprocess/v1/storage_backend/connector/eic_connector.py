@@ -766,7 +766,7 @@ class EICConnector(RemoteConnector):
 
     async def close(self):
         if hasattr(self, "pq_executor") and self.pq_executor is not None:
-            await self.pq_executor.shutdown(wait=True)
+            await self.pq_executor.shutdown_async(wait=True)
         if self.connection:
             self.connection = None
         logger.info("closed the eic connection")

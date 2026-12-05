@@ -20,4 +20,4 @@ Examples
    :maxdepth: 1
 
    1p1d
-   xpyd 
+   xpyd

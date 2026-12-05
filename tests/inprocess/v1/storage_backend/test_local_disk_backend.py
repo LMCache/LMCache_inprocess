@@ -2,6 +2,7 @@
 # Standard
 from unittest.mock import MagicMock, patch
 import asyncio
+import errno
 import os
 import shutil
 import tempfile
@@ -99,6 +100,14 @@ def async_loop():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     yield loop
+    # Backends schedule worker creation with run_coroutine_threadsafe even in
+    # synchronous tests. Start those callbacks before cancelling the workers.
+    loop.run_until_complete(asyncio.sleep(0))
+    pending = asyncio.all_tasks(loop)
+    for task in pending:
+        task.cancel()
+    if pending:
+        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
     loop.close()
 
 
@@ -471,6 +480,64 @@ class TestGetBlockingCachePolicyUpdate:
         local_disk_backend.local_cpu_backend.memory_allocator.close()
 
 
+def test_cancelled_async_disk_get_waits_for_real_disk_read(
+    local_disk_backend, async_loop, monkeypatch
+):
+    backend = local_disk_backend
+    key = create_test_key(9876)
+    shape = torch.Size([2, 4, 1, 1])
+    payload = bytes(range(shape.numel() * torch.bfloat16.itemsize))
+    path = backend._key_to_path(key)
+    with open(path, "wb") as stream:
+        stream.write(payload)
+    backend.insert_key(
+        key,
+        size=len(payload),
+        shape=shape,
+        dtype=torch.bfloat16,
+        fmt=MemoryFormat.KV_2LTD,
+    )
+    entered, proceed = threading.Event(), threading.Event()
+    buffers = []
+    contents = []
+    original_read = backend.batched_async_load_bytes_from_disk
+
+    def delayed_read(**kwargs):
+        buffers.extend(kwargs["memory_objs"])
+        entered.set()
+        if not proceed.wait(5):
+            raise TimeoutError("test did not release disk read")
+        result = original_read(**kwargs)
+        contents.extend(bytes(obj.byte_array) for obj in result)
+        return result
+
+    monkeypatch.setattr(backend, "batched_async_load_bytes_from_disk", delayed_read)
+
+    async def run():
+        task = asyncio.create_task(backend.batched_get_non_blocking("A", [key]))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert buffers[0].metadata.pin_count == 1
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            proceed.set()
+
+    try:
+        async_loop.run_until_complete(run())
+        assert len(buffers) == 1
+        assert contents == [payload]
+        assert buffers[0].metadata.pin_count == 0
+        assert buffers[0].get_ref_count() == 0
+        assert backend.dict[key].pin_count == 0
+    finally:
+        backend.local_cpu_backend.memory_allocator.close()
+
+
 class TestBatchedGetBlocking:
     """Tests for the concurrent batched_get_blocking() override."""
 
@@ -626,6 +693,10 @@ class TestSubmitPutTask:
         resident_metadata = MagicMock()
         backend = object.__new__(LocalDiskBackend)
         backend.disk_lock = threading.Lock()
+        backend._lifecycle_condition = threading.Condition()
+        backend._active_put_submissions = 0
+        backend._put_submission_threads = {}
+        backend._close_started = False
         backend.dict = {key: resident_metadata}
         backend.cache_policy = MagicMock()
         backend.disk_worker = MagicMock()
@@ -655,3 +726,42 @@ class TestSubmitPutTask:
         memory_obj.get_physical_size.assert_not_called()
         memory_obj.ref_count_up.assert_not_called()
         callback.assert_not_called()
+
+
+def test_direct_put_with_real_cpu_allocator(local_disk_backend, async_loop):
+    backend = local_disk_backend
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT is unavailable")
+    backend.use_odirect = True
+    size = backend.os_disk_bs
+    shape = torch.Size([size])
+    obj = backend.local_cpu_backend.allocate(shape, torch.uint8, MemoryFormat.KV_2LTD)
+    assert obj is not None
+    data = bytes(index % 251 for index in range(size))
+    obj.byte_array.cast("B")[:] = data
+    assert obj.get_ref_count() == 1
+    key = create_test_key(9877)
+    final = backend._key_to_path(key)
+    probe = os.path.join(backend.path, "direct-probe")
+    finished = threading.Event()
+    try:
+        try:
+            backend.write_file(obj.byte_array, probe)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                pytest.skip(f"O_DIRECT unavailable on test filesystem: {exc}")
+            raise
+        os.remove(probe)
+        backend.submit_put_task(key, obj, on_complete_callback=lambda _: finished.set())
+        assert finished.wait(5)
+        assert not backend.disk_worker.exists_in_put_tasks(key)
+        assert backend.contains(key)
+        with open(final, "rb") as stream:
+            assert stream.read() == data
+        assert obj.get_ref_count() == 1
+        assert not [name for name in os.listdir(backend.path) if name.endswith(".tmp")]
+    finally:
+        if os.path.exists(probe):
+            os.remove(probe)
+        async_loop.run_until_complete(asyncio.to_thread(backend.close))
+        obj.ref_count_down()

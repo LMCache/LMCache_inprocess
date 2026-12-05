@@ -361,7 +361,9 @@ class PDBackend(AllocatorBackendInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: str = "store",
     ) -> Optional[MemoryObj]:
+        del purpose
         if fmt is None:
             fmt = MemoryFormat.KV_2LTD
         # NOTE: no eviction and busy_loop in PD
@@ -380,7 +382,9 @@ class PDBackend(AllocatorBackendInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: str = "store",
     ):
+        del purpose
         if fmt is None:
             fmt = MemoryFormat.KV_2LTD
         alloc_type = "cpu" if self.corrected_device == "cpu" else "gpu"
@@ -1069,6 +1073,15 @@ class PDBackend(AllocatorBackendInterface):
                     del self.data[key]
                 return True
             return False
+
+    def remove_if_owned(self, key: CacheEngineKey, memory_obj: MemoryObj) -> bool:
+        """Detach this exact PD object and release its backend-owned reference."""
+        with self.data_lock:
+            if self.data.get(key) is not memory_obj:
+                return False
+            memory_obj.ref_count_down()
+            del self.data[key]
+            return True
 
     ############################################################
     # Decoder functions end

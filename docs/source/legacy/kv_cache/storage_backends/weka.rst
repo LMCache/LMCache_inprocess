@@ -133,5 +133,3 @@ and then comment out the ``LMCACHE_CONFIG_FILE`` below:
         --max-model-len 65536 \
         --kv-transfer-config \
         '{"kv_connector":"LMCacheConnectorV1", "kv_role":"kv_both"}'
-
-

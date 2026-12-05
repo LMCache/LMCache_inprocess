@@ -58,6 +58,20 @@ class _CPUConnector(LMCacheConnectorV1Impl):
         self.enable_blending = False
 
 
+def test_async_load_forwards_lookup_epoch_in_worker_metadata():
+    request = ReqMeta(
+        req_id="A",
+        token_ids=list(range(4)),
+        slot_mapping=torch.arange(4, dtype=torch.long),
+        load_spec=LoadSpec(0, 4, True, lookup_epoch=7),
+    )
+    engine = MagicMock(spec=LMCacheEngine)
+    engine.retrieve.return_value = torch.ones(4, dtype=torch.bool)
+    connector = _CPUConnector([request], engine, "async")
+    connector.start_load_kv(MagicMock(attn_metadata=object()))
+    assert engine.retrieve.call_args.kwargs["lookup_epoch"] == 7
+
+
 @pytest.mark.parametrize("loading", ["sync", "async", "layerwise"])
 def test_start_load_releases_sync_lookup_before_next_request(
     loading: Literal["sync", "async", "layerwise"],

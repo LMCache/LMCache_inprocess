@@ -6,7 +6,10 @@ import time
 
 # First Party
 from lmcache.inprocess.observability import PrometheusLogger
-from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
+from lmcache.inprocess.v1.lookup_client.abstract_client import (
+    LegacyLookupWrapper,
+    LookupClientInterface,
+)
 from lmcache.inprocess.v1.lookup_client.record_strategies import (
     AsyncRecorder,
     create_record_strategy,
@@ -21,11 +24,12 @@ if TYPE_CHECKING:
     from lmcache.inprocess.v1.config import LMCacheEngineConfig
     from lmcache.inprocess.v1.lookup_client.record_strategies import RecordStrategy
     from lmcache.inprocess.v1.metadata import LMCacheMetadata
+    from lmcache.inprocess.v1.tier_pipeline import LookupPhase
 
 logger = init_logger(__name__)
 
 
-class ChunkStatisticsLookupClient(LookupClientInterface):
+class ChunkStatisticsLookupClient(LegacyLookupWrapper, LookupClientInterface):
     """Wrapper client that tracks chunk reuse statistics."""
 
     def __init__(
@@ -120,28 +124,11 @@ class ChunkStatisticsLookupClient(LookupClientInterface):
     def wait_for_async_processing(self, timeout: float = 5.0) -> bool:
         return self.recorder.wait_for_completion(timeout)
 
-    def lookup(
-        self,
-        token_ids: Union["torch.Tensor", list[int]],
-        lookup_id: str,
-        request_configs: Optional[dict] = None,
-    ) -> Optional[int]:
-        start_time = time.time()
-        result = self.actual_lookup_client.lookup(
-            token_ids,
-            lookup_id,
-            request_configs,
-        )
-        lookup_elapsed = time.time() - start_time
+    def _record_lookup(self, token_ids, lookup_id: str, lookup_elapsed: float) -> None:
         with self.lock:
             self.lookup_time += lookup_elapsed
-
-        if not self.enabled:
-            return result
-
-        with self.lock:
-            if lookup_id in self.request_seen:
-                return result
+            if not self.enabled or lookup_id in self.request_seen:
+                return
             self.request_seen.add(lookup_id)
 
         start_time = time.time()
@@ -156,7 +143,51 @@ class ChunkStatisticsLookupClient(LookupClientInterface):
         with self.lock:
             self.check_exit_time += check_elapsed
 
+    def lookup(
+        self,
+        token_ids: Union["torch.Tensor", list[int]],
+        lookup_id: str,
+        request_configs: Optional[dict] = None,
+    ) -> Optional[int]:
+        start_time = time.time()
+        result = self.actual_lookup_client.lookup(token_ids, lookup_id, request_configs)
+        self._record_lookup(token_ids, lookup_id, time.time() - start_time)
         return result
+
+    @property
+    def tier_admission(self):
+        return self.actual_lookup_client.tier_admission
+
+    def submit_lookup(
+        self,
+        token_ids: Union["torch.Tensor", list[int]],
+        lookup_id: str,
+        request_configs: Optional[dict] = None,
+    ) -> bool:
+        start_time = time.time()
+        accepted = self.actual_lookup_client.submit_lookup(
+            token_ids, lookup_id, request_configs
+        )
+        self._record_lookup(token_ids, lookup_id, time.time() - start_time)
+        return accepted
+
+    def lookup_phase(self, lookup_id: str) -> "LookupPhase":
+        """Return the wrapped client's phase for this lookup."""
+        return self.actual_lookup_client.lookup_phase(lookup_id)
+
+    def lookup_offered_at(self, lookup_id: str) -> Optional[float]:
+        """Return the wrapped offer time, or None if unavailable."""
+        return self.actual_lookup_client.lookup_offered_at(lookup_id)
+
+    def preloaded_tokens(self, lookup_id: str) -> int:
+        """Return the number of host-ready tokens from the wrapped client."""
+        return self.actual_lookup_client.preloaded_tokens(lookup_id)
+
+    def cancel_lookup(self, lookup_id: str) -> None:
+        self.actual_lookup_client.cancel_lookup(lookup_id)
+
+    def retire_lookup(self, lookup_id: str) -> None:
+        self.actual_lookup_client.retire_lookup(lookup_id)
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         self.actual_lookup_client.clear_lookup_status(lookup_id)
@@ -165,10 +196,10 @@ class ChunkStatisticsLookupClient(LookupClientInterface):
         return self.actual_lookup_client.supports_producer_reuse()
 
     def close(self) -> None:
+        self.actual_lookup_client.close()
         if self.enabled:
             self.stop_statistics()
         self.recorder.close()
-        self.actual_lookup_client.close()
 
     def _check_exit_conditions(self) -> None:
         if not self.enable_auto_exit:

@@ -108,5 +108,3 @@ The Controller provides a management API for runtime cache operations:
 * **Health & Finish Checks**: Report worker health and confirm completion of async operations
 
 The Controller coordinates with all LMCache workers in the system, providing centralized management for both single-instance and distributed deployments.
-
-

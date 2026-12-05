@@ -102,3 +102,24 @@ Create a GitHub release with a `vX.Y.Z` tag. The release workflow builds the
 source distribution and universal wheel, validates both, uploads them as GitHub
 release artifacts, and publishes to PyPI through Trusted Publishing when the
 `pypi` environment is configured for this repository.
+
+## Split metadata lookup status
+
+The optional split lookup separates metadata checks from prefetch. The current
+implementation includes scheduler admission, prefetch ownership and cleanup,
+cache-policy-aware eviction, disk failure handling and repeated retrieval for
+supported configurations. See the [usage documentation](docs/source/legacy/kv_cache/async_loading.rst)
+and [review audit](docs/pr35-review-audit.md) for configuration and coverage.
+
+Local validation covers CPU and disk, local Redis, loopback S3, controlled P2P
+and local ZeroMQ. Limited real GPU/vLLM inference and CPU cache retrieval have
+also been exercised; full GPU coverage, cloud S3, RDMA and cross-host behavior
+remain unverified. The allocator still uses private upstream free-span fields, and the
+legacy protocol lacks generation and cleanup acknowledgements. Continuous
+failures or unanswered requests may retain cleanup state. PR #35 remains one
+large change and awaits maintainer review. The deferred queueing phase has been
+separated, along with legacy completion and partial-start cleanup; the lookup
+loop shares chunk advancement across both modes. The main loop remains long.
+One small historical-baseline comparison did not show a throughput improvement;
+the common LMCache dependency versions differed. Performance above upstream
+remains unverified, including for larger working sets.

@@ -94,7 +94,7 @@ Example ``lmcache-config.yaml`` for POSIX backend with multipath support:
       enable_nixl_storage: true
       nixl_backend: POSIX
       nixl_pool_size: 64
-      nixl_path: 
+      nixl_path:
         - /mnt/nixl/cache0/
         - /mnt/nixl/cache1/
         - /mnt/nixl/cache2/

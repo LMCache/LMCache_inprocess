@@ -22,7 +22,7 @@ Your server should have at least 2 GPUs.
 
 For centralized sharing, this uses ports 8000 and 8001 for vLLM and port 6379 for Redis.
 
-For P2P sharing: 
+For P2P sharing:
 
 - `NIXL <https://github.com/ai-dynamo/nixl>`_ installed on the host.
 - Port 8010 and 8011 for 2 vllms servers.

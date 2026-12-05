@@ -52,6 +52,7 @@ class MockMemoryObj:
         self.obj_id = obj_id
         self.ref_count = 1
         self.ref_count_down_called = False
+        self.is_pinned = False
 
     def ref_count_down(self):
         self.ref_count -= 1
@@ -67,7 +68,14 @@ class MockAsyncLookupServer:
     def __init__(self):
         self.responses = []
 
-    def send_response_to_scheduler(self, lookup_id: str, retrieved_length: int):
+    def send_response_to_scheduler(
+        self,
+        lookup_id: str,
+        retrieved_length: int,
+        kind: str = "",
+        epoch: int = 0,
+    ):
+        del kind, epoch
         self.responses.append((lookup_id, retrieved_length))
 
 

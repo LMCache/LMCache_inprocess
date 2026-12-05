@@ -4,7 +4,10 @@ from typing import TYPE_CHECKING, Optional, Union
 
 # First Party
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    validate_split_lookup_config,
+)
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.inprocess.v1.lookup_client.chunk_statistics_lookup_client import (
     ChunkStatisticsLookupClient,
@@ -62,6 +65,7 @@ class LookupClientFactory:
             A lookup client instance
         """
 
+        validate_split_lookup_config(config)
         client: LookupClientInterface
         # Check if external_lookup_client is configured
         if config.external_lookup_client is not None:
@@ -121,6 +125,7 @@ class LookupClientFactory:
             A lookup server instance, or None if no server should be created
         """
         config = lmcache_engine.config
+        validate_split_lookup_config(config)
         assert isinstance(config, LMCacheEngineConfig), (
             "LMCache v1 config is expected for lookup server and client"
         )

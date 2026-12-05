@@ -69,8 +69,11 @@ def _make_connector(requests):
     connector._manager = _FakeManager(engine)
     connector.kv_role = "kv_producer"
     connector.use_layerwise = True
+    connector.num_layers = 1
+    connector.enable_blending = False
+    connector.config = SimpleNamespace(save_unfull_chunk=False)
     connector.device = "cpu"
-    connector._lmcache_chunk_size = 8
+    connector._lmcache_chunk_size = 4
     connector.kv_caches = {"layer0": torch.zeros(1)}
     connector._layerwise_save_storers = {}
     return connector, metadata, engine
@@ -90,13 +93,13 @@ def test_layerwise_storer_is_request_scoped_across_interleaved_finalize() -> Non
     connector.wait_for_save()
     assert engine.store_steps["req-1"] == 2
     assert engine.store_steps["req-2"] == 1
-    assert engine.unpinned == ["req-1"]
+    assert engine.unpinned == ["req-1", "req-2", "req-1"]
     assert set(connector._layerwise_save_storers.keys()) == {"req-2"}
 
     metadata.requests = [_make_req("req-2")]
     connector.wait_for_save()
     assert engine.store_steps["req-2"] == 2
-    assert engine.unpinned == ["req-1", "req-2"]
+    assert engine.unpinned == ["req-1", "req-2", "req-1", "req-2"]
     assert connector._layerwise_save_storers == {}
 
 

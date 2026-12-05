@@ -104,7 +104,7 @@ This indicates that the KV cache has been successfully offloaded to CPU memory.
 Use CPU offloading in online inference
 --------------------------------------
 
-This section demonstrates how to use CPU memory offloading in online serving scenarios. 
+This section demonstrates how to use CPU memory offloading in online serving scenarios.
 
 First, create a configuration file named ``lmcache_config.yaml`` with the following content:
 
@@ -133,7 +133,7 @@ Key parameters explained:
 
 - ``LMCACHE_CONFIG_FILE``: Path to the LMCache configuration file.
 - ``--kv-transfer-config``: Configures LMCache integration
-    - ``kv_connector``: Specifies the LMCache connector 
+    - ``kv_connector``: Specifies the LMCache connector
     - ``kv_role``: Set to "kv_both" for both storing and loading KV cache
 
 Once the server is running, you can send requests to it using curl. Here's an example of how to send a request to the vLLM server with LMCache integration:
@@ -372,33 +372,33 @@ Save the following script as ``cpu-offloading.py``:
         """Main execution function."""
         # Parse command line arguments
         args = parse_arguments()
-        
+
         # Setup environment if LMCache is enabled
         if args.enable_lmcache:
             setup_lmcache_environment(args.num_prompts, args.num_tokens)
-        
+
         # Create prompts and sampling parameters
         prompts = create_test_prompts(num_prompts=args.num_prompts, num_tokens=args.num_tokens)
         sampling_params = SamplingParams(temperature=0, top_p=0.95, max_tokens=1)
-        
+
         # Initialize model
         llm = initialize_llm(enable_lmcache=args.enable_lmcache)
-        
+
         # First run
         print("\nFirst run:")
         first_run_time = generate_and_print_output(llm, prompts, sampling_params)
         print(f"First run time: {first_run_time:.2f} seconds")
-        
+
         # Second run
         print("\nSecond run:")
         second_run_time = generate_and_print_output(llm, prompts, sampling_params)
         print(f"Second run time: {second_run_time:.2f} seconds")
-        
+
         # Print speedup
         if first_run_time > 0:
             speedup = first_run_time / second_run_time
             print(f"\nSpeedup (first run / second run): {speedup:.2f}x")
-        
+
         # Cleanup if LMCache was enabled
         if args.enable_lmcache:
             LMCacheEngineBuilder.destroy(ENGINE_NAME)
@@ -413,7 +413,7 @@ Running the Example
 
    .. code-block:: bash
 
-       python cpu-offloading.py 
+       python cpu-offloading.py
 
    You'll see output like:
 
@@ -436,8 +436,8 @@ Running the Example
 
        Speedup (first run / second run): 7.43x
 
-The significant speedup in the second case demonstrates how LMCache effectively manages KV cache offloading to CPU memory. 
-When the total size of KV cache exceeds GPU memory, LMCache allows you to store and reuse the cache from CPU memory, 
+The significant speedup in the second case demonstrates how LMCache effectively manages KV cache offloading to CPU memory.
+When the total size of KV cache exceeds GPU memory, LMCache allows you to store and reuse the cache from CPU memory,
 resulting in much faster subsequent generations for prompts with shared prefixes.
 
 
@@ -460,7 +460,7 @@ If you encounter the following error:
 
 .. code-block:: text
 
-    (EngineCore_DP0 pid=55437) ERROR 10-04 14:44:47 [core.py:708] RuntimeError: 
+    (EngineCore_DP0 pid=55437) ERROR 10-04 14:44:47 [core.py:708] RuntimeError:
     Cannot re-initialize CUDA in forked subprocess. To use CUDA with multiprocessing, you must use the 'spawn' start method
 
 You can resolve this issue using one of the following methods:

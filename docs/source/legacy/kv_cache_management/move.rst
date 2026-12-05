@@ -20,7 +20,7 @@ The function moves the KV cache chunks identified by ``tokens`` from
 ``(instance_id, location)``. Setting ``copy`` to ``True`` copies the
 KV cache instead of moving it.
 
-Note that NIXL is required to  be installed for P2P transfer. 
+Note that NIXL is required to  be installed for P2P transfer.
 We'll support other transports later such as Python socket and Mooncake.
 
 Example usage:

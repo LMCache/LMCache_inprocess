@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Union,
+)
 import abc
 import asyncio
 
@@ -22,6 +31,15 @@ from lmcache.v1.memory_management import (
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.storage_backend import LocalCPUBackend
+
+
+AllocationPurpose = Literal["store", "preload"]
+
+
+def validate_allocation_purpose(purpose: str) -> None:
+    """Reject unknown purposes before selecting or invoking an allocator."""
+    if purpose not in ("store", "preload"):
+        raise ValueError(f"Unknown allocation purpose: {purpose!r}")
 
 
 class StorageBackendInterface(metaclass=abc.ABCMeta):
@@ -360,6 +378,7 @@ class AllocatorBackendInterface(StorageBackendInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: AllocationPurpose = "store",
     ) -> Optional[MemoryObj]:
         """
         Allocates memory in the backend to hold a tensor of the given shape.
@@ -373,6 +392,7 @@ class AllocatorBackendInterface(StorageBackendInterface):
         :param bool busy_loop: whether to enable a busy loop to wait
             for in-progress store operations to finish and release the
             memory space for retrieve.
+        :param purpose: ``store`` for D2H or ``preload`` for a cache read.
 
         :return: A MemoryObj wrapping the allocated memory. Returns
             None if the allocation failed.
@@ -390,6 +410,7 @@ class AllocatorBackendInterface(StorageBackendInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         eviction: bool = True,
         busy_loop: bool = True,
+        purpose: AllocationPurpose = "store",
     ) -> Optional[list[MemoryObj]]:
         """
         Allocates memory in the backend to hold a tensor of the given shape
@@ -406,6 +427,7 @@ class AllocatorBackendInterface(StorageBackendInterface):
         :param bool busy_loop: whether to enable a busy loop to wait
             for in-progress store operations to finish and release the
             memory space for retrieve.
+        :param purpose: ``store`` for D2H or ``preload`` for a cache read.
 
         :return: A MemoryObj wrapping the allocated memory. Returns
             None if the allocation failed.

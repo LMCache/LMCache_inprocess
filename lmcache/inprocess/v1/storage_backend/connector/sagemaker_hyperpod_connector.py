@@ -1005,7 +1005,7 @@ class SageMakerHyperPodConnector(RemoteConnector):
 
         # Shutdown priority queue executor
         try:
-            await self.pq_executor.shutdown(wait=True)
+            await self.pq_executor.shutdown_async(wait=True)
         except Exception as e:
             logger.warning("Error shutting down executor: %s", e)
 

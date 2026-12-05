@@ -750,3 +750,16 @@ def lmcache_engine_metadata(role="worker"):
         use_mla=False,
         role=role,
     )
+
+
+@pytest.fixture
+def patch_review_method(request):
+    """Restore method patches when the test completes."""
+
+    def apply(target, name, replacement, *, create=False):
+        patcher = patch.object(target, name, replacement, create=create)
+        result = patcher.start()
+        request.addfinalizer(patcher.stop)
+        return result
+
+    return apply

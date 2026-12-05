@@ -413,6 +413,19 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default": False,
         "env_converter": _to_bool,
     },
+    # Off: one lookup response means the tokens are already in host memory.
+    # On: metadata lookup runs when a request enters the waiting queue, and
+    # the slow-tier GET runs only when the whole prefix fits in host memory.
+    "split_metadata_lookup": {
+        "type": bool,
+        "default": False,
+        "env_converter": _to_bool,
+    },
+    "preload_pool_size": {
+        "type": float,
+        "default": 0.0,
+        "env_converter": float,
+    },
     "internal_api_server_enabled": {
         "type": bool,
         "default": False,
@@ -674,6 +687,59 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
 }
 
 
+def validate_repeat_retrieval_config(config) -> bool:
+    """Select repeated retrieval for supported async storage configurations."""
+    extra = getattr(config, "extra_config", None) or {}
+    requested = extra.get("experimental_repeat_retrieval")
+    if "experimental_repeat_retrieval" in extra and not isinstance(requested, bool):
+        raise ValueError("experimental_repeat_retrieval must be a boolean")
+    remote_url = getattr(config, "remote_url", None)
+    supported_remote = remote_url is None or (
+        isinstance(remote_url, str) and remote_url.startswith(("redis://", "s3://"))
+    )
+    supported = (
+        getattr(config, "enable_async_loading", False)
+        and getattr(config, "local_cpu", False)
+        and (
+            not getattr(config, "enable_blending", False)
+            or getattr(config, "use_layerwise", False)
+        )
+        and not getattr(config, "enable_pd", False)
+        and getattr(config, "gds_path", None) is None
+        and getattr(config, "maru_path", None) is None
+        and supported_remote
+        and not getattr(config, "storage_plugins", None)
+        and not getattr(config, "remote_storage_plugins", None)
+        and not extra.get("enable_nixl_storage", False)
+    )
+    if requested is True and not supported:
+        raise ValueError(
+            "experimental_repeat_retrieval requires asynchronous local CPU "
+            "storage with optional local disk, P2P, Redis or S3, "
+            "with layerwise retrieval when blending is enabled"
+        )
+    if requested is False:
+        return False
+    return bool(supported)
+
+
+def validate_split_lookup_config(config) -> None:
+    """Reject lookup client modes that do not support the split protocol."""
+    if not (
+        getattr(config, "split_metadata_lookup", False)
+        and getattr(config, "enable_async_loading", False)
+    ):
+        return
+    if (
+        getattr(config, "enable_scheduler_bypass_lookup", False)
+        or getattr(config, "external_lookup_client", None) is not None
+    ):
+        raise ValueError(
+            "split_metadata_lookup does not support scheduler bypass "
+            "or external lookup clients"
+        )
+
+
 # Specialized methods that are unique to LMCacheEngineConfig
 def _validate_config(self):
     """Validate configuration"""
@@ -687,6 +753,9 @@ def _validate_config(self):
     #         "CPU memory fragmentation"
     #     )
     #     self.save_unfull_chunk = False
+
+    validate_split_lookup_config(self)
+    validate_repeat_retrieval_config(self)
 
     if self.min_retrieve_tokens < 0:
         raise ValueError(

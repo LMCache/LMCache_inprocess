@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 import asyncio
 import gc
 import multiprocessing
+import threading
 import time
 
 # Third Party
@@ -32,8 +33,18 @@ from lmcache import torch_dev, torch_device_type
 from lmcache.inprocess.observability import LMCacheStatsLogger, LMCStatsMonitor
 from lmcache.inprocess.usage_telemetry.context import InitializeUsageContext
 from lmcache.inprocess.utils import CacheEngineKey
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
-from lmcache.inprocess.v1.event_manager import EventManager, EventStatus, EventType
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    validate_repeat_retrieval_config,
+)
+from lmcache.inprocess.v1.event_manager import (
+    LOADING_EPOCH_ATTR,
+    EventManager,
+    EventStatus,
+    EventType,
+    PrefetchReleaseQueue,
+    prefetch_entry_owner,
+)
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
 from lmcache.inprocess.v1.gpu_connector.utils import assert_layerwise_gpu_connector
 from lmcache.inprocess.v1.hidden_state_store import HiddenStateStore
@@ -41,6 +52,7 @@ from lmcache.inprocess.v1.memory_allocators.cu_file_memory_allocator import (
     CuFileMemoryAllocator,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
+from lmcache.inprocess.v1.retrieval_leases import RetrievalLeases
 from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
 from lmcache.inprocess.v1.system_detection import NUMADetector, NUMAMapping
 from lmcache.inprocess.v1.token_database import (
@@ -104,6 +116,9 @@ class LMCacheEngine:
         broadcast_object_fn: Callable[[Any, int], Any],
     ):
         logger.info("Creating LMCacheEngine with config: %s", config)
+        repeat_retrieval = validate_repeat_retrieval_config(config)
+        self._repeat_retrieval_leases = RetrievalLeases() if repeat_retrieval else None
+        self._fallback_release_queue = PrefetchReleaseQueue()
         self.config = config
         self.metadata = metadata
         self.token_database = token_database
@@ -130,6 +145,10 @@ class LMCacheEngine:
         # Typed as List[MemoryObj] (the supertype) so the list can be
         # passed directly to batched_to_gpu without an invariance cast.
         self._leader_gpu_substitute_objs: List[MemoryObj] = []
+        self._failed_transfer_lock = threading.Lock()
+        self._failed_transfers: list[
+            tuple[list, dict, bool, list, Optional[tuple]]
+        ] = []
 
         self.enable_controller = config.enable_controller
 
@@ -295,6 +314,11 @@ class LMCacheEngine:
 
     def post_init(self, **kwargs) -> None:
         if not self.post_inited:
+            enabled = validate_repeat_retrieval_config(self.config)
+            if enabled != (getattr(self, "_repeat_retrieval_leases", None) is not None):
+                raise ValueError(
+                    "experimental_repeat_retrieval cannot change at runtime"
+                )
             logger.info("Post initializing LMCacheEngine")
             lookup_server_worker_ids = self.config.get_lookup_server_worker_ids(
                 self.metadata.use_mla, self.metadata.world_size
@@ -378,6 +402,36 @@ class LMCacheEngine:
             return self.storage_manager.is_hot_cache_enabled()
         return False
 
+    def pre_evict_for_save(
+        self,
+        num_chunks: int,
+        span_bytes: int = 0,
+    ) -> Optional[int]:
+        """Reclaim the store pool before this step's stores allocate.
+
+        ``num_chunks`` is how many one-chunk allocations this step still needs.
+        ``span_bytes`` is the size of one chunk. Eviction is best-effort and
+        only takes store-pool objects that ``can_evict``. Returns how many
+        one-chunk allocations fit afterwards, summed across holes. A caller
+        that still cannot fit one request skips that store and does not copy
+        KV off the GPU.
+        """
+        if self.storage_manager is None:
+            return None
+        if not (
+            getattr(self.config, "split_metadata_lookup", False)
+            and getattr(self.config, "enable_async_loading", False)
+        ):
+            return None
+        backend = self.storage_manager.allocator_backend
+        supports = getattr(backend, "supports_store_admission", None)
+        if not callable(supports) or not supports():
+            return None
+        ensure = getattr(backend, "ensure_free_chunks", None)
+        if not callable(ensure):
+            return None
+        return ensure(num_chunks, span_bytes=span_bytes)
+
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
     def store(
@@ -424,6 +478,11 @@ class LMCacheEngine:
 
         # Get req_id for logging
         req_id = self._get_req_id(kwargs)
+        # The vLLM save path sets this after it has already counted aligned
+        # free slots. A failed allocate releases what this call already took
+        # and returns before any GPU-to-CPU copy. Other callers keep the
+        # partial-store behaviour.
+        drop_on_alloc_miss = bool(kwargs.pop("drop_on_alloc_miss", False))
 
         # Initialize num_to_store_tokens to avoid reference before assignment
         num_to_store_tokens = 0
@@ -467,6 +526,7 @@ class LMCacheEngine:
         ends: List[int] = []
         keys: List[CacheEngineKey] = []
         memory_objs: List[MemoryObj] = []
+        pending_store_events = []
 
         tot_kv_size = 0
         tot_token_num = 0
@@ -505,12 +565,24 @@ class LMCacheEngine:
                 memory_obj = self.storage_manager.allocate(
                     kv_shapes,
                     kv_dtypes,
-                    busy_loop=self.config.get_extra_config_value(
-                        "force_store_wait", False
-                    ),
+                    eviction=not drop_on_alloc_miss,
+                    busy_loop=False
+                    if drop_on_alloc_miss
+                    else self.config.get_extra_config_value("force_store_wait", False),
                     fmt=self.fmt,
+                    purpose="store",
                 )
                 if memory_obj is None:
+                    if drop_on_alloc_miss:
+                        for held in memory_objs:
+                            held.ref_count_down()
+                        logger.warning(
+                            "Dropping KV for request %s before D2H; "
+                            "allocated %d chunks and the next one did not fit.",
+                            req_id,
+                            len(memory_objs),
+                        )
+                        return
                     logger.warning(
                         "Local cpu memory under pressure so"
                         " choosing to store only "
@@ -553,8 +625,11 @@ class LMCacheEngine:
                             % stored_event
                         )
                     )
-                    self.kv_events.append(stored_event)
+                    pending_store_events.append(stored_event)
                     prev_key = key.chunk_hash
+
+        if pending_store_events:
+            self.kv_events.extend(pending_store_events)
 
         # memory_objs might be empty, directly return to avoid sending tokens
         if not memory_objs:
@@ -634,6 +709,7 @@ class LMCacheEngine:
 
         # Get req_id for logging
         req_id = self._get_req_id(kwargs)
+        drop_on_alloc_miss = bool(kwargs.pop("drop_on_alloc_miss", False))
 
         if mask is not None:
             num_to_store_tokens = torch.sum(mask).item()
@@ -665,6 +741,7 @@ class LMCacheEngine:
         ends = []
         keys = []
         memory_objs = []
+        pending_store_events = []
         tot_token_num = 0
         kv_dtype = self.metadata.kv_dtype
         request_configs = kwargs.get("request_configs")
@@ -703,10 +780,28 @@ class LMCacheEngine:
                 kv_dtype,
                 batch_size=self.num_layers,
                 fmt=self.fmt,
-                busy_loop=self.config.get_extra_config_value("force_store_wait", False),
+                eviction=not drop_on_alloc_miss,
+                busy_loop=False
+                if drop_on_alloc_miss
+                else self.config.get_extra_config_value("force_store_wait", False),
+                purpose="store",
             )
 
             if memory_objs_multi_layer is None:
+                if drop_on_alloc_miss:
+                    for layer_objs in memory_objs:
+                        for held in layer_objs:
+                            held.ref_count_down()
+                    memory_objs = []
+                    keys = []
+                    pending_store_events.clear()
+                    tot_token_num = 0
+                    logger.warning(
+                        "Dropping layerwise KV for request %s before D2H; "
+                        "the next chunk did not fit.",
+                        req_id,
+                    )
+                    break
                 logger.warning(
                     "Local cpu memory under pressure so"
                     " choosing to not store the KV cache."
@@ -742,8 +837,11 @@ class LMCacheEngine:
                     "Added kv cache event '%s' to kv cache events queue",
                     stored_event,
                 )
-                self.kv_events.append(stored_event)
+                pending_store_events.append(stored_event)
                 prev_key = key.chunk_hash
+
+        if pending_store_events:
+            self.kv_events.extend(pending_store_events)
 
         if keys:
             # Transpose the keys and memory objects into layer major format
@@ -791,8 +889,6 @@ class LMCacheEngine:
         self.stats_monitor.on_store_finished(monitor_req_id, tot_token_num)
         yield
 
-    @_lmcache_nvtx_annotate
-    @torch.inference_mode()
     def retrieve(
         self,
         tokens: Union[torch.Tensor, list[int]],
@@ -824,6 +920,46 @@ class LMCacheEngine:
         retrieval, the caller must release its pins with ``lookup_unpin(lookup_id)``
         before issuing further blocking retrievals that may need cache space.
         """
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is None:
+            return self._retrieve_impl(tokens, mask, **kwargs)
+        with leases.read_operation():
+            return self._retrieve_impl(tokens, mask, **kwargs)
+
+    @_lmcache_nvtx_annotate
+    @torch.inference_mode()
+    def _retrieve_impl(
+        self,
+        tokens: Union[torch.Tensor, list[int]],
+        mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Retrieve the KV caches from the cache engine. And put the retrieved
+        KV cache to the serving engine via the GPU connector.
+
+        :param torch.Tensor tokens: The tokens of the corresponding KV caches.
+
+        :param Optional[torch.Tensor] mask: The mask for the tokens. Should
+            have the same length as tokens. And the mask should ALWAYS be like
+            FFFFFTTTTTTT, where True means the tokens needs to be matched,
+            and the Falses will ALWAYS be at the PREFIX of the tensor.
+
+        :param **kwargs: The additional arguments for the storage backend which
+            will be passed into the gpu_connector.
+            Should include KV cache specific information (e.g., paged KV buffer
+            and the page tables).
+
+        :return: the boolean mask indicating which tokens are retrieved. The
+            length of the mask should be the same as the tokens. On CPU.
+
+        :raises: ValueError if the number of Falses in the mask is not a
+            multiple of the chunk size.
+
+        Active synchronous retrieval does not release lookup pins. After
+        retrieval, the caller must release its pins with ``lookup_unpin(lookup_id)``
+        before issuing further blocking retrievals that may need cache space.
+        """
+        lookup_epoch = int(kwargs.pop("lookup_epoch", 0) or 0)
         # Health check: block operation if LMCache is unhealthy
         if not self.is_healthy():
             logger.warning("LMCache is unhealthy, skipping retrieve operation")
@@ -856,6 +992,7 @@ class LMCacheEngine:
         ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
 
         reordered_chunks: List[ProcessedChunk] = []
+        async_pin_ownership: dict[CacheEngineKey, Any] = {}
         if not self._is_passive():
             with retrieve_stats.profile_process_tokens():
                 if self.async_loading:
@@ -863,6 +1000,8 @@ class LMCacheEngine:
                         tokens,
                         mask,
                         ret_mask,
+                        pin_ownership_out=async_pin_ownership,
+                        lookup_epoch=lookup_epoch,
                         **kwargs,
                     )
                 else:
@@ -873,90 +1012,128 @@ class LMCacheEngine:
                         **kwargs,
                     )
 
-        if self.save_only_first_rank:
-            with retrieve_stats.profile_broadcast():
-                with torch_dev.stream(self.broadcast_stream):
-                    self._broadcast_or_receive_memory_objs(
-                        reordered_chunks,
-                        ret_mask,
-                    )
-
-                # if self.gpu_connector has load_stream, self.broadcast_stream is equals
-                # to self.gpu_connector.load_stream, the broadcast and to_gpu operation
-                # will execute sequentially within the stream.
-                # if self.gpu_connector does not have load_stream, self.broadcast_stream
-                # is created by torch_dev.Stream(), we need to synchronize broadcast
-                # operation, and then process to_cpu operation.
-                if not hasattr(self.gpu_connector, "load_stream"):
-                    self.broadcast_stream.synchronize()
-
-        # NOTE(Jiayi): memory_obj doesn't have to be a pinned
-        # cpu tensor for the sake of performance.
-        # For example, disk->gpu is faster than disk->cpu->gpu.
-        # RDMA is another example.
-        if len(reordered_chunks) > 0:
-            with retrieve_stats.profile_to_gpu():
-                _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
-                # When save_only_first_rank is enabled, the leader rank's
-                # memory_objs from L1 are CPU-resident. The broadcast above
-                # already created GPU-resident copies on the leader to use as
-                # the NCCL send buffer. Substitute those here so this kernel
-                # reads from HBM rather than re-reading the same L1 bytes
-                # over PCIe via zero-copy mapped pinned memory. Without this
-                # swap, batched_to_gpu on the leader takes ~9 ms (PCIe-bound)
-                # while passive ranks take ~0.5 ms (HBM-bound) — a structural
-                # asymmetry on the critical path of every retrieve.
-                if self.save_only_first_rank and self.metadata.is_first_rank():
-                    if len(self._leader_gpu_substitute_objs) == len(memory_objs):
-                        memory_objs_for_togpu = self._leader_gpu_substitute_objs
-                    else:
-                        # Substitute list should always match memory_objs after
-                        # _broadcast_or_receive_memory_objs has run on the
-                        # leader.  A mismatch indicates a bug or stale state;
-                        # fall back to the CPU L1 source so retrieval is still
-                        # correct, but warn so the issue is visible.
-                        logger.warning(
-                            "Leader rank: GPU substitute count (%d) does not "
-                            "match memory_objs count (%d); falling back to "
-                            "CPU L1 source for batched_to_gpu (PCIe-bound, "
-                            "~9 ms slower).",
-                            len(self._leader_gpu_substitute_objs),
-                            len(memory_objs),
+        try:
+            if self.save_only_first_rank:
+                with retrieve_stats.profile_broadcast():
+                    with torch_dev.stream(self.broadcast_stream):
+                        self._broadcast_or_receive_memory_objs(
+                            reordered_chunks,
+                            ret_mask,
                         )
-                        memory_objs_for_togpu = list(memory_objs)
-                else:
-                    memory_objs_for_togpu = list(memory_objs)
-                try:
-                    self.gpu_connector.batched_to_gpu(
-                        memory_objs_for_togpu, list(starts), list(ends), **kwargs
-                    )
-                finally:
-                    # Release GPU substitute references so the temporary
-                    # buffers can be freed; original memory_objs in
-                    # reordered_chunks are still tracked for the cleanup
-                    # loop below. Done in `finally` so a raise from
-                    # batched_to_gpu (e.g. CUDA OOM) does not leave the
-                    # references dangling on this long-lived engine.
-                    if self.save_only_first_rank and self.metadata.is_first_rank():
-                        self._leader_gpu_substitute_objs = []
 
-        # TODO(Jiayi): Remove the following for loop with batched operations
-        # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
-        for key, memory_obj, _, _ in reordered_chunks:
-            if self.remove_after_retrieve and not self._is_passive():
-                assert self.storage_manager is not None
-                self.storage_manager.remove(key, self.retrieve_locations)
-                # Sync PDBackend.remove() does NOT call ref_count_down() internally
-                # (unlike async PD and other backends), so we must call it manually.
-                # See pd_backend.py line 605 TODO comment.
-                if self._is_sync_pd_backend():
-                    memory_obj.ref_count_down()
-            else:
-                # Blocking gets acquire references, not ownership of lookup pins.
-                # The lookup owner releases those pins through lookup_unpin().
-                if (self.async_loading or self._is_passive()) and memory_obj.is_pinned:
-                    memory_obj.unpin()
-                memory_obj.ref_count_down()
+                    # A connector load stream orders broadcast and load. A
+                    # separate broadcast stream must be synchronized first.
+                    if not hasattr(self.gpu_connector, "load_stream"):
+                        self.broadcast_stream.synchronize()
+
+            # NOTE(Jiayi): memory_obj doesn't have to be a pinned
+            # cpu tensor for the sake of performance.
+            # For example, disk->gpu is faster than disk->cpu->gpu.
+            # RDMA is another example.
+            if len(reordered_chunks) > 0:
+                with retrieve_stats.profile_to_gpu():
+                    _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
+                    # When save_only_first_rank is enabled, the leader rank's
+                    # memory_objs from L1 are CPU-resident. The broadcast above
+                    # already created GPU-resident copies on the leader to use as
+                    # the NCCL send buffer. Substitute those here so this kernel
+                    # reads from HBM rather than re-reading the same L1 bytes
+                    # over PCIe via zero-copy mapped pinned memory. Without this
+                    # swap, batched_to_gpu on the leader takes ~9 ms (PCIe-bound)
+                    # while passive ranks take ~0.5 ms (HBM-bound) — a structural
+                    # asymmetry on the critical path of every retrieve.
+                    if self.save_only_first_rank and self.metadata.is_first_rank():
+                        if len(self._leader_gpu_substitute_objs) == len(memory_objs):
+                            memory_objs_for_togpu = self._leader_gpu_substitute_objs
+                        else:
+                            # Substitute list should always match memory_objs after
+                            # _broadcast_or_receive_memory_objs has run on the
+                            # leader.  A mismatch indicates a bug or stale state;
+                            # fall back to the CPU L1 source so retrieval is still
+                            # correct, but warn so the issue is visible.
+                            logger.warning(
+                                "Leader rank: GPU substitute count (%d) does not "
+                                "match memory_objs count (%d); falling back to "
+                                "CPU L1 source for batched_to_gpu (PCIe-bound, "
+                                "~9 ms slower).",
+                                len(self._leader_gpu_substitute_objs),
+                                len(memory_objs),
+                            )
+                            memory_objs_for_togpu = list(memory_objs)
+                    else:
+                        memory_objs_for_togpu = list(memory_objs)
+                    try:
+                        self.gpu_connector.batched_to_gpu(
+                            memory_objs_for_togpu, list(starts), list(ends), **kwargs
+                        )
+                        if getattr(self, "_repeat_retrieval_leases", None) is not None:
+                            devices = self._capture_failed_transfer_devices()
+                            self._synchronize_failed_transfer(devices)
+                    finally:
+                        # Release GPU substitute references so the temporary
+                        # buffers can be freed; original memory_objs in
+                        # reordered_chunks are still tracked for the cleanup
+                        # loop below. Done in `finally` so a raise from
+                        # batched_to_gpu (e.g. CUDA OOM) does not leave the
+                        # references dangling on this long-lived engine.
+                        if self.save_only_first_rank and self.metadata.is_first_rank():
+                            self._leader_gpu_substitute_objs = []
+
+        except BaseException:
+            keepalive = list(getattr(self, "_leader_gpu_substitute_objs", []))
+            if "memory_objs_for_togpu" in locals():
+                keepalive.extend(memory_objs_for_togpu)
+            if not hasattr(self, "_failed_transfer_lock"):
+                self._failed_transfer_lock = threading.Lock()
+                self._failed_transfers = []
+            ownership = {
+                key: async_pin_ownership.get(key, True) if self.async_loading else False
+                for key, _obj, _start, _end in reordered_chunks
+            }
+            with self._failed_transfer_lock:
+                self._failed_transfers.append(
+                    (
+                        list(reordered_chunks),
+                        ownership,
+                        self._is_passive(),
+                        keepalive,
+                        self._capture_failed_transfer_devices(),
+                    )
+                )
+            self._leader_gpu_substitute_objs = []
+            self._reclaim_failed_transfers()
+            raise
+
+        # Keep this call's references and pin owners until every release succeeds.
+        release_entries = []
+        try:
+            for key, memory_obj, _, _ in reordered_chunks:
+                if self.remove_after_retrieve and not self._is_passive():
+                    if (
+                        self.async_loading
+                        and getattr(self, "_repeat_retrieval_leases", None) is not None
+                    ):
+                        release_entries.append((key, memory_obj, False))
+                        continue
+                    assert self.storage_manager is not None
+                    self.storage_manager.remove(key, self.retrieve_locations)
+                    # Sync PD removal leaves its get reference to the caller.
+                    if self._is_sync_pd_backend():
+                        release_entries.append((key, memory_obj, False))
+                else:
+                    owner = (
+                        True
+                        if self._is_passive()
+                        else async_pin_ownership.get(key, True)
+                        if self.async_loading
+                        else False
+                    )
+                    release_entries.append((key, memory_obj, owner))
+        finally:
+            if release_entries:
+                self._fallback_queue().add(release_entries)
+
+        self._drain_after_host_return()
 
         retrieved_tokens = torch.sum(ret_mask)
         self.stats_monitor.on_retrieve_finished(
@@ -991,6 +1168,31 @@ class LMCacheEngine:
             )
         return ret_mask
 
+    def _release_pending_layerwise(self, future) -> None:
+        """Reclaim a layer GET whose generator ended before consuming it."""
+        storage = self.storage_manager
+        retain = getattr(storage, "retain_prefetch_continuation", None)
+        retained = callable(retain) and retain() is True
+
+        def release(done):
+            try:
+                try:
+                    objects = done.result()
+                except BaseException:
+                    return
+                owner = getattr(done, "lmcache_pin_owner", True)
+                self._fallback_queue().add((None, obj, owner) for obj in objects)
+            finally:
+                if retained:
+                    storage.finish_prefetch_query()
+
+        try:
+            future.add_done_callback(release)
+        except BaseException:
+            if retained:
+                storage.finish_prefetch_query()
+            raise
+
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
     def retrieve_layer(
@@ -1021,6 +1223,12 @@ class LMCacheEngine:
             last iteration, it moves the memory objects of the last layer to
             the GPU.
         """
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if self.async_loading and leases is not None:
+            with leases.read_operation():
+                yield from self._retrieve_layer_prefetched(tokens, mask, **kwargs)
+            return
+
         # Health check: block operation if LMCache is unhealthy
         if not self.is_healthy():
             logger.warning("LMCache is unhealthy, skipping retrieve_layer operation")
@@ -1084,51 +1292,78 @@ class LMCacheEngine:
             ret_mask[start:end] = True
 
         if keys:
-            # Transpose the keys into layer major format
-            keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
-
-            get_generator = self.storage_manager.layerwise_batched_get(
-                keys_layer_major,
-                location=location,
-            )
-
-            assert_layerwise_gpu_connector(self.gpu_connector)
-
-            mem_obj_consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
-            next(mem_obj_consumer)
-
-            to_count_down = []
-            for layer_id in range(self.num_layers):
-                task = next(get_generator)
-
-                assert task is not None
-
+            begin = getattr(self.storage_manager, "begin_prefetch_query", None)
+            retained = callable(begin) and begin() is True
+            owned = []
+            pending_task = None
+            completed = False
+            try:
+                keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
+                get_generator = self.storage_manager.layerwise_batched_get(
+                    keys_layer_major, location=location
+                )
+                assert_layerwise_gpu_connector(self.gpu_connector)
+                mem_obj_consumer = self.gpu_connector.batched_to_gpu(
+                    starts, ends, **kwargs
+                )
+                next(mem_obj_consumer)
+                for layer_id in range(self.num_layers):
+                    pending_task = next(get_generator)
+                    assert pending_task is not None
+                    yield None
+                    mem_objs_layer = pending_task.result()
+                    owner = getattr(pending_task, "lmcache_pin_owner", True)
+                    pending_task = None
+                    layer_keys = keys_layer_major[layer_id]
+                    owned.extend(
+                        (
+                            layer_keys[index] if index < len(layer_keys) else None,
+                            obj,
+                            owner,
+                        )
+                        for index, obj in enumerate(mem_objs_layer)
+                    )
+                    if len(mem_objs_layer) != len(layer_keys):
+                        raise RuntimeError(
+                            "Layerwise read returned an unexpected count"
+                        )
+                    mem_obj_consumer.send(mem_objs_layer)
                 yield None
-
-                mem_objs_layer = task.result()
-                mem_obj_consumer.send(mem_objs_layer)
-                to_count_down.extend(mem_objs_layer)
-
-            for mem_obj in to_count_down:
-                mem_obj.ref_count_down()
+                # The device connector establishes its synchronization point here.
+                next(mem_obj_consumer)
+                released, owned = owned, []
+                self._fallback_queue().add(released)
+                completed = True
+            finally:
+                try:
+                    try:
+                        if pending_task is not None:
+                            self._release_pending_layerwise(pending_task)
+                    finally:
+                        if owned and not completed:
+                            chunks = [(key, obj, 0, 0) for key, obj, _owner in owned]
+                            owners = {key: owner for key, _obj, owner in owned}
+                            with self._failed_transfer_lock:
+                                self._failed_transfers.append(
+                                    (
+                                        chunks,
+                                        owners,
+                                        False,
+                                        [],
+                                        self._capture_failed_transfer_devices(),
+                                    )
+                                )
+                            self._reclaim_failed_transfers()
+                finally:
+                    if retained:
+                        self.storage_manager.finish_prefetch_query()
         else:
-            # If no cache are found, we still need to yield to avoid
-            # `StopIteration`
-            for layer_id in range(self.num_layers):
+            # Match the generator protocol even when no cache blocks are found.
+            for _ in range(self.num_layers):
                 yield None
+            yield None
 
-        yield None
-
-        # synchronize the last layer
-        next(mem_obj_consumer)
-
-        # Unpin any disk-loaded staging objects now that the device-side sync
-        # has been enqueued (mem_obj_consumer advanced past its sync point).
-        # Without this, pin_count stays at 1 forever and the CPU staging pool
-        # fills up, causing the next retrieve to deadlock inside allocate().
-        for mem_obj in to_count_down:
-            if mem_obj.is_pinned:
-                mem_obj.unpin()
+        self._drain_after_host_return()
 
         retrieved_tokens = torch.sum(ret_mask)
         self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)
@@ -1141,6 +1376,74 @@ class LMCacheEngine:
                 len(tokens),
             )
 
+        yield ret_mask
+
+    def _retrieve_layer_prefetched(self, tokens, mask, **kwargs):
+        """Borrow a completed prefetch through the device synchronization point."""
+        if not self.is_healthy():
+            yield torch.zeros(len(tokens), dtype=torch.bool)
+            return
+        lookup_epoch = int(kwargs.pop("lookup_epoch", 0) or 0)
+        req_id = self._get_req_id(kwargs)
+        ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
+        num_required = int(torch.sum(mask).item()) if mask is not None else len(tokens)
+        monitor_req_id = self.stats_monitor.on_retrieve_request(num_required)
+        leases = self._repeat_retrieval_leases
+        borrowed = leases.take_or_borrow(
+            self.event_manager,
+            req_id,
+            lookup_epoch,
+            pin_binder=getattr(self.storage_manager, "bind_cpu_prefetch_pin", None),
+        )
+        owned = [] if borrowed is None else [(key, obj, False) for key, obj in borrowed]
+        submitted = False
+        synced = False
+        try:
+            by_key = {key: obj for key, obj in borrowed or ()}
+            starts, ends, chunks = [], [], []
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens, mask=mask, request_configs=kwargs.get("request_configs")
+            ):
+                layer_keys = key.split_layers(self.num_layers)
+                if any(layer_key not in by_key for layer_key in layer_keys):
+                    break
+                starts.append(start)
+                ends.append(end)
+                chunks.append(layer_keys)
+                ret_mask[start:end] = True
+            if chunks:
+                assert_layerwise_gpu_connector(self.gpu_connector)
+                consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
+                next(consumer)
+                for layer in range(self.num_layers):
+                    yield None
+                    submitted = True
+                    consumer.send([by_key[chunk[layer]] for chunk in chunks])
+                yield None
+                next(consumer)
+                synced = True
+            else:
+                for _ in range(self.num_layers + 1):
+                    yield None
+        finally:
+            if owned:
+                if submitted and not synced:
+                    chunks = [(key, obj, 0, 0) for key, obj, _ in owned]
+                    with self._failed_transfer_lock:
+                        self._failed_transfers.append(
+                            (
+                                chunks,
+                                {},
+                                False,
+                                [],
+                                self._capture_failed_transfer_devices(),
+                            )
+                        )
+                    self._reclaim_failed_transfers()
+                else:
+                    self._fallback_queue().add(owned)
+        self._drain_after_host_return()
+        self.stats_monitor.on_retrieve_finished(monitor_req_id, torch.sum(ret_mask))
         yield ret_mask
 
     @_lmcache_nvtx_annotate
@@ -1347,6 +1650,8 @@ class LMCacheEngine:
         search_range: Optional[List[str]] = None,
         pin: bool = False,
         request_configs: Optional[dict] = None,
+        epoch: int = 0,
+        chunk_lengths: Optional[list[int]] = None,
     ) -> None:
         """
         An async version of lookup + prefetch.
@@ -1355,11 +1660,16 @@ class LMCacheEngine:
         (1) sync lookup + sync retrieval (e.g., cpu)
         (2) sync lookup + async retrieval (e.g., disk)
         (3) async lookup + async retrieval (e.g., p2p)
+
+        ``chunk_lengths`` gives the actual token count of each segment, excluding
+        separators. It is required for P2P blending when only hashes and offsets
+        are supplied. A legacy hash-only request may omit it, but P2P blending
+        cannot allocate segment buffers for that request.
         """
         assert self.storage_manager is not None
-
         keys: list[CacheEngineKey] = []
         cum_chunk_lengths = [0]
+        derived_chunk_lengths = []
 
         if search_range is None:
             search_range = self.retrieve_locations
@@ -1383,58 +1693,325 @@ class LMCacheEngine:
             else:
                 keys.append(key)
             cum_chunk_lengths.append(end)
+            derived_chunk_lengths.append(end - start)
 
-        asyncio.run_coroutine_threadsafe(
-            self.storage_manager.async_lookup_and_prefetch(
+        if chunk_lengths is not None:
+            if (
+                len(chunk_lengths) != len(derived_chunk_lengths)
+                or any(
+                    isinstance(length, bool)
+                    or not isinstance(length, int)
+                    or length <= 0
+                    for length in chunk_lengths
+                )
+                or any(
+                    actual > span
+                    for actual, span in zip(
+                        chunk_lengths, derived_chunk_lengths, strict=True
+                    )
+                )
+            ):
+                raise ValueError("chunk_lengths must fit each positive token span")
+        elif tokens is not None:
+            chunk_lengths = derived_chunk_lengths
+
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        token = None
+        extra = {}
+        if (
+            getattr(getattr(self, "config", None), "enable_blending", False)
+            and chunk_lengths is not None
+        ):
+            extra["chunk_lengths"] = chunk_lengths
+        if leases is not None:
+            token = leases.begin_lookup(lookup_id, int(epoch))
+            if token is None:
+                return
+            if self.storage_manager._split_metadata_lookup_enabled():
+                extra["retain_cpu_pin_leases"] = True
+                extra["split_lookup"] = (leases, token)
+            else:
+                extra["repeat_lookup"] = (leases, token)
+        legacy_reservation = None
+        split_enabled = self.storage_manager._split_metadata_lookup_enabled()
+        if leases is None and not split_enabled and not epoch:
+            legacy_reservation = self.event_manager.reserve_lookup(
+                EventType.LOADING, lookup_id
+            )
+            if legacy_reservation is None:
+                return
+            extra["legacy_reservation"] = legacy_reservation
+        coro = None
+        tier_registered = False
+        prefetch_reserved = False
+        try:
+            begin_prefetch = getattr(self.storage_manager, "begin_prefetch_query", None)
+            if callable(begin_prefetch):
+                prefetch_reserved = begin_prefetch() is True
+            started = getattr(self.storage_manager, "note_tier_lookup_started", None)
+            if callable(started):
+                tier_registered = started(lookup_id, int(epoch)) is True
+            if tier_registered:
+                extra["tier_pre_registered"] = True
+            coro = self.storage_manager.async_lookup_and_prefetch(
                 lookup_id,
                 keys,
                 cum_chunk_lengths,
                 search_range,
                 pin,
                 keys_per_chunk=keys_per_chunk,
-            ),
-            self.storage_manager.loop,
+                epoch=int(epoch),
+                **extra,
+            )
+            scheduled = asyncio.run_coroutine_threadsafe(
+                coro, self.storage_manager.loop
+            )
+        except BaseException:
+            if coro is not None:
+                coro.close()
+            if tier_registered:
+                try:
+                    self.storage_manager.rollback_tier_lookup_start(
+                        lookup_id, int(epoch)
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back tier lookup registration", exc_info=True
+                    )
+            if prefetch_reserved:
+                self.storage_manager.finish_prefetch_query()
+            if token is not None:
+                leases.finish_lookup(lookup_id, int(epoch), token)
+            if legacy_reservation is not None:
+                self.event_manager.finish_lookup(
+                    EventType.LOADING, lookup_id, legacy_reservation
+                )
+            raise
+
+        def log_lookup_failure(future):
+            if future.cancelled():
+                return
+            try:
+                future.result()
+            except Exception:
+                logger.warning(
+                    "Asynchronous lookup failed for request %s epoch %s",
+                    lookup_id,
+                    epoch,
+                    exc_info=True,
+                )
+
+        scheduled.add_done_callback(log_lookup_failure)
+        if prefetch_reserved:
+            scheduled.add_done_callback(
+                lambda _: self.storage_manager.finish_prefetch_query()
+            )
+        if legacy_reservation is not None:
+            scheduled.add_done_callback(
+                lambda _: self.event_manager.finish_lookup(
+                    EventType.LOADING, lookup_id, legacy_reservation
+                )
+            )
+        if token is not None:
+            scheduled.add_done_callback(
+                lambda _: leases.finish_lookup(lookup_id, int(epoch), token)
+            )
+
+    def _capture_failed_transfer_devices(self) -> Optional[tuple]:
+        """Capture device identities while still on the failing transfer thread."""
+        if torch_device_type == "cpu":
+            return ()
+        try:
+            current = int(torch_dev.current_device())
+            devices = {torch.device(torch_device_type, current)}
+            connector = self.gpu_connector
+            for source in (
+                connector,
+                getattr(connector, "load_stream", None),
+                getattr(self, "broadcast_stream", None),
+            ):
+                value = getattr(source, "device", None)
+                if isinstance(value, int):
+                    device = torch.device(torch_device_type, value)
+                elif isinstance(value, (str, torch.device)):
+                    device = torch.device(value)
+                else:
+                    continue
+                if device.type == "cpu":
+                    continue
+                if device.type != torch_device_type:
+                    raise RuntimeError(
+                        f"Unsupported transfer device type: {device.type}"
+                    )
+                devices.add(
+                    torch.device(
+                        device.type,
+                        current if device.index is None else device.index,
+                    )
+                )
+            return tuple(sorted(devices, key=str))
+        except BaseException:
+            logger.warning("Cannot identify failed transfer devices", exc_info=True)
+            return None
+
+    def _synchronize_failed_transfer(self, devices: Optional[tuple]) -> None:
+        """Wait for the captured devices before releasing a failed copy."""
+        if devices is None:
+            raise RuntimeError("Failed transfer device identities are unknown")
+        if not devices:
+            return
+        synchronize = getattr(torch_dev, "synchronize", None)
+        if not callable(synchronize):
+            raise RuntimeError("Device does not expose a synchronization operation")
+        for device in devices:
+            synchronize(device)
+
+    def _reclaim_failed_transfers(self) -> bool:
+        """Release quarantined transfers only after device synchronization."""
+        if not getattr(self, "_failed_transfers", None):
+            queue = getattr(self, "_fallback_release_queue", None)
+            if queue is not None:
+                queue.retry()
+            return True
+        with self._failed_transfer_lock:
+            if not self._failed_transfers:
+                return True
+            try:
+                for (
+                    _chunks,
+                    _ownership,
+                    _passive,
+                    _keepalive,
+                    devices,
+                ) in self._failed_transfers:
+                    self._synchronize_failed_transfer(devices)
+            except BaseException:
+                logger.warning("Cannot yet synchronize failed retrieval", exc_info=True)
+                return False
+            pending = self._failed_transfers
+            entries = [
+                (key, obj, True if passive else ownership.get(key, False))
+                for chunks, ownership, passive, _keepalive, _devices in pending
+                for key, obj, _, _ in chunks
+            ]
+            self._fallback_queue().add(entries)
+            self._failed_transfers = []
+        try:
+            self._drain_after_host_return()
+        except Exception:
+            logger.warning("Failed to resume prefetch drain", exc_info=True)
+        return True
+
+    def _drain_after_host_return(self) -> None:
+        """Look at net free once after a prefetch body returns to the pool.
+
+        A disk GET pins a staging object that is not in the hot cache. Unpin
+        and ref_count_down hand those bytes back. One check covers the whole
+        prefix. Store eviction does not come through here.
+        """
+        storage = getattr(self, "storage_manager", None)
+        if getattr(self, "_repeat_retrieval_leases", None) is not None:
+            reap = getattr(storage, "reap_deferred_cpu_removals", None)
+            if callable(reap):
+                reap()
+        if storage is not None:
+            storage.notify_host_memory_returned()
+
+    def _fallback_queue(self) -> PrefetchReleaseQueue:
+        queue = getattr(self, "_fallback_release_queue", None)
+        if queue is None:
+            queue = self.__dict__.setdefault(
+                "_fallback_release_queue", PrefetchReleaseQueue()
+            )
+        return queue
+
+    def _release_cleanup_fallback(self, tiers, future) -> None:
+        """Retain failed releases when storage has no release queue interface."""
+        self._fallback_queue().add(
+            (entry[0], entry[1], prefetch_entry_owner(future, entry))
+            for tier in tiers
+            for entry in tier
         )
 
-    def cleanup_memory_objs(self, lookup_id: str) -> None:
+    def cleanup_memory_objs(self, lookup_id: str, epoch: int = 0) -> bool:
         """
         Cleanup memory objects allocated during prefetch for an aborted lookup.
 
-        Called by the scheduler when it determines that an aborted lookup
-        has finished its prefetch tasks.
+        Return whether the cleanup was accepted or safely handed off.
         """
         try:
-            # Get the completed future from event_manager
-            if (
-                self.event_manager.get_event_status(EventType.LOADING, lookup_id)
-                != EventStatus.DONE
-            ):
+            accepted = True
+            leases = getattr(self, "_repeat_retrieval_leases", None)
+            future = None
+            handled = False
+            selected_epoch = []
+            if leases is not None:
+                handled = leases.retire_or_adopt_event(
+                    self.event_manager,
+                    lookup_id,
+                    int(epoch),
+                    remove=self._repeat_remove_callback(),
+                    epoch_out=selected_epoch,
+                )
+            storage = getattr(self, "storage_manager", None)
+            if leases is not None:
+                reap = getattr(storage, "reap_deferred_cpu_removals", None)
+                if callable(reap):
+                    reap()
+            abort = getattr(storage, "abort_tier_load", None) if storage else None
+            # A failed abort did not release the prefetch. Fall through to the
+            # event cleanup instead of leaving those pins held.
+            if callable(abort):
+                try:
+                    if leases is not None and isinstance(storage, StorageManager):
+                        aborted = abort(lookup_id, selected_epoch[0], exact_epoch=True)
+                    else:
+                        aborted = abort(lookup_id, epoch)
+                    if aborted and not handled:
+                        return True
+                except Exception:
+                    accepted = False
+                    logger.warning(
+                        "Tier abort failed for lookup_id=%s; releasing the prefetch.",
+                        lookup_id,
+                        exc_info=True,
+                    )
+            # One owner pops the future. A different epoch leaves it for the
+            # retrieve that was already admitted. No epoch on the future keeps
+            # the previous cleanup behavior.
+            if leases is None:
+                future = self.event_manager.abandon_or_take_done(
+                    EventType.LOADING, lookup_id, epoch=int(epoch) or None
+                )
+            if handled:
+                self._drain_after_host_return()
+                return accepted
+            if future is None:
                 logger.debug(
                     "No completed event found for lookup_id=%s to clean up.", lookup_id
                 )
-                return
-            future = self.event_manager.pop_event(EventType.LOADING, lookup_id)
+                return accepted
 
             # Get memory objects from the future result
             memory_objs = future.result()
-            # Flatten nested lists (each backend returns a list of chunks)
-            memory_objs_flat = [mm for m in memory_objs for mm in m]
-
-            # Release each memory object
-            for key, memory_obj in memory_objs_flat:
-                try:
-                    logger.debug("Releasing memory object for lookup_id=%s", lookup_id)
-                    if memory_obj.is_pinned:
-                        memory_obj.unpin()
-                    memory_obj.ref_count_down()
-                except Exception as e:
-                    logger.error("Error releasing memory object: %s", e)
+            # Use a release queue so failures retain their ownership.
+            release = getattr(
+                getattr(self, "storage_manager", None), "release_prefetch_result", None
+            )
+            if callable(release):
+                release(memory_objs, future)
+            else:
+                self._release_cleanup_fallback(memory_objs, future)
+            self._drain_after_host_return()
+            return accepted
         except Exception as e:
             logger.error(
                 "Error during cleanup_memory_objs for lookup_id=%s: %s",
                 lookup_id,
                 e,
+                exc_info=True,
             )
+            return False
 
     # TODO(Jiayi): Need to handle the case where `tokens=None`.
     # In this case, we compress all tokens.
@@ -1559,19 +2136,39 @@ class LMCacheEngine:
 
         return num_tokens
 
+    def _repeat_remove_callback(self):
+        if not getattr(self, "async_loading", False) or not getattr(
+            self, "remove_after_retrieve", False
+        ):
+            return None
+
+        def remove(key, memory_obj):
+            assert self.storage_manager is not None
+            self.storage_manager.remove_retrieved_if_owned(
+                key, memory_obj, self.retrieve_locations
+            )
+
+        return remove
+
     @_lmcache_nvtx_annotate
-    def lookup_unpin(self, lookup_id: str) -> None:
+    def lookup_unpin(self, lookup_id: str, epoch: int = 0) -> None:
+        self._reclaim_failed_transfers()
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is not None and leases.retire_current(
+            getattr(self, "event_manager", None),
+            lookup_id,
+            int(epoch),
+            remove=self._repeat_remove_callback(),
+        ):
+            self._drain_after_host_return()
         if lookup_id in self.lookup_pins:
             assert self.storage_manager is not None
             for location, keys in self.lookup_pins.pop(lookup_id).items():
                 self.storage_manager.batched_unpin(keys, [location])
 
-        elif (
-            self.async_loading is not None
-            and self.event_manager.get_event_status(EventType.LOADING, lookup_id)
-            != EventStatus.NOT_FOUND
-        ):
-            self.cleanup_memory_objs(lookup_id)
+        # A LOADING event still here belongs to a prefetch this step did not
+        # retrieve. wait_for_save runs after H2D and must not free those
+        # buffers. Abort releases them through cleanup_memory_objs.
 
     @_lmcache_nvtx_annotate
     def clear(
@@ -1634,6 +2231,95 @@ class LMCacheEngine:
         """Close the cache engine and free all the resources"""
         logger.info("Closing LMCacheEngine...")
 
+        storage = getattr(self, "storage_manager", None)
+        events = getattr(self, "event_manager", None)
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        if leases is not None:
+            storage_loop = getattr(self.storage_manager, "loop", None)
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is not None and current_loop is storage_loop:
+                raise RuntimeError("Cannot close engine from the storage event loop")
+            timeout = getattr(self.config, "blocking_timeout_secs", None)
+            leases.stop_and_wait(timeout=timeout)
+            storage = self.storage_manager
+            split_enabled = getattr(storage, "_split_metadata_lookup_enabled", None)
+            release_waiting = getattr(
+                storage, "release_waiting_tier_loads_for_close", None
+            )
+            if (
+                callable(split_enabled)
+                and split_enabled() is True
+                and callable(release_waiting)
+            ):
+                release_waiting()
+            if self.event_manager.get_events_count_by_status(
+                EventType.LOADING, EventStatus.ONGOING
+            ):
+                raise RuntimeError("Cannot close while prefetch events are ongoing")
+
+        begin_shutdown = getattr(storage, "begin_prefetch_shutdown", None)
+        if callable(begin_shutdown):
+            begin_shutdown()
+        if isinstance(events, EventManager) and events.get_events_count_by_status(
+            EventType.LOADING, EventStatus.ONGOING
+        ):
+            raise RuntimeError("Cannot close while prefetch events are ongoing")
+
+        if not self._reclaim_failed_transfers():
+            raise RuntimeError(
+                "Cannot close engine while failed device transfers are active"
+            )
+
+        if leases is not None:
+            leases.retire_all(remove=self._repeat_remove_callback())
+            self._drain_after_host_return()
+            has_pending = getattr(
+                self.storage_manager, "has_deferred_cpu_removals", None
+            )
+            if callable(has_pending) and has_pending() is True:
+                raise RuntimeError("Cannot close while CPU removals are pinned")
+            while event := self.event_manager.pop_next_done(EventType.LOADING):
+                lookup_id, future = event
+                try:
+                    tiers = future.result()
+                except Exception:
+                    logger.warning(
+                        "Completed prefetch failed during close", exc_info=True
+                    )
+                    continue
+                entries = [
+                    (entry[0], entry[1], prefetch_entry_owner(future, entry))
+                    for tier in tiers
+                    for entry in tier
+                ]
+                epoch = int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
+                leases.retire_detached(lookup_id, epoch, entries)
+        elif isinstance(events, EventManager):
+            release = getattr(storage, "release_prefetch_result", None)
+            while event := events.pop_next_done(EventType.LOADING):
+                _, future = event
+                try:
+                    tiers = future.result()
+                except Exception:
+                    logger.warning(
+                        "Completed prefetch failed during close", exc_info=True
+                    )
+                    continue
+                if callable(release):
+                    release(tiers, future)
+                else:
+                    self._release_cleanup_fallback(tiers, future)
+
+        fallback = getattr(self, "_fallback_release_queue", None)
+        if fallback is not None and not fallback.retry():
+            raise RuntimeError("Cannot close with failed fallback prefetch releases")
+        retry_prefetch = getattr(self.storage_manager, "retry_prefetch_releases", None)
+        if callable(retry_prefetch) and retry_prefetch() is False:
+            raise RuntimeError("Cannot close with failed prefetch releases")
+
         if self.hidden_state_store is not None:
             try:
                 logger.info("Closing hidden_state_store...")
@@ -1656,6 +2342,7 @@ class LMCacheEngine:
             logger.info("storage_manager closed successfully")
         except Exception as e:
             logger.error("Error closing storage_manager: %s", e)
+            raise
 
         logger.info("LMCacheEngine closed.")
 
@@ -1682,45 +2369,102 @@ class LMCacheEngine:
 
         tot_kv_size = 0
         chunks: List[ProcessedChunk] = []
-        future = self.event_manager.get_event_future(
-            EventType.LOADING, kwargs["req_id"]
-        )
+        # Take the future before reading it. Cleanup of another epoch, or a
+        # cleanup that already popped it, must not free these buffers while
+        # H2D still uses them. A missing event is an empty hit.
+        leases = getattr(self, "_repeat_retrieval_leases", None)
+        future = None
+        if leases is None:
+            future = self.event_manager.pop_event_if_done(
+                EventType.LOADING,
+                kwargs["req_id"],
+                epoch=kwargs.get("lookup_epoch") or None,
+            )
+            if future is None:
+                logger.warning("No completed prefetch for request %s", kwargs["req_id"])
+                return [], 0
         # As mentioned in async_lookup_and_prefetch(), the future.result()
         # is key data pair for each chunk in each tier. So extract the key
         # and memory object pairs to memory_obj_map
         try:
-            keyed_memory_objs = future.result()
+            if leases is None:
+                keyed_memory_objs = future.result()
+            else:
+                borrowed = leases.take_or_borrow(
+                    self.event_manager,
+                    kwargs["req_id"],
+                    int(kwargs.get("lookup_epoch") or 0),
+                    pin_binder=getattr(
+                        self.storage_manager, "bind_cpu_prefetch_pin", None
+                    ),
+                )
+                if borrowed is None:
+                    return [], 0
+                keyed_memory_objs = [borrowed]
             memory_obj_map: dict[CacheEngineKey, MemoryObj] = {}
+            owner_by_key: dict[CacheEngineKey, Any] = {}
+            superseded = []
+            for backend_results in keyed_memory_objs:
+                for entry in backend_results:
+                    key, memory_obj = entry
+                    owner = (
+                        False
+                        if leases is not None
+                        else prefetch_entry_owner(future, entry)
+                    )
+                    if key in memory_obj_map:
+                        superseded.append((key, memory_obj_map[key], owner_by_key[key]))
+                    memory_obj_map[key] = memory_obj
+                    owner_by_key[key] = owner
+            if superseded:
+                self._fallback_queue().add(superseded)
+            pin_ownership_out = kwargs.get("pin_ownership_out")
+            if isinstance(pin_ownership_out, dict):
+                pin_ownership_out.update(owner_by_key)
         except Exception as e:
             logger.error("Error popping event for request %s: %s", kwargs["req_id"], e)
             return [], 0
 
-        for backend_results in keyed_memory_objs:
-            for key, memory_obj in backend_results:
-                memory_obj_map[key] = memory_obj
-
         # TODO(Jiayi): hashing inside `process_tokens` can be skipped.
         used_keys: set[CacheEngineKey] = set()
-        for start, end, key in self.token_database.process_tokens(
-            tokens=tokens,
-            mask=mask,
-            request_configs=request_configs,
-        ):
-            assert isinstance(key, CacheEngineKey)
-            memory_obj = memory_obj_map.get(key)
-            if memory_obj is None:
-                # returned chunks are expected to be contiguous.
-                # break at the first missing chunk.
-                break
-            chunks.append((key, memory_obj, start, end))
-            tot_kv_size += memory_obj.get_size()
-            ret_mask[start:end] = True
-            used_keys.add(key)
+        extra_refs = []
+        try:
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens,
+                mask=mask,
+                request_configs=request_configs,
+            ):
+                assert isinstance(key, CacheEngineKey)
+                memory_obj = memory_obj_map.get(key)
+                if memory_obj is None:
+                    # returned chunks are expected to be contiguous.
+                    # break at the first missing chunk.
+                    break
+                if leases is not None and key in used_keys:
+                    memory_obj.ref_count_up()
+                    extra_refs.append((key, memory_obj, False))
+                chunks.append((key, memory_obj, start, end))
+                tot_kv_size += memory_obj.get_size()
+                ret_mask[start:end] = True
+                used_keys.add(key)
+        except BaseException:
+            # No GPU copy has begun. Retain every unreleased ownership step.
+            self._fallback_queue().add(
+                extra_refs
+                + [(key, obj, owner_by_key[key]) for key, obj in memory_obj_map.items()]
+            )
+            try:
+                self._drain_after_host_return()
+            except Exception:
+                logger.warning("Failed to resume prefetch drain", exc_info=True)
+            raise
 
-        # NOTE: free the memory objects that are not hit.
-        for key, mem_obj in memory_obj_map.items():
-            if key not in used_keys:
-                mem_obj.ref_count_down()
+        # Free unused objects while preserving each entry's pin ownership.
+        self._fallback_queue().add(
+            (key, obj, owner_by_key[key])
+            for key, obj in memory_obj_map.items()
+            if key not in used_keys
+        )
 
         return chunks, tot_kv_size
 

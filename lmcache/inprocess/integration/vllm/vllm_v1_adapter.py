@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import math
 import os
 import sys
+import time
 
 # Third Party
 from vllm.config import (
@@ -26,6 +27,10 @@ from vllm.version import __version__ as VLLM_VERSION
 import torch
 
 # First Party
+from lmcache.inprocess.integration.vllm.tier_scheduler import (
+    block_pool_has_free_block,
+    offer_request_lookup,
+)
 from lmcache.inprocess.integration.vllm.utils import (
     ENGINE_NAME,
     apply_mm_hashes_to_token_ids,
@@ -39,9 +44,27 @@ from lmcache.inprocess.integration.vllm.vllm_service_factory import (
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.compute.blend import LMCBlenderBuilder
-from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    validate_split_lookup_config,
+)
 from lmcache.inprocess.v1.config_base import validate_and_set_config_value
 from lmcache.inprocess.v1.manager import LMCacheManager
+from lmcache.inprocess.v1.storage_backend.local_cpu_backend import (
+    aligned_savable_tokens,
+    chunks_for_save_batch,
+)
+from lmcache.inprocess.v1.tier_pipeline import (
+    PHASE_ABSENT,
+    PHASE_FAILED,
+    PHASE_MISS,
+    PHASE_PENDING,
+    PHASE_QUEUED,
+    PHASE_READY,
+    admission_cancels_lookup,
+    admission_tokens,
+    metadata_lookup_expired,
+)
 from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import (
@@ -58,6 +81,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import PlaceholderRange
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.request import Request
 
     # First Party
@@ -74,6 +98,8 @@ class LoadSpec:
     lmcache_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
+    # Zero retains the legacy unversioned lookup contract.
+    lookup_epoch: int = 0
 
 
 @dataclass
@@ -472,10 +498,22 @@ class LMCacheConnectorV1Impl:
             "LMCache v1 configuration is should be passed for vLLM v1."
         )
         self._apply_extra_config(config, vllm_config)
+        validate_split_lookup_config(config)
         self.config = config
 
         service_factory = VllmServiceFactory(config, vllm_config, role.name.lower())
         self._manager = LMCacheManager(config, service_factory, connector=self)
+
+        if (
+            role == KVConnectorRole.SCHEDULER
+            and config.split_metadata_lookup
+            and config.enable_async_loading
+        ):
+            try:
+                self._validate_split_lookup_client()
+            except ValueError:
+                self._manager.stop_services()
+                raise
 
         # Start services managed by LMCacheManager
         self._manager.start_services()
@@ -494,6 +532,10 @@ class LMCacheConnectorV1Impl:
             VLLM_VERSION,
             getattr(self.lmcache_engine, "metadata", None),
         )
+        if role == KVConnectorRole.SCHEDULER and self._split_metadata_lookup_enabled():
+            self._tier_preempt_seen: dict[str, int] = {}
+            # Unknown block-pool state is treated as no free HBM.
+            self._tier_block_pool = None
 
     def _apply_extra_config(
         self, config: LMCacheEngineConfig, vllm_config: "VllmConfig"
@@ -523,6 +565,10 @@ class LMCacheConnectorV1Impl:
         self.layerwise_retrievers: list[
             Generator[Optional[torch.Tensor], None, None]
         ] = []
+        self._layerwise_load_context: dict[
+            Generator[Optional[torch.Tensor], None, None],
+            tuple[str, torch.Tensor, torch.Tensor],
+        ] = {}
         self._layerwise_save_storers: dict[
             str, Generator[Optional[torch.Tensor], None, None]
         ] = {}
@@ -786,6 +832,17 @@ class LMCacheConnectorV1Impl:
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
             logger.debug("In connector.start_load_kv, but the attn_metadata is None")
+            if self.lmcache_engine is not None and getattr(
+                self, "async_loading", False
+            ):
+                for request in metadata.requests:
+                    epoch = getattr(request.load_spec, "lookup_epoch", 0)
+                    if epoch:
+                        self.lmcache_engine.cleanup_memory_objs(
+                            request.req_id, epoch=epoch
+                        )
+                    else:
+                        self.lmcache_engine.cleanup_memory_objs(request.req_id)
             return
 
         # LMCache failed to initialize and is running in degraded mode; skip the
@@ -794,6 +851,7 @@ class LMCacheConnectorV1Impl:
             return
 
         self.layerwise_retrievers = []
+        self._layerwise_load_context = {}
 
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None or not request.load_spec.can_load:
@@ -835,12 +893,46 @@ class LMCacheConnectorV1Impl:
                 # NOTE(Jiayi): Perform blending before layerwise prefix caching
                 if self.enable_blending:
                     # TODO(Jiayi): Need to make prefix caching and blending compatible
-                    self.blender.blend(
+                    retrieved_mask = self.blender.blend(
                         tokens[:lmcache_cached_tokens],
                         token_mask[:lmcache_cached_tokens],
                         kvcaches=kvcaches,
                         slot_mapping=slot_mapping[:lmcache_cached_tokens],
                         vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
+                        request_configs=request.request_configs,
+                        req_id=request.req_id,
+                        **(
+                            {"lookup_epoch": request.load_spec.lookup_epoch}
+                            if getattr(request.load_spec, "lookup_epoch", 0)
+                            else {}
+                        ),
+                    )
+                    expected_mask = torch.zeros_like(token_mask[:lmcache_cached_tokens])
+                    for (
+                        start,
+                        end,
+                        _,
+                    ) in self.lmcache_engine.token_database.process_tokens(
+                        tokens=tokens[:lmcache_cached_tokens],
+                        mask=token_mask[:lmcache_cached_tokens],
+                        request_configs=request.request_configs,
+                    ):
+                        expected_mask[start:end] = token_mask[start:end]
+                    if not isinstance(retrieved_mask, torch.Tensor) or (
+                        retrieved_mask.shape != expected_mask.shape
+                    ):
+                        logger.warning(
+                            "Blending returned an invalid retrieval mask for %s",
+                            request.req_id,
+                        )
+                        retrieved_mask = torch.zeros_like(expected_mask)
+                    self._invalid_block_ids.update(
+                        self.record_failed_blocks(
+                            request.req_id,
+                            expected_mask,
+                            retrieved_mask,
+                            slot_mapping[:lmcache_cached_tokens],
+                        )
                     )
                 else:
                     layerwise_retriever = self.lmcache_engine.retrieve_layer(
@@ -849,12 +941,24 @@ class LMCacheConnectorV1Impl:
                         kvcaches=kvcaches,
                         slot_mapping=slot_mapping[:lmcache_cached_tokens],
                         vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
+                        request_configs=request.request_configs,
+                        req_id=request.req_id,
                         sync=sync,
+                        **(
+                            {"lookup_epoch": request.load_spec.lookup_epoch}
+                            if getattr(request.load_spec, "lookup_epoch", 0)
+                            else {}
+                        ),
                     )
                     # NOTE: retrieve for two layers at the first layer
                     next(layerwise_retriever)
                     next(layerwise_retriever)
                     self.layerwise_retrievers.append(layerwise_retriever)
+                    self._layerwise_load_context[layerwise_retriever] = (
+                        request.req_id,
+                        token_mask[:lmcache_cached_tokens],
+                        slot_mapping[:lmcache_cached_tokens],
+                    )
             else:
                 ret_token_mask = self.lmcache_engine.retrieve(
                     tokens[:lmcache_cached_tokens],
@@ -864,12 +968,17 @@ class LMCacheConnectorV1Impl:
                     vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
                     request_configs=request.request_configs,
                     req_id=request.req_id,
+                    **(
+                        {"lookup_epoch": request.load_spec.lookup_epoch}
+                        if getattr(request.load_spec, "lookup_epoch", 0)
+                        else {}
+                    ),
                 )
                 if not self.async_loading:
                     # Blocking retrieve releases get references, not lookup pins.
                     # Release this request's pins before the next load may need
                     # CPU staging space; wait_for_save cleanup is idempotent.
-                    self.lmcache_engine.lookup_unpin(request.req_id)
+                    self._unpin_request(request)
 
                 # Check the result
                 num_retrieved_tokens = ret_token_mask.sum().item()
@@ -994,11 +1103,124 @@ class LMCacheConnectorV1Impl:
                 assert ret_token_mask is not None
                 num_retrieved_tokens = ret_token_mask.sum().item()
                 logger.info("Retrieved %s tokens", num_retrieved_tokens)
+                context = self._layerwise_load_context.pop(layerwise_retriever, None)
+                if context is not None:
+                    request_id, expected_mask, slot_mapping = context
+                    self._invalid_block_ids.update(
+                        self.record_failed_blocks(
+                            request_id, expected_mask, ret_token_mask, slot_mapping
+                        )
+                    )
 
         if self.layerwise_retrievers:
             self.current_layer += 1
 
         return
+
+    def _savable_tokens_for_save(self, request: ReqMeta, *, layerwise: bool) -> int:
+        """Tokens this request will still write on the coming store call.
+
+        A kv producer on the layerwise path stores from token 0; other requests
+        drop the already-saved prefix aligned down to the LMCache chunk size.
+        """
+        save_spec = request.save_spec
+        if (
+            save_spec is None or not save_spec.can_save
+        ) and self.kv_role != "kv_producer":
+            return 0
+        token_ids = request.token_ids
+        if not isinstance(token_ids, list):
+            return 0
+        chunk_size = self._lmcache_chunk_size
+        if chunk_size <= 0:
+            return 0
+        if layerwise and self.kv_role == "kv_producer":
+            skip = 0
+        elif save_spec is None:
+            skip = 0
+        else:
+            skip = int(save_spec.skip_leading_tokens)
+            if (
+                not layerwise
+                and self.kv_role == "kv_producer"
+                and request.disagg_spec is not None
+            ):
+                skip = min(skip, int(request.disagg_spec.num_transferred_tokens))
+            if skip >= len(token_ids):
+                return 0
+            skip = skip // chunk_size * chunk_size
+        slot_mapping = getattr(request, "slot_mapping", None)
+        slot_count = None if slot_mapping is None else len(slot_mapping)
+        # Layerwise save does not cut a non-final prefill. The non-layerwise
+        # path does, unless blending is on. Either way the count below is a
+        # whole number of chunks: the partial tail is not rounded up.
+        return aligned_savable_tokens(
+            len(token_ids),
+            skip,
+            chunk_size,
+            last_prefill=True if layerwise else bool(request.is_last_prefill),
+            blending=bool(self.enable_blending) and not layerwise,
+            slot_count=slot_count,
+            save_unfull_chunk=bool(getattr(self.config, "save_unfull_chunk", False)),
+        )
+
+    def _aligned_slots_for_save(self, request: ReqMeta, *, layerwise: bool) -> int:
+        """Aligned chunks this request will allocate. Layerwise multiplies by layers."""
+        tokens = self._savable_tokens_for_save(request, layerwise=layerwise)
+        chunk_size = self._lmcache_chunk_size
+        if chunk_size <= 0 or tokens <= 0:
+            return 0
+        slots = (tokens + chunk_size - 1) // chunk_size
+        if layerwise:
+            slots *= max(int(self.num_layers), 1)
+        return slots
+
+    def _pre_evict_save_batch(
+        self,
+        requests: list[ReqMeta],
+        *,
+        layerwise: bool,
+    ) -> Optional[int]:
+        """Evict what fits, and return how many aligned slots are free afterwards.
+
+        None means admission is unavailable; zero means no slots are free.
+        """
+        # SegmentTokenDatabase uses variable-size segments rather than chunks.
+        if getattr(self, "enable_blending", False):
+            return None
+        engine = self.lmcache_engine
+        if engine is None:
+            return None
+        pre_evict = getattr(engine, "pre_evict_for_save", None)
+        if not callable(pre_evict):
+            return None
+        savable = [
+            self._savable_tokens_for_save(request, layerwise=layerwise)
+            for request in requests
+        ]
+        num_chunks = chunks_for_save_batch(savable, self._lmcache_chunk_size)
+        if layerwise:
+            num_chunks *= max(int(self.num_layers), 1)
+        slot_bytes = self._store_slot_bytes()
+        # slot_bytes is one chunk. store() allocates one chunk at a time, so
+        # holes add. The returned count is how many such allocations fit.
+        return pre_evict(num_chunks, span_bytes=slot_bytes)
+
+    def _store_slot_bytes(self) -> int:
+        """Aligned bytes of one store chunk. Zero when the backend cannot say."""
+        engine = self.lmcache_engine
+        if engine is None:
+            return 0
+        manager = getattr(engine, "storage_manager", None)
+        backend = getattr(manager, "allocator_backend", None)
+        slot_bytes = getattr(backend, "aligned_store_slot_bytes", None)
+        if not callable(slot_bytes):
+            return 0
+        try:
+            return int(slot_bytes() or 0)
+        except Exception:
+            logger.warning("Failed to determine aligned store slot size", exc_info=True)
+            return 0
 
     @_lmcache_nvtx_annotate
     def save_kv_layer(
@@ -1041,6 +1263,21 @@ class LMCacheConnectorV1Impl:
         kvcaches = list(self.kv_caches.values())
         is_first = True
 
+        # store_layer allocates on the first visit. Unpin first so lookup
+        # pins do not hide evictable chunks, then keep only requests that
+        # fit in the one-chunk slots eviction could actually free.
+        first_pass = any(
+            self._layerwise_save_storers.get(request.req_id) is None
+            for request in connector_metadata.requests
+        )
+        free_slots = None
+        if first_pass:
+            for request in connector_metadata.requests:
+                self._unpin_request(request)
+            free_slots = self._pre_evict_save_batch(
+                connector_metadata.requests, layerwise=True
+            )
+
         for request in connector_metadata.requests:
             save_spec = request.save_spec
             if (
@@ -1050,6 +1287,21 @@ class LMCacheConnectorV1Impl:
 
             layerwise_storer = self._layerwise_save_storers.get(request.req_id)
             if layerwise_storer is None:
+                if not first_pass:
+                    continue
+                slots = self._aligned_slots_for_save(request, layerwise=True)
+                if free_slots is not None and (slots <= 0 or slots > free_slots):
+                    if slots > free_slots:
+                        logger.info(
+                            "Dropping KV for request %s: need %d aligned slots, "
+                            "%d free; skipping D2H",
+                            request.req_id,
+                            slots,
+                            free_slots,
+                        )
+                    continue
+                if free_slots is not None:
+                    free_slots -= slots
                 token_ids = request.token_ids
                 assert isinstance(token_ids, list)
 
@@ -1097,12 +1349,23 @@ class LMCacheConnectorV1Impl:
                     offset=skip_leading_tokens,
                     sync=is_first,
                     req_id=request.req_id,
+                    drop_on_alloc_miss=free_slots is not None,
                 )
                 self._layerwise_save_storers[request.req_id] = layerwise_storer
                 if is_first:
                     is_first = False
 
             next(layerwise_storer)
+
+    def _unpin_request(self, request) -> None:
+        """Retire the request's lookup generation when leases are enabled."""
+        engine = self.lmcache_engine
+        if getattr(engine, "_repeat_retrieval_leases", None) is not None:
+            load = getattr(request, "load_spec", None)
+            epoch = int(getattr(load, "lookup_epoch", 0) or 0)
+            engine.lookup_unpin(request.req_id, epoch=epoch)
+        else:
+            engine.lookup_unpin(request.req_id)
 
     @_lmcache_nvtx_annotate
     def wait_for_save(self):
@@ -1115,6 +1378,19 @@ class LMCacheConnectorV1Impl:
         connector_metadata = self._parent._get_connector_metadata()
         assert isinstance(connector_metadata, LMCacheConnectorMetadata)
 
+        # The normal retrieve claims the event. Other load paths do not.
+        if getattr(self, "async_loading", False):
+            for request in connector_metadata.requests:
+                load_spec = getattr(request, "load_spec", None)
+                if self.use_layerwise or load_spec is None or not load_spec.can_load:
+                    epoch = getattr(load_spec, "lookup_epoch", 0)
+                    if epoch:
+                        self.lmcache_engine.cleanup_memory_objs(
+                            request.req_id, epoch=epoch
+                        )
+                    else:
+                        self.lmcache_engine.cleanup_memory_objs(request.req_id)
+
         if self.kv_role == "kv_consumer":
             # Don't do save if the role is kv_consumer
             # But still need to unpin the kv caches according to req_id
@@ -1123,7 +1399,7 @@ class LMCacheConnectorV1Impl:
                 "LMCacheEngine must be initialized to unpin requests."
             )
             for request in connector_metadata.requests:
-                self.lmcache_engine.lookup_unpin(request.req_id)
+                self._unpin_request(request)
 
             return
 
@@ -1135,7 +1411,7 @@ class LMCacheConnectorV1Impl:
                 if layerwise_storer is not None:
                     next(layerwise_storer)
                 # unpin the kv caches according to req_id
-                self.lmcache_engine.lookup_unpin(request.req_id)
+                self._unpin_request(request)
             return
 
         assert len(self.kv_caches) > 0
@@ -1146,10 +1422,15 @@ class LMCacheConnectorV1Impl:
         # Probe decoder cache before store if bidirectional mode is enabled
         bidir_enabled = getattr(self.config, "pd_bidirectional", False)
 
+        # Unpin the whole batch before eviction. Async lookup pins would
+        # otherwise make can_evict false and the pass would free nothing.
         for request in connector_metadata.requests:
-            # unpin the kv caches according to req_id
-            self.lmcache_engine.lookup_unpin(request.req_id)
+            self._unpin_request(request)
+        free_slots = self._pre_evict_save_batch(
+            connector_metadata.requests, layerwise=False
+        )
 
+        for request in connector_metadata.requests:
             save_spec = request.save_spec
             if (
                 save_spec is None or not save_spec.can_save
@@ -1203,6 +1484,24 @@ class LMCacheConnectorV1Impl:
                 request.req_id,
             )
 
+            slots = self._aligned_slots_for_save(request, layerwise=False)
+            if free_slots is not None and slots <= 0:
+                continue
+            # free_slots counts one-chunk allocations across holes. A hole
+            # smaller than one chunk is zero. The whole request is skipped
+            # when fewer than that many allocations fit.
+            if free_slots is not None and slots > free_slots:
+                logger.info(
+                    "Dropping KV for request %s: need %d aligned slots, "
+                    "%d free; skipping D2H",
+                    request.req_id,
+                    slots,
+                    free_slots,
+                )
+                continue
+            if free_slots is not None:
+                free_slots -= slots
+
             is_last_prefill = request.is_last_prefill
             if is_last_prefill:
                 if request.disagg_spec:
@@ -1237,6 +1536,7 @@ class LMCacheConnectorV1Impl:
                 transfer_spec=request.disagg_spec,
                 request_configs=request.request_configs,
                 req_id=request.req_id,
+                drop_on_alloc_miss=free_slots is not None,
             )
 
             # Probe decoder cache after store
@@ -1356,6 +1656,105 @@ class LMCacheConnectorV1Impl:
         logger.info("Starting LMCacheConnector shutdown...")
         self._manager.stop_services()
 
+    def _validate_split_lookup_client(self) -> None:
+        client = self.lookup_client
+        methods = (
+            "lookup_phase",
+            "lookup_offered_at",
+            "preloaded_tokens",
+            "submit_lookup",
+            "cancel_lookup",
+            "retire_lookup",
+        )
+        missing = [
+            name for name in methods if not callable(getattr(client, name, None))
+        ]
+        wrapped = client
+        seen = set()
+        for _ in range(16):
+            seen.add(id(wrapped))
+            nested = getattr(wrapped, "actual_lookup_client", None)
+            if nested is None:
+                break
+            if id(nested) in seen:
+                missing.append("actual_lookup_client cycle")
+                break
+            wrapped = nested
+            missing.extend(
+                f"actual_lookup_client.{name}"
+                for name in methods
+                if not callable(getattr(wrapped, name, None))
+            )
+        else:
+            missing.append("actual_lookup_client nesting limit")
+        admission = getattr(client, "tier_admission", None)
+        missing.extend(
+            f"tier_admission.{name}"
+            for name in (
+                "inflight",
+                "queued",
+                "phase",
+                "retire",
+                "has_ready",
+                "generation",
+                "mark_unoffered_miss",
+            )
+            if not callable(getattr(admission, name, None))
+        )
+        if missing:
+            raise ValueError(
+                "split_metadata_lookup requires a compatible lookup client; missing: "
+                + ", ".join(missing)
+            )
+
+    def _split_metadata_lookup_enabled(self) -> bool:
+        cfg = getattr(self, "config", None)
+        if cfg is None:
+            return False
+        if not bool(getattr(cfg, "split_metadata_lookup", False)):
+            return False
+        if not bool(getattr(cfg, "enable_async_loading", False)):
+            return False
+        client = self.lookup_client
+        return client is not None and callable(getattr(client, "lookup_phase", None))
+
+    def bind_gpu_block_pool(self, block_pool: Any) -> None:
+        """Receive vLLM's block pool through the connector binding hook."""
+        self._tier_block_pool = block_pool
+
+    def _waiting_lookup_window(self, scheduler: Optional["Scheduler"]) -> int:
+        """Return the scheduler's lookup window, defaulting to one."""
+        for owner in (scheduler, getattr(self, "_vllm_config", None)):
+            cfg = (
+                getattr(owner, "scheduler_config", None) if owner is not None else None
+            )
+            raw = getattr(cfg, "max_num_seqs", None) if cfg is not None else None
+            if raw is None:
+                continue
+            try:
+                return max(1, int(raw))
+            except (TypeError, ValueError):
+                continue
+        return 1
+
+    def _prepare_lookup_tokens(
+        self, request: "Request"
+    ) -> tuple[Union[Sequence[int], torch.Tensor], Optional[dict[str, Any]]]:
+        """Prepare request tokens and cache-key configuration for lookup."""
+        token_ids = request.all_token_ids
+        mm_hashes, mm_positions = extract_mm_features(request)
+        if mm_hashes and mm_positions:
+            token_ids = torch.tensor(request.prompt_token_ids)
+            apply_mm_hashes_to_token_ids(token_ids, mm_hashes, mm_positions)
+            token_ids = token_ids.tolist()
+        request_configs = extract_request_configs(request.sampling_params)
+        if self.skip_last_n_tokens > 0:
+            token_ids = token_ids[: -self.skip_last_n_tokens]
+        self._requests_priority[request.request_id] = int(
+            getattr(request, "priority", 0) or 0
+        )
+        return token_ids, request_configs
+
     ###################
     # Scheduler side APIs
     ####################
@@ -1402,7 +1801,82 @@ class LMCacheConnectorV1Impl:
         if self.lookup_client is None:
             return 0
 
-        if (
+        if getattr(request, "skip_reading_prefix_cache", False):
+            if (
+                self._split_metadata_lookup_enabled()
+                and self.lookup_client.lookup_phase(req_id)
+                not in (PHASE_ABSENT, PHASE_MISS)
+            ):
+                self.lookup_client.retire_lookup(req_id)
+            elif not self._split_metadata_lookup_enabled():
+                retire_completed = getattr(
+                    self.lookup_client, "retire_completed_legacy_lookup", None
+                )
+                if callable(retire_completed) and not retire_completed(req_id):
+                    abandon = getattr(
+                        self.lookup_client, "abandon_pending_legacy_lookup", None
+                    )
+                    if callable(abandon) and not abandon(req_id):
+                        # The response may have arrived between the two checks.
+                        retire_completed(req_id)
+            return 0
+
+        lookup_epoch = 0
+        if self._split_metadata_lookup_enabled():
+            offered = offer_request_lookup(
+                request,
+                self.lookup_client,
+                self._prepare_lookup_tokens,
+                self._waiting_lookup_window(None),
+                self._tier_preempt_seen,
+            )
+            # A just-offered lookup gets one scheduler turn to receive an ACK.
+            # A body already in host is admitted. With no preloaded request and a
+            # free KV block, pending, queued, and absent are a miss so the GPU
+            # recomputes. Otherwise they stay None. A metadata ACK that never
+            # arrives still becomes a miss after lookup_timeout_ms.
+            phase = self.lookup_client.lookup_phase(req_id)
+            if phase == PHASE_FAILED:
+                self.lookup_client.cancel_lookup(req_id)
+                return 0
+            if offered and phase in (PHASE_PENDING, PHASE_QUEUED):
+                return None
+            offered_at = self.lookup_client.lookup_offered_at(req_id)
+            if metadata_lookup_expired(
+                phase,
+                offered_at,
+                getattr(self.config, "lookup_timeout_ms", 0),
+                time.monotonic(),
+            ):
+                self.lookup_client.cancel_lookup(req_id)
+                return 0
+            admission = getattr(self.lookup_client, "tier_admission", None)
+            has_ready = getattr(admission, "has_ready", None)
+            any_ready = bool(has_ready()) if callable(has_ready) else False
+            hbm_free = block_pool_has_free_block(
+                getattr(self, "_tier_block_pool", None)
+            )
+            admitted = admission_tokens(
+                phase,
+                self.lookup_client.preloaded_tokens(req_id),
+                any_ready=any_ready,
+                hbm_free=hbm_free,
+            )
+            if admission_cancels_lookup(phase, admitted):
+                self.lookup_client.cancel_lookup(req_id)
+            elif admitted == 0 and phase == PHASE_READY:
+                # A wrapper may cap a preloaded hit to zero. Release the
+                # completed prefetch and keep the decision stable.
+                self.lookup_client.retire_lookup(req_id)
+                admission.mark_unoffered_miss(req_id)
+            elif admitted == 0 and phase == PHASE_ABSENT:
+                admission.mark_unoffered_miss(req_id)
+            if admitted is None:
+                return None
+            num_external_hit_tokens = admitted
+            if admitted > 0:
+                lookup_epoch = int(admission.generation(req_id))
+        elif (
             num_external_hit_tokens := self.lookup_client.lookup_cache(lookup_id=req_id)
         ) != -1:
             # -1 means no result cached
@@ -1526,6 +2000,7 @@ class LMCacheConnectorV1Impl:
             vllm_cached_tokens=num_computed_tokens,
             lmcache_cached_tokens=capped_lmcache_tokens,
             can_load=False,
+            lookup_epoch=lookup_epoch,
         )
 
         if below_min_retrieve or need_to_allocate <= 0:
@@ -1863,6 +2338,23 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        if self.lookup_client is not None:
+            drain = getattr(self.lookup_client, "drain_completed_legacy_aborts", None)
+            if callable(drain):
+                drain()
+            forget = getattr(self.lookup_client, "forget_legacy_miss", None)
+            if callable(forget):
+                forget(request.request_id)
+        for state in (
+            getattr(self, "load_specs", None),
+            getattr(self, "_requests_priority", None),
+        ):
+            if isinstance(state, dict):
+                state.pop(request.request_id, None)
+        seen = getattr(self, "_tier_preempt_seen", None)
+        if isinstance(seen, dict):
+            seen.pop(str(request.request_id), None)
+
         # Layerwise save uses request-scoped generators. If request finishes
         # without entering wait_for_save (abort/error/evict path), make sure
         # we release the generator entry to avoid leaking state.

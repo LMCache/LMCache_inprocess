@@ -80,29 +80,31 @@ class LFUCachePolicy(BaseCachePolicy[KeyType, dict[KeyType, Any]]):
 
     # NOTE(Jiayi): We do best effort to get eviction candidates so the number
     # of returned keys might be smaller than num_candidates.
+    def peek_evict_candidates(
+        self,
+        cache_dict: dict[KeyType, Any],
+        num_candidates: int = 1,
+    ) -> list[KeyType]:
+        """Return evictable keys in LFU/FIFO order without changing state."""
+        if num_candidates <= 0:
+            return []
+        candidates = []
+        for fifo_keys in self.freq_to_keys.values():
+            for key in fifo_keys:
+                cached = cache_dict.get(key)
+                if cached is None or not cached.can_evict:
+                    continue
+                candidates.append(key)
+                if len(candidates) == num_candidates:
+                    return candidates
+        return candidates
+
     def get_evict_candidates(
         self,
         cache_dict: dict[KeyType, Any],
         num_candidates: int = 1,
     ) -> list[KeyType]:
-        evict_keys = []
-        evict_freqs = []
-        for curr_min_freq, fifo_keys in self.freq_to_keys.items():
-            for key in fifo_keys:
-                if not cache_dict[key].can_evict:
-                    continue
-                evict_keys.append(key)
-                evict_freqs.append(curr_min_freq)
-                self.key_to_freq.pop(key)
-                if len(evict_keys) == num_candidates:
-                    break
-
-            if len(evict_keys) == num_candidates:
-                break
-
-        for freq, key in zip(evict_freqs, evict_keys, strict=False):
-            self.freq_to_keys[freq].pop(key)
-            if not self.freq_to_keys[freq]:
-                self.freq_to_keys.pop(freq)
-
-        return evict_keys
+        candidates = self.peek_evict_candidates(cache_dict, num_candidates)
+        for key in candidates:
+            self.update_on_force_evict(key)
+        return candidates

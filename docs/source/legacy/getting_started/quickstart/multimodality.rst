@@ -6,12 +6,12 @@ Example: Multimodal KV Cache Support
    This page documents the behavior of LMCache's in-process mode (deprecated). Please consider using :doc:`LMCache MP mode </mp/index>` for better feature support and performance.
 
 
-Quick Start Example (Audio Model): 
+Quick Start Example (Audio Model):
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 We  going to be running audio inference with ``ultravox-v0_5-llama-3_2-1b`` and using LMCache to speed up the TTFT after the first request.
 
-**Install and Serve:** 
+**Install and Serve:**
 
 ``pip install lmcache vllm[audio] openai``
 
@@ -22,7 +22,7 @@ We  going to be running audio inference with ``ultravox-v0_5-llama-3_2-1b`` and 
        --kv-transfer-config '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}'
 
 
-**Benchmark:** 
+**Benchmark:**
 
 Save as ``audio_query.py``
 
@@ -86,10 +86,10 @@ Save as ``audio_query.py``
    # Audio input inference
    def run_audio(model: str) -> None:
        from vllm.assets.audio import AudioAsset
-   
+
        audio_url = AudioAsset("winning_call").url
        audio_base64 = encode_base64_content_from_url(audio_url)
-   
+
        # OpenAI-compatible schema (`input_audio`)
        chat_completion_from_base64 = client.chat.completions.create(
            messages=[
@@ -111,10 +111,10 @@ Save as ``audio_query.py``
            model=model,
            max_completion_tokens=64,
        )
-   
+
        result = chat_completion_from_base64.choices[0].message.content
        print("Chat completion output from input audio:", result)
-   
+
        # HTTP URL
        chat_completion_from_url = client.chat.completions.create(
            messages=[
@@ -135,10 +135,10 @@ Save as ``audio_query.py``
            model=model,
            max_completion_tokens=64,
        )
-   
+
        result = chat_completion_from_url.choices[0].message.content
        print("Chat completion output from audio url:", result)
-   
+
        # base64 URL
        chat_completion_from_base64 = client.chat.completions.create(
            messages=[
@@ -159,26 +159,26 @@ Save as ``audio_query.py``
            model=model,
            max_completion_tokens=64,
        )
-   
+
        result = chat_completion_from_base64.choices[0].message.content
        print("Chat completion output from base64 encoded audio:", result)
-       
+
    start_time = time.time()
 
    model = get_first_model(client)
    run_audio(model)
    end_time = time.time()
-   print(f"Time taken: {end_time - start_time} seconds")   
+   print(f"Time taken: {end_time - start_time} seconds")
 
 
-**Run and see TTFT speedup:** 
+**Run and see TTFT speedup:**
 
 .. code-block:: bash
 
-   # first time: 
+   # first time:
    python audio_query.py
 
-   # second time: 
+   # second time:
    python audio_query.py
 
 
@@ -197,7 +197,7 @@ Save as ``audio_query.py``
 
 .. code-block:: text
 
-   Chat completion output from input audio: It seems like you're excitedly sharing your thoughts and predictions about a game you're about to watch. The audio appears to be a stream of text messages or social media updates. The words and phrases you've copied seem to indicate that you're a sports fan, particularly in Major League Baseball (MLB). 
+   Chat completion output from input audio: It seems like you're excitedly sharing your thoughts and predictions about a game you're about to watch. The audio appears to be a stream of text messages or social media updates. The words and phrases you've copied seem to indicate that you're a sports fan, particularly in Major League Baseball (MLB).
 
    Are
    Chat completion output from audio url: It appears to be a enthusiastic and excited baseball comment from an individual. The language used, such as "And the one pitch on the way to Edgar Martinez has swung on and line down the line for a base hit," suggests a strong amateur athlete's excitement and commentary. The reference to the playoff qualification and the praise for
@@ -206,7 +206,7 @@ Save as ``audio_query.py``
    However, I'm not seeing any audio in the conversation. Are you referring to
    Time taken: 37.96290421485901 seconds
 
-2. After Second Request: 
+2. After Second Request:
 
 .. code-block:: text
 
