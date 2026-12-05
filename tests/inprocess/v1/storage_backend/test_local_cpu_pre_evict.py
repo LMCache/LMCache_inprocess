@@ -618,3 +618,121 @@ def test_large_store_admission_reclaims_multiple_batches():
         store.close()
         preload.close()
         LMCStatsMonitor.DestroyInstance()
+
+
+@pytest.mark.parametrize("pin_second_group", [False, True])
+def test_lfu_batch_eviction_retains_unselected_or_pinned_groups(pin_second_group):
+    config = LMCacheEngineConfig.from_defaults(
+        chunk_size=256,
+        local_cpu=True,
+        use_layerwise=True,
+        cache_policy="LFU",
+        lmcache_instance_id="lfu_batch_policy",
+    )
+    allocator = MixedMemoryAllocator(6 * 65536)
+    backend = LocalCPUBackend(config=config, memory_allocator=allocator)
+    groups = [_key(index).split_layers(2) for index in range(3)]
+    allocated = []
+    try:
+        for group in groups:
+            for key in group:
+                obj = backend.allocate(_SHAPE, _DTYPE, eviction=False)
+                assert obj is not None
+                backend.submit_put_task(key, obj)
+                obj.ref_count_down()
+        assert backend.pin(groups[0][1])
+        if pin_second_group:
+            assert backend.pin(groups[1][1])
+            assert backend.pin(groups[2][1])
+        before = dict(backend.cache_policy.key_to_freq)
+        allocated = backend.batched_allocate(_SHAPE, _DTYPE, 2, busy_loop=False) or []
+        if pin_second_group:
+            assert not allocated
+            assert backend.cache_policy.key_to_freq == before
+            assert all(key in backend.hot_cache for group in groups for key in group)
+        else:
+            assert len(allocated) == 2
+            assert all(key in backend.hot_cache for key in groups[0])
+            assert all(key not in backend.hot_cache for key in groups[1])
+            assert all(key in backend.cache_policy.key_to_freq for key in groups[0])
+            assert all(key not in backend.cache_policy.key_to_freq for key in groups[1])
+            assert all(key in backend.hot_cache for key in groups[2])
+            assert all(key in backend.cache_policy.key_to_freq for key in groups[2])
+        # A surviving key must still be usable by LFU on a cache hit.
+        assert backend.contains(groups[0][0])
+    finally:
+        for obj in allocated:
+            obj.ref_count_down()
+        for group in groups:
+            for key in group:
+                if key in backend.hot_cache:
+                    backend.remove(key, force=True)
+        allocator.close()
+        LMCStatsMonitor.DestroyInstance()
+
+
+def test_lfu_peek_preserves_frequency_and_get_commits_selection():
+    # First Party
+    from lmcache.inprocess.v1.storage_backend.cache_policy.lfu import LFUCachePolicy
+
+    policy = LFUCachePolicy()
+    first, second = _key(1), _key(2)
+    cache = {
+        first: SimpleNamespace(can_evict=True),
+        second: SimpleNamespace(can_evict=True),
+    }
+    policy.update_on_put(first)
+    policy.update_on_put(second)
+    policy.update_on_hit(second, cache)
+    original = dict(policy.key_to_freq)
+    assert policy.peek_evict_candidates(cache, 2) == [first, second]
+    assert policy.key_to_freq == original
+    assert policy.get_evict_candidates(cache, 1) == [first]
+    assert policy.key_to_freq == {second: original[second]}
+
+
+@pytest.mark.parametrize("scenario", ["missing", "other_pool"])
+def test_lfu_batch_skips_incomplete_or_cross_pool_group_without_losing_state(scenario):
+    config = LMCacheEngineConfig.from_defaults(
+        chunk_size=256,
+        local_cpu=True,
+        use_layerwise=True,
+        cache_policy="LFU",
+        lmcache_instance_id="lfu_batch_split_policy",
+    )
+    store = MixedMemoryAllocator(5 * 65536)
+    preload = MixedMemoryAllocator(65536)
+    backend = LocalCPUBackend(config=config, memory_allocator=store)
+    backend._split_pools = True
+    backend.store_allocator = store
+    backend.preload_allocator = preload
+    groups = [_key(index).split_layers(2) for index in range(3)]
+    allocated = []
+    try:
+        for group_index, group in enumerate(groups):
+            for layer, key in enumerate(group):
+                if group_index == 0 and layer == 1 and scenario == "missing":
+                    continue
+                purpose = "preload" if group_index == 0 and layer == 1 else "store"
+                obj = backend.allocate(_SHAPE, _DTYPE, eviction=False, purpose=purpose)
+                assert obj is not None
+                backend.submit_put_task(key, obj)
+                obj.ref_count_down()
+        retained = set(backend.hot_cache) - set(groups[1])
+        before = dict(backend.cache_policy.key_to_freq)
+        allocated = backend.batched_allocate(_SHAPE, _DTYPE, 2, busy_loop=False) or []
+        assert len(allocated) == 2
+        assert all(key not in backend.hot_cache for key in groups[1])
+        assert set(backend.hot_cache) == retained
+        assert backend.cache_policy.key_to_freq == {
+            key: before[key] for key in retained
+        }
+        assert backend.contains(groups[0][0])
+    finally:
+        for obj in allocated:
+            obj.ref_count_down()
+        for key in list(backend.hot_cache):
+            backend.remove(key, force=True)
+        store.close()
+        preload.close()
+        LMCStatsMonitor.DestroyInstance()

@@ -1171,13 +1171,13 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 logger.warning("Failed to determine allocator alignment", exc_info=True)
         return None
 
-    def _store_pool(self):
+    def _store_pool(self) -> MemoryAllocatorInterface:
         """Allocator D2H allocates from. One allocator when pools are not split."""
         if self._split_pools:
             return self.store_allocator
         return self.memory_allocator
 
-    def _allocator_for(self, purpose: AllocationPurpose):
+    def _allocator_for(self, purpose: AllocationPurpose) -> MemoryAllocatorInterface:
         """Pick the pool for this allocate. One allocator ignores purpose."""
         validate_allocation_purpose(purpose)
         if not self._split_pools:
@@ -1186,7 +1186,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
             return self.preload_allocator
         return self.store_allocator
 
-    def _obj_in_allocator(self, memory_obj, allocator) -> bool:
+    def _obj_in_allocator(
+        self, memory_obj: MemoryObj, allocator: MemoryAllocatorInterface
+    ) -> bool:
         """True when this hot-cache object lives in ``allocator``.
 
         A single allocator owns every object. Split pools compare
@@ -1196,7 +1198,13 @@ class LocalCPUBackend(AllocatorBackendInterface):
             return True
         return getattr(memory_obj, "parent_allocator", None) is allocator
 
-    def _evict_keys(self, allocator, num_candidates: int) -> list:
+    def _evict_keys(
+        self,
+        allocator: MemoryAllocatorInterface,
+        num_candidates: int,
+        *,
+        reserve: bool = True,
+    ) -> list[CacheEngineKey]:
         """Evictable hot-cache keys whose memory is in ``allocator``.
 
         In-flight disk writes have ref_count greater than 1, so ``can_evict``
@@ -1211,9 +1219,12 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 for key, obj in self.hot_cache.items()
                 if self._obj_in_allocator(obj, allocator)
             }
-        return self.cache_policy.get_evict_candidates(
-            candidates, num_candidates=num_candidates
-        )
+        select = self.cache_policy.get_evict_candidates
+        if not reserve:
+            peek = getattr(self.cache_policy, "peek_evict_candidates", None)
+            if callable(peek):
+                select = peek
+        return select(candidates, num_candidates=num_candidates)
 
     def _read_free_blocks(self, allocator):
         """Free address list, or None when this allocator does not expose one."""
@@ -1414,7 +1425,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 num_candidates = min(64, max(1, len(self.hot_cache)))
                 evict_keys = None
                 with self.cpu_lock:
-                    evict_keys = self._evict_keys(allocator, num_candidates)
+                    evict_keys = self._evict_keys(
+                        allocator, num_candidates, reserve=False
+                    )
 
                     # HACK: We assume batch_size=num_layers here.
                     # FIXME: We also assume if the one layer's ref_count > 1 or pinned,

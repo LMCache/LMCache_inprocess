@@ -18,7 +18,7 @@
 | 8 | major | Per-request tier dictionaries grow without bound | scheduler 代次清理及 worker 命中/未命中各 1,000 个请求的在途代次清理有回归；未匹配取消有 TTL、容量限制及指标，超限后迟到消息不再保证拦截。失败释放队列在持续故障时仍可能增长 |
 | 9 | major | Class-level monkey-patch of vllm Scheduler.schedule | 已移除类级补丁，查询从公开请求 hook 发起；`mock_req` 跳过规则来自上游基线并保留。公开 hook、vLLM 0.33 源码契约及调度回归 71 项通过，完整 vLLM/GPU 未验证 |
 | 10 | major | Missing-key assertion in batched_get_non_blocking leaks earlier staging buffers and disk pins | 缺键返回连续前缀；准备失败和取消回收暂存及磁盘 pin。真实临时文件、并发取消及失败释放重试相关 64 项回归通过；真实 GPU 尚未验证 |
-| 11 | major | Split-pool eviction ignores the configured cache policy | 分池淘汰遵循缓存策略计划 |
+| 11 | major | Split-pool eviction ignores the configured cache policy | 分池淘汰遵循缓存策略；逐层批量分配先无副作用查看 LFU 候选，仅在整组实际淘汰时更新策略，pin、缺层、跨池和未选中对象保留频率 |
 | 12 | major | PR mixes six independent changes; split it | 用户明确决定暂不拆分，当前 PR 保持完整改动；维护者是否接受尚未知 |
 | 13 | major | Tier abort state is changed from two threads without a lock | 工作端 tier 状态交接使用 RLock；客户端响应、取消及 retire 使用客户端锁。竞态回归涵盖结果发布、读取注册和代次响应；真实多机运行尚未验证 |
 | 14 | major | New per-lookup maps can grow for the life of the process | 分层请求清理、代次和状态指标已实现；worker/scheduler 生命周期、取消上限及响应竞态测试共 57 项通过。并发异常和长期运行边界仍需核查，见 [计划](pr35-scheduler-metrics-plan.md) |
@@ -31,7 +31,7 @@
 | 21 | minor | Unused parameters, methods and fields are kept | 无用预算、前缀助手及 TierAdmission 只写入的 `_order` 已移除；磁盘 `write_back` 属上游已有公开签名而保留，取消跟踪仍有实际调用。其他项继续核对 |
 | 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |
 | 23 | minor | StorageManager re-derives the aligned chunk size | 统一保存与预取 chunk 对齐计划 |
-| 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的 `cache_policy.get_evict_candidates`；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
+| 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的缓存策略；逐层批量分配对 LFU 先查看候选，再提交实际淘汰；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
 | 25 | minor | _tier_hbm_free goes stale within a schedule pass | 调度期间 HBM 空闲状态刷新计划；另见 vllm-hook 计划 |
 | 26 | minor | The submit_put failure branch has no test | 已覆盖提交失败、引用释放失败重试、容量与在途登记回滚；磁盘关闭在写线程结束后再次检查释放队列 |
 | 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度（含更名后的空闲容量方法）、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；相关调度、并发和存储回归 179 项通过。其他测试仍有直接赋值，需要继续逐处检查 |
