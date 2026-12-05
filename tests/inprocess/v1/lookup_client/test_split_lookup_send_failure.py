@@ -882,3 +882,44 @@ def test_legacy_partial_failure_recalculates_early_complete_response():
     assert client._legacy_partial_ranks["r"] == (0,)
     assert client.reqs_status["r"] == 8
     assert client._legacy_worker_responses["r"] == {2: 8}
+
+
+@pytest.mark.parametrize(
+    ("tokens", "separator", "expected_ends"),
+    [([1, 2, 99, 3, 4], [99], [2, 5]), ([1, 2, 99, 100, 3], [99, 100], [2, 5])],
+)
+def test_segment_lookup_preserves_token_positions(tokens, separator, expected_ends):
+    # Third Party
+    import torch
+
+    # First Party
+    from lmcache.inprocess.v1.token_database import SegmentTokenDatabase
+
+    database = SegmentTokenDatabase.__new__(SegmentTokenDatabase)
+    database.sep_tokens = torch.tensor(separator)
+    database.sep_len = len(separator)
+    database._hash_tokens = lambda chunk: int(chunk.sum())
+    client = make_client()
+    client.token_database = database
+
+    assert client.submit_lookup(tokens, "segment-request")
+    payload = client.push_sockets[0].send.call_args.args[0]
+    message = msgspec.msgpack.decode(payload)
+    rebuilt = list(
+        database.process_tokens(
+            hashes=message["hashes"], offsets=message["offsets"], make_key=False
+        )
+    )
+    assert [end for _, end, _ in rebuilt] == expected_ends
+    assert message["offsets"] == [expected_ends[0], expected_ends[1] - expected_ends[0]]
+
+
+def test_contiguous_lookup_offsets_remain_chunk_lengths():
+    client = make_client()
+    client.token_database.process_tokens = lambda *_args, **_kwargs: [
+        (0, 4, 11),
+        (4, 8, 22),
+    ]
+    assert client.submit_lookup(list(range(8)), "chunks")
+    message = msgspec.msgpack.decode(client.push_sockets[0].send.call_args.args[0])
+    assert message["offsets"] == [4, 4]

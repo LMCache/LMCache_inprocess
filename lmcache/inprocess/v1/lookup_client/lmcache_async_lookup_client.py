@@ -315,11 +315,15 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         try:
             hashes: list[int] = []
             offsets = []
-            for start, end, hash_val in self.token_database.process_tokens(
+            previous_end = 0
+            for _start, end, hash_val in self.token_database.process_tokens(
                 token_ids, make_key=False
             ):
                 hashes.append(hash_val)  # type: ignore[arg-type]
-                offsets.append(end - start)
+                # Include gaps such as CacheBlend separators so worker-side
+                # cumulative offsets still refer to the original token positions.
+                offsets.append(end - previous_end)
+                previous_end = end
 
             msg = LookupRequestMsg(
                 lookup_id=lookup_id,

@@ -228,6 +228,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   behavior; 76 CPU allocator and tier scheduler regression tests passed.
 - Blending forwards request identity and configuration to layerwise retrieval;
   related CPU and adapter regressions passed 317 tests, with 4 skipped.
+- Async segmented lookups preserve separator positions in cumulative hit lengths;
+  query and lifecycle regressions passed 129 tests, with 2 skipped.
 - Remaining: the wheel includes the existing TensorRT compatibility shim, which
   smoke tests require but the repository guidance does not currently list;
   resolve that packaging-guidance mismatch. Real GPU/vLLM, S3, RDMA and multi-host validation; repeat
