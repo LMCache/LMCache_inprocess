@@ -6,7 +6,10 @@ import time
 
 # First Party
 from lmcache.inprocess.observability import PrometheusLogger
-from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
+from lmcache.inprocess.v1.lookup_client.abstract_client import (
+    LegacyLookupWrapper,
+    LookupClientInterface,
+)
 from lmcache.inprocess.v1.lookup_client.record_strategies import (
     AsyncRecorder,
     create_record_strategy,
@@ -25,7 +28,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class ChunkStatisticsLookupClient(LookupClientInterface):
+class ChunkStatisticsLookupClient(LegacyLookupWrapper, LookupClientInterface):
     """Wrapper client that tracks chunk reuse statistics."""
 
     def __init__(
@@ -189,10 +192,10 @@ class ChunkStatisticsLookupClient(LookupClientInterface):
         return self.actual_lookup_client.supports_producer_reuse()
 
     def close(self) -> None:
+        self.actual_lookup_client.close()
         if self.enabled:
             self.stop_statistics()
         self.recorder.close()
-        self.actual_lookup_client.close()
 
     def _check_exit_conditions(self) -> None:
         if not self.enable_auto_exit:

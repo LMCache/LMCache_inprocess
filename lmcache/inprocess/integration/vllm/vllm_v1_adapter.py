@@ -2337,6 +2337,9 @@ class LMCacheConnectorV1Impl:
             drain = getattr(self.lookup_client, "drain_completed_legacy_aborts", None)
             if callable(drain):
                 drain()
+            forget = getattr(self.lookup_client, "forget_legacy_miss", None)
+            if callable(forget):
+                forget(request.request_id)
         for state in (
             getattr(self, "load_specs", None),
             getattr(self, "_requests_priority", None),

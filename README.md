@@ -188,7 +188,9 @@ records individual findings, validation and configuration limits.
 Remaining: real GPU/vLLM, RDMA, cloud S3, cross-host P2P and mixed-version
 validation; upstream's public allocator API does not expose free spans; legacy
 lookup lacks generation protection and remote cleanup acknowledgements.
-Continuous release failures and unanswered legacy requests can retain state.
+Legacy cleanup is forwarded through statistics and hit-limit wrappers;
+request completion clears only its timeout result marker. Continuous release
+failures and unanswered legacy requests can retain state.
 The wheel also includes an existing TensorRT compatibility shim not currently
 listed in the repository packaging guidance. PR #35 remains one large change
 and awaits maintainer review.

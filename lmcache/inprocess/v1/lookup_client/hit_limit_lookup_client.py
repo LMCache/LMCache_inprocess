@@ -4,7 +4,10 @@ from typing import TYPE_CHECKING, Optional, Union
 import threading
 
 # First Party
-from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
+from lmcache.inprocess.v1.lookup_client.abstract_client import (
+    LegacyLookupWrapper,
+    LookupClientInterface,
+)
 from lmcache.v1.common.logging import init_logger
 
 if TYPE_CHECKING:
@@ -24,7 +27,7 @@ HitLimitLookupClient now is used for test, when lookup is called, cal the cache 
 """
 
 
-class HitLimitLookupClient(LookupClientInterface):
+class HitLimitLookupClient(LegacyLookupWrapper, LookupClientInterface):
     def __init__(
         self, actual_lookup_client: LookupClientInterface, config: "LMCacheEngineConfig"
     ):
@@ -126,8 +129,6 @@ class HitLimitLookupClient(LookupClientInterface):
         return self.actual_lookup_client.supports_producer_reuse()
 
     def close(self) -> None:
-        try:
-            self.actual_lookup_client.close()
-        finally:
-            with self._length_lock:
-                self._request_lengths.clear()
+        self.actual_lookup_client.close()
+        with self._length_lock:
+            self._request_lengths.clear()

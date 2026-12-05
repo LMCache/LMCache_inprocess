@@ -682,6 +682,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self._tier_epoch.pop(lookup_id, None)
             self._publish_tier_metrics_locked()
 
+    def forget_legacy_miss(self, lookup_id: str) -> None:
+        """Forget a finished request's timeout result without dropping cleanup."""
+        with self.lock:
+            getattr(self, "_legacy_misses", set()).discard(lookup_id)
+
     def abandon_pending_legacy_lookup(self, lookup_id: str) -> bool:
         """Retain an existing pending lookup until its cleanup can be sent."""
         if self.tier_admission is not None:
