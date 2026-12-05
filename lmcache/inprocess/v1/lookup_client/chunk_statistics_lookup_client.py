@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from lmcache.inprocess.v1.config import LMCacheEngineConfig
     from lmcache.inprocess.v1.lookup_client.record_strategies import RecordStrategy
     from lmcache.inprocess.v1.metadata import LMCacheMetadata
+    from lmcache.inprocess.v1.tier_pipeline import LookupPhase
 
 logger = init_logger(__name__)
 
@@ -170,13 +171,16 @@ class ChunkStatisticsLookupClient(LegacyLookupWrapper, LookupClientInterface):
         self._record_lookup(token_ids, lookup_id, time.time() - start_time)
         return accepted
 
-    def lookup_phase(self, lookup_id: str):
+    def lookup_phase(self, lookup_id: str) -> "LookupPhase":
+        """Return the wrapped client's phase for this lookup."""
         return self.actual_lookup_client.lookup_phase(lookup_id)
 
-    def lookup_offered_at(self, lookup_id: str):
+    def lookup_offered_at(self, lookup_id: str) -> Optional[float]:
+        """Return the wrapped offer time, or None if unavailable."""
         return self.actual_lookup_client.lookup_offered_at(lookup_id)
 
-    def preloaded_tokens(self, lookup_id: str):
+    def preloaded_tokens(self, lookup_id: str) -> int:
+        """Return the number of host-ready tokens from the wrapped client."""
         return self.actual_lookup_client.preloaded_tokens(lookup_id)
 
     def cancel_lookup(self, lookup_id: str) -> None:

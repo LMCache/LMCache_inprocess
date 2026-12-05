@@ -38,7 +38,7 @@
 | 28 | minor | get_event_future may have no remaining callers | 项目内生产代码已无调用，但上游已有公开接口且测试用于检查事件；保留以免破坏外部使用者，不能证明仓库外无调用 |
 | 29 | minor | Contains pins keys that are then unpinned when a GET is already reading | 检查到同 ID 正在读取时在 contains 前返回；若读取在检查后启动，则释放本次新取得的 pin。对应状态、竞态和 CPU/磁盘/P2P 所有权回归 140 项通过；真实多机未验证 |
 | 30 | minor | TierLoad.tiers uses positional tuples | 分层加载条目命名和类型计划 |
-| 31 | minor | Public APIs lack precise types and docstrings | `TierRead` 使用后端和缓存键类型；lookup phase、令牌数及 offer 时间接口已补充类型与文档。`allocatable_bytes` 的分配器参数使用共同的 `MemoryAllocatorInterface` 并说明参数、返回值和异常；其他接口仍需逐项检查 |
+| 31 | minor | Public APIs lack precise types and docstrings | `TierRead` 使用后端和缓存键类型；lookup phase、令牌数及 offer 时间接口已补充类型与文档。`allocatable_bytes` 的分配器参数使用共同的 `MemoryAllocatorInterface` 并说明参数、返回值和异常；统计和命中率限制包装器的同名接口亦补充类型与说明；其他接口仍需逐项检查 |
 | 32 | minor | Violates team rule v0016c1-002 | 当前代次仅读取分支需要时获取；排队任务和无活动请求不再提前计算 |
 | 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
 | 34 | minor | Violates team rule v0027c1-002 | README 已改为当前状态摘要，逐次历史可在 Git 记录中查看；`abort_tier_load` 文档已精简；其他接口仍需核对 |

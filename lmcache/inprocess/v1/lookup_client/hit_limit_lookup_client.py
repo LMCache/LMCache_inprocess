@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     # First Party
     from lmcache.inprocess.v1.config import LMCacheEngineConfig
+    from lmcache.inprocess.v1.tier_pipeline import LookupPhase
 
 logger = init_logger(__name__)
 
@@ -114,13 +115,16 @@ class HitLimitLookupClient(LegacyLookupWrapper, LookupClientInterface):
                 self._request_lengths.pop(lookup_id, None)
             return accepted
 
-    def lookup_phase(self, lookup_id: str):
+    def lookup_phase(self, lookup_id: str) -> "LookupPhase":
+        """Return the wrapped client's phase for this lookup."""
         return self.actual_lookup_client.lookup_phase(lookup_id)
 
-    def lookup_offered_at(self, lookup_id: str):
+    def lookup_offered_at(self, lookup_id: str) -> Optional[float]:
+        """Return the wrapped offer time, or None if unavailable."""
         return self.actual_lookup_client.lookup_offered_at(lookup_id)
 
     def preloaded_tokens(self, lookup_id: str) -> int:
+        """Return host-ready tokens subject to the configured hit limit."""
         value = self.actual_lookup_client.preloaded_tokens(lookup_id)
         with self._length_lock:
             length = self._request_lengths.get(lookup_id)
