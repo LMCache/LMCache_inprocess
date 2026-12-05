@@ -40,7 +40,7 @@
 | 30 | minor | TierLoad.tiers uses positional tuples | `TierLoad.tiers` 改为 `list[TierRead]`，条目用具名字段描述后端、键、分块数量和长度 |
 | 31 | minor | Public APIs lack precise types and docstrings | `TierRead` 使用后端和缓存键类型；lookup phase、令牌数及 offer 时间接口已补充类型与文档。`allocatable_bytes` 的分配器参数使用共同的 `MemoryAllocatorInterface` 并说明参数、返回值和异常；统计和命中率限制包装器的同名接口亦补充类型与说明；其他接口仍需逐项检查 |
 | 32 | minor | Violates team rule v0016c1-002 | 当前代次仅读取分支需要时获取；排队任务和无活动请求不再提前计算 |
-| 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
+| 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；但 `async_lookup_and_prefetch` 仍包含较长且嵌套的分层与旧路径，邮件关于复杂度的意见尚未解决；其他跨类私有接口仍需核对 |
 | 34 | minor | Violates team rule v0027c1-002 | README 已改为当前状态摘要，逐次历史可在 Git 记录中查看；`abort_tier_load` 文档已精简；其他接口仍需核对 |
 | 35 | nit | Comments justify code by outside modules and benchmarks | 邮件点名的三个外部配置/基准注释已移除，保存 token 说明改为本地语义；其他新增注释仍需检查 |
 | 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 已移动至 `tests/inprocess/v1/storage_backend/` 并更新测试辅助函数的导入 |
