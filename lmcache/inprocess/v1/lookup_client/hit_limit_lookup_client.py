@@ -44,7 +44,17 @@ class HitLimitLookupClient(LegacyLookupWrapper, LookupClientInterface):
         )
 
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
-        return self.actual_lookup_client.lookup_cache(lookup_id)
+        """Cap cached hits using the length recorded for this lookup.
+
+        Preserve the underlying result if the lookup was started outside this
+        wrapper and its original length is unavailable.
+        """
+        with self._length_lock:
+            result = self.actual_lookup_client.lookup_cache(lookup_id)
+            if result is None or result < 0:
+                return result
+            length = self._request_lengths.get(lookup_id)
+            return self._limit(result, length) if length is not None else result
 
     def lookup(
         self,
@@ -52,13 +62,21 @@ class HitLimitLookupClient(LegacyLookupWrapper, LookupClientInterface):
         lookup_id: str,
         request_configs: Optional[dict] = None,
     ) -> Optional[int]:
-        # get real hit tokens
-        result = self.actual_lookup_client.lookup(
-            token_ids,
-            lookup_id,
-            request_configs,
-        )
-        return self._limit(result, len(token_ids))
+        with self._length_lock:
+            inserted = lookup_id not in self._request_lengths
+            if inserted:
+                self._request_lengths[lookup_id] = len(token_ids)
+            try:
+                result = self.actual_lookup_client.lookup(
+                    token_ids,
+                    lookup_id,
+                    request_configs,
+                )
+                return self._limit(result, self._request_lengths[lookup_id])
+            except BaseException:
+                if inserted:
+                    self._request_lengths.pop(lookup_id, None)
+                raise
 
     def _limit(self, result: Optional[int], token_count: int) -> Optional[int]:
         if result is None:
@@ -122,6 +140,11 @@ class HitLimitLookupClient(LegacyLookupWrapper, LookupClientInterface):
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         self.actual_lookup_client.clear_lookup_status(lookup_id)
+        with self._length_lock:
+            self._request_lengths.pop(lookup_id, None)
+
+    def forget_legacy_miss(self, lookup_id: str) -> None:
+        super().forget_legacy_miss(lookup_id)
         with self._length_lock:
             self._request_lengths.pop(lookup_id, None)
 

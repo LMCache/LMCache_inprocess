@@ -4,6 +4,7 @@
 # Standard
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+import threading
 
 # Third Party
 import pytest
@@ -129,3 +130,153 @@ def test_failed_wrapped_close_preserves_state_for_retry():
     assert not hit._request_lengths
     stats.stop_statistics.assert_called_once()
     stats.recorder.close.assert_called_once()
+
+
+@pytest.mark.parametrize("statistics", [False, True])
+def test_legacy_async_hit_limit_applies_to_repeated_cached_results(statistics):
+    base = SimpleNamespace(
+        lookup=MagicMock(return_value=None),
+        lookup_cache=MagicMock(side_effect=[-1, None, 8, 8]),
+        clear_lookup_status=MagicMock(),
+    )
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    client = limited
+    if statistics:
+        stats = ChunkStatisticsLookupClient.__new__(ChunkStatisticsLookupClient)
+        stats.actual_lookup_client = limited
+        stats._record_lookup = MagicMock()
+        client = stats
+    assert client.lookup_cache("r") == -1
+    assert client.lookup(list(range(8)), "r") is None
+    assert client.lookup_cache("r") is None
+    assert client.lookup_cache("r") == 4
+    assert client.lookup_cache("r") == 4
+    assert limited._request_lengths == {"r": 8}
+    client.clear_lookup_status("r")
+    assert not limited._request_lengths
+    base.clear_lookup_status.assert_called_once_with("r")
+
+
+def test_legacy_hit_limit_retains_timeout_and_clears_on_finish():
+    base = SimpleNamespace(
+        lookup=MagicMock(return_value=0),
+        lookup_cache=MagicMock(return_value=0),
+        forget_legacy_miss=MagicMock(),
+    )
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    assert limited.lookup(list(range(8)), "r") == 0
+    assert limited.lookup_cache("r") == 0
+    limited.forget_legacy_miss("r")
+    assert not limited._request_lengths
+    base.forget_legacy_miss.assert_called_once_with("r")
+
+
+def test_legacy_hit_limit_removes_length_after_lookup_error():
+    base = SimpleNamespace(lookup=MagicMock(side_effect=RuntimeError("failed")))
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        limited.lookup(list(range(8)), "r")
+    assert not limited._request_lengths
+
+
+def test_legacy_hit_limit_still_applies_to_synchronous_result():
+    base = SimpleNamespace(lookup=MagicMock(return_value=8))
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    assert limited.lookup(list(range(8)), "r") == 4
+    limited.forget_legacy_miss("r")
+    assert not limited._request_lengths
+
+
+@pytest.mark.parametrize("statistics", [False, True])
+def test_legacy_hit_limit_caps_repeated_scheduler_results(monkeypatch, statistics):
+    # First Party
+    from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
+        LookupResponseMsg,
+    )
+    import lmcache.inprocess.integration.vllm.vllm_v1_adapter as adapter_module
+
+    monkeypatch.setattr(
+        adapter_module, "extract_mm_features", lambda _request: (None, None)
+    )
+    monkeypatch.setattr(adapter_module, "extract_request_configs", lambda _params: None)
+    base = make_client()
+    base.tier_admission = None
+    base.config = SimpleNamespace(lookup_timeout_ms=10000)
+    base.lookup_backoff_time = 0
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    client = limited
+    if statistics:
+        stats = ChunkStatisticsLookupClient.__new__(ChunkStatisticsLookupClient)
+        stats.actual_lookup_client = limited
+        stats._record_lookup = MagicMock()
+        client = stats
+    impl = adapter(client)
+    impl.config.min_retrieve_tokens = 0
+    impl._requests_priority = {}
+    impl._max_tokens_per_load = 0
+    impl.skip_last_n_tokens = 0
+    request = SimpleNamespace(
+        request_id="r",
+        num_tokens=8,
+        all_token_ids=list(range(8)),
+        sampling_params=None,
+        priority=0,
+    )
+    assert impl.get_num_new_matched_tokens(request, 0) is None
+    for rank in range(2):
+        base._collect_legacy_response(LookupResponseMsg("r", 8, worker_id=rank))
+    assert impl.get_num_new_matched_tokens(request, 0) == 4
+    assert impl.get_num_new_matched_tokens(request, 0) == 4
+    assert all(socket.send.call_count == 1 for socket in base.push_sockets)
+    assert impl.load_specs["r"].lmcache_cached_tokens == 4
+
+
+def test_legacy_hit_limit_preserves_cap_during_concurrent_clear():
+    entered, release = threading.Event(), threading.Event()
+
+    def cached(_lookup_id):
+        entered.set()
+        assert release.wait(5)
+        return 8
+
+    base = SimpleNamespace(lookup_cache=cached, clear_lookup_status=MagicMock())
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    limited._request_lengths["r"] = 8
+    results = []
+    reader = threading.Thread(target=lambda: results.append(limited.lookup_cache("r")))
+    clearer = threading.Thread(target=limited.clear_lookup_status, args=("r",))
+    reader.start()
+    try:
+        assert entered.wait(5)
+        clearer.start()
+        release.set()
+        reader.join(5)
+        clearer.join(5)
+    finally:
+        release.set()
+        reader.join(5)
+        if clearer.ident is not None:
+            clearer.join(5)
+    assert not reader.is_alive() and not clearer.is_alive()
+    assert results == [4]
+    assert not limited._request_lengths
+
+
+def test_hit_limit_preserves_cached_result_when_original_length_unknown():
+    base = SimpleNamespace(lookup_cache=MagicMock(return_value=8))
+    limited = HitLimitLookupClient(
+        base, SimpleNamespace(hit_miss_ratio=0.5, chunk_size=4)
+    )
+    assert limited.lookup_cache("external") == 8

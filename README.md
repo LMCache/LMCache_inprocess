@@ -189,7 +189,10 @@ Remaining: real GPU/vLLM, RDMA, cloud S3, cross-host P2P and mixed-version
 validation; upstream's public allocator API does not expose free spans; legacy
 lookup lacks generation protection and remote cleanup acknowledgements.
 Legacy cleanup is forwarded through statistics and hit-limit wrappers;
-request completion clears only its timeout result marker. Continuous release
+async cached hits initiated through the hit-limit wrapper retain the configured
+limit. If a query was initiated outside that wrapper, its original length is
+unavailable and the cached result is passed through. Request completion clears
+its timeout result marker. Continuous release
 failures and unanswered legacy requests can retain state.
 The wheel also includes an existing TensorRT compatibility shim not currently
 listed in the repository packaging guidance. PR #35 remains one large change
