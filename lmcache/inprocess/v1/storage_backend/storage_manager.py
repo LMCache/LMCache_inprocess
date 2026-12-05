@@ -1418,43 +1418,9 @@ class StorageManager:
                     self._consume_cancelled_epoch(lookup_id, epoch)
                     self._consume_tier_abort(lookup_id, epoch)
             else:
-
-                def release_unclaimed(
-                    done: asyncio.Future, tier_keys: list, retained: bool
-                ) -> None:
-                    try:
-                        try:
-                            objects = done.result()
-                        except (Exception, asyncio.CancelledError):
-                            return
-                        if objects is None:
-                            return
-                        entries = [
-                            PrefetchEntry(key, obj, cpu_pin_ownership.get(key, True))
-                            for key, obj in zip(tier_keys, objects, strict=False)
-                            if obj is not None
-                        ]
-                        self._release_prefetch_result([entries])
-                    finally:
-                        if retained:
-                            self.finish_prefetch_query()
-
-                for tier_keys, task in zip(
-                    loading_task_keys, loading_tasks, strict=True
-                ):
-                    retained = self.retain_prefetch_continuation() is True
-                    try:
-                        task.add_done_callback(
-                            functools.partial(
-                                release_unclaimed,
-                                tier_keys=tier_keys,
-                                retained=retained,
-                            )
-                        )
-                    except BaseException:
-                        if retained:
-                            self.finish_prefetch_query()
-                        raise
+                self._cleanup_started_prefetch(
+                    loading_tasks, loading_task_keys, cpu_pin_ownership
+                )
             if continuation and not completion_installed and all_done is not None:
                 all_done.add_done_callback(lambda _: self.finish_prefetch_query())
             raise
@@ -1471,6 +1437,49 @@ class StorageManager:
                         self._tier_epoch_inflight.pop(lookup_id, None)
                         self._tier_open.discard(lookup_id)
                     self._publish_tier_metrics_locked()
+
+    def _cleanup_started_prefetch(
+        self,
+        loading_tasks: list[asyncio.Future],
+        loading_task_keys: list[list[CacheEngineKey]],
+        cpu_pin_ownership: dict[CacheEngineKey, Any],
+    ) -> None:
+        """Release results from legacy GETs started before a later failure."""
+
+        def release_unclaimed(
+            done: asyncio.Future, tier_keys: list, retained: bool
+        ) -> None:
+            try:
+                try:
+                    objects = done.result()
+                except (Exception, asyncio.CancelledError):
+                    return
+                if objects is None:
+                    return
+                entries = [
+                    PrefetchEntry(key, obj, cpu_pin_ownership.get(key, True))
+                    for key, obj in zip(tier_keys, objects, strict=False)
+                    if obj is not None
+                ]
+                self._release_prefetch_result([entries])
+            finally:
+                if retained:
+                    self.finish_prefetch_query()
+
+        for tier_keys, task in zip(loading_task_keys, loading_tasks, strict=True):
+            retained = self.retain_prefetch_continuation() is True
+            try:
+                task.add_done_callback(
+                    functools.partial(
+                        release_unclaimed,
+                        tier_keys=tier_keys,
+                        retained=retained,
+                    )
+                )
+            except BaseException:
+                if retained:
+                    self.finish_prefetch_query()
+                raise
 
     def _enqueue_deferred_lookup(self, deferred: _DeferredLookup) -> None:
         """Transfer lookup pins to the queue or release them on cancellation."""
