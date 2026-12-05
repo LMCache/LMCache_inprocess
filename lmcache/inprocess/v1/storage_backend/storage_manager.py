@@ -2,6 +2,7 @@
 # Standard
 from collections import OrderedDict
 from concurrent.futures import Future
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -81,6 +82,24 @@ logger = init_logger(__name__)
 
 _DEFAULT_CANCELLED_EPOCH_LIMIT = 8192
 _DEFAULT_CANCELLED_EPOCH_TTL_SECONDS = 300
+
+
+@dataclass
+class _DeferredLookup:
+    """Metadata and pin ownership awaiting transfer to the worker queue."""
+
+    lookup_id: str
+    epoch: int
+    pin: bool
+    keys_per_chunk: int
+    cum_chunk_lengths_total: list[int]
+    tier_expected_chunks: list[int]
+    tiers: list[TierRead]
+    pin_leases: dict[Any, list[Any]]
+    retain_cpu_pin_leases: bool
+    split_lookup: Any
+    owned: bool
+    hit_chunks: int = 0
 
 
 class _DeferredPinRelease:
@@ -1160,7 +1179,19 @@ class StorageManager:
                 self._track_tier_lookup(lookup_id, epoch)
         deferred_tiers: list[TierRead] = []
         lookup_pin_leases: dict[Any, list[Any]] = {}
-        deferred_owned = split
+        deferred = _DeferredLookup(
+            lookup_id=lookup_id,
+            epoch=epoch,
+            pin=pin,
+            keys_per_chunk=keys_per_chunk,
+            cum_chunk_lengths_total=cum_chunk_lengths_total,
+            tier_expected_chunks=tier_expected_chunks,
+            tiers=deferred_tiers,
+            pin_leases=lookup_pin_leases,
+            retain_cpu_pin_leases=retain_cpu_pin_leases,
+            split_lookup=split_lookup,
+            owned=split,
+        )
         all_done = None
         continuation = False
         completion_installed = False
@@ -1311,94 +1342,8 @@ class StorageManager:
                 keys = keys[num_hit_keys:]
 
             if defer:
-                with self._tier_state_lock:
-                    if split_lookup is not None and split_lookup[0].lookup_cancelled(
-                        split_lookup[1]
-                    ):
-                        self._unpin_deferred(
-                            deferred_tiers, lookup_pin_leases, release_pins=pin
-                        )
-                        deferred_owned = False
-                        return
-                    if self._tier_epoch_inflight.get(lookup_id) != epoch:
-                        self._unpin_deferred(
-                            deferred_tiers, lookup_pin_leases, release_pins=pin
-                        )
-                        deferred_owned = False
-                        self._consume_cancelled_epoch(lookup_id, epoch)
-                        self._consume_tier_abort(lookup_id, epoch)
-                        return
-                    if self._consume_cancelled_epoch(lookup_id, epoch):
-                        self._unpin_deferred(
-                            deferred_tiers, lookup_pin_leases, release_pins=pin
-                        )
-                        deferred_owned = False
-                        return
-                    if self._abort_matches(lookup_id, epoch):
-                        self._unpin_deferred(
-                            deferred_tiers, lookup_pin_leases, release_pins=pin
-                        )
-                        deferred_owned = False
-                        self._consume_tier_abort(lookup_id, epoch)
-                        return
-                    hit_tokens = (
-                        cum_chunk_lengths_total[num_total_hit_chunks]
-                        if num_total_hit_chunks
-                        else 0
-                    )
-                    if hit_tokens <= 0:
-                        self._send_tier_ack(lookup_id, 0, "lookup", epoch)
-                        self.tier_queue.note_lookup(lookup_id, 0, None)
-                        return
-                    slot_budget = 0
-                    chunk_size = getattr(self.config, "chunk_size", None)
-                    for tier in deferred_tiers:
-                        # CPU hits already occupy their buffers; only reads
-                        # from other tiers need fresh staging allocations.
-                        if isinstance(tier.backend, LocalCPUBackend):
-                            continue
-                        if (
-                            tier.chunk_lengths is not None
-                            and isinstance(chunk_size, int)
-                            and not isinstance(chunk_size, bool)
-                            and chunk_size > 0
-                        ):
-                            slots = sum(
-                                (length + chunk_size - 1) // chunk_size
-                                for length in tier.chunk_lengths
-                            )
-                        else:
-                            slots = tier.num_chunks
-                        slot_budget += keys_per_chunk * slots
-                    load = TierLoad(
-                        num_chunks=num_total_hit_chunks,
-                        tiers=deferred_tiers,
-                        cum_chunk_lengths_total=cum_chunk_lengths_total,
-                        tier_expected_chunks=list(tier_expected_chunks),
-                        keys_per_chunk=keys_per_chunk,
-                        epoch=epoch,
-                        owns_lookup_pins=pin,
-                        lookup_pin_leases=lookup_pin_leases,
-                        retain_cpu_pin_leases=retain_cpu_pin_leases,
-                        shutdown_leases=split_lookup[0] if split_lookup else None,
-                        required_slots=slot_budget,
-                    )
-                    accepted, replaced = self.tier_queue.note_lookup(
-                        lookup_id, hit_tokens, load
-                    )
-                    if accepted:
-                        deferred_owned = False
-                    if replaced is not None:
-                        self._unpin_tier_load(replaced)
-                    if not accepted:
-                        self._unpin_deferred(
-                            deferred_tiers, lookup_pin_leases, release_pins=pin
-                        )
-                        deferred_owned = False
-                        self._send_tier_ack(lookup_id, 0, "lookup", epoch)
-                        return
-                    self._send_tier_ack(lookup_id, hit_tokens, "lookup", epoch)
-                self._schedule_tier_drain()
+                deferred.hit_chunks = num_total_hit_chunks
+                self._enqueue_deferred_lookup(deferred)
                 return
 
             # If no chunks were hit across all backends, respond immediately and return.
@@ -1465,7 +1410,7 @@ class StorageManager:
             completion_installed = True
         except BaseException:
             if split:
-                if deferred_owned:
+                if deferred.owned:
                     self._unpin_deferred(
                         deferred_tiers, lookup_pin_leases, release_pins=pin
                     )
@@ -1526,6 +1471,102 @@ class StorageManager:
                         self._tier_epoch_inflight.pop(lookup_id, None)
                         self._tier_open.discard(lookup_id)
                     self._publish_tier_metrics_locked()
+
+    def _enqueue_deferred_lookup(self, deferred: _DeferredLookup) -> None:
+        """Transfer lookup pins to the queue or release them on cancellation."""
+        with self._tier_state_lock:
+            if deferred.split_lookup is not None and deferred.split_lookup[
+                0
+            ].lookup_cancelled(deferred.split_lookup[1]):
+                self._unpin_deferred(
+                    deferred.tiers, deferred.pin_leases, release_pins=deferred.pin
+                )
+                deferred.owned = False
+                return
+            if self._tier_epoch_inflight.get(deferred.lookup_id) != deferred.epoch:
+                self._unpin_deferred(
+                    deferred.tiers, deferred.pin_leases, release_pins=deferred.pin
+                )
+                deferred.owned = False
+                self._consume_cancelled_epoch(deferred.lookup_id, deferred.epoch)
+                self._consume_tier_abort(deferred.lookup_id, deferred.epoch)
+                return
+            if self._consume_cancelled_epoch(deferred.lookup_id, deferred.epoch):
+                self._unpin_deferred(
+                    deferred.tiers, deferred.pin_leases, release_pins=deferred.pin
+                )
+                deferred.owned = False
+                return
+            if self._abort_matches(deferred.lookup_id, deferred.epoch):
+                self._unpin_deferred(
+                    deferred.tiers, deferred.pin_leases, release_pins=deferred.pin
+                )
+                deferred.owned = False
+                self._consume_tier_abort(deferred.lookup_id, deferred.epoch)
+                return
+            hit_tokens = (
+                deferred.cum_chunk_lengths_total[deferred.hit_chunks]
+                if deferred.hit_chunks
+                else 0
+            )
+            if hit_tokens <= 0:
+                self._send_tier_ack(deferred.lookup_id, 0, "lookup", deferred.epoch)
+                self.tier_queue.note_lookup(deferred.lookup_id, 0, None)
+                return
+            slot_budget = 0
+            chunk_size = getattr(self.config, "chunk_size", None)
+            for tier in deferred.tiers:
+                # CPU hits already occupy their buffers; only reads
+                # from other tiers need fresh staging allocations.
+                if isinstance(tier.backend, LocalCPUBackend):
+                    continue
+                if (
+                    tier.chunk_lengths is not None
+                    and isinstance(chunk_size, int)
+                    and not isinstance(chunk_size, bool)
+                    and chunk_size > 0
+                ):
+                    slots = sum(
+                        (length + chunk_size - 1) // chunk_size
+                        for length in tier.chunk_lengths
+                    )
+                else:
+                    slots = tier.num_chunks
+                slot_budget += deferred.keys_per_chunk * slots
+            load = TierLoad(
+                num_chunks=deferred.hit_chunks,
+                tiers=deferred.tiers,
+                cum_chunk_lengths_total=deferred.cum_chunk_lengths_total,
+                tier_expected_chunks=list(deferred.tier_expected_chunks),
+                keys_per_chunk=deferred.keys_per_chunk,
+                epoch=deferred.epoch,
+                owns_lookup_pins=deferred.pin,
+                lookup_pin_leases=deferred.pin_leases,
+                retain_cpu_pin_leases=deferred.retain_cpu_pin_leases,
+                shutdown_leases=deferred.split_lookup[0]
+                if deferred.split_lookup
+                else None,
+                required_slots=slot_budget,
+            )
+            accepted, replaced = self.tier_queue.note_lookup(
+                deferred.lookup_id, hit_tokens, load
+            )
+            if accepted:
+                deferred.owned = False
+            if replaced is not None:
+                self._unpin_tier_load(replaced)
+            if not accepted:
+                self._unpin_deferred(
+                    deferred.tiers, deferred.pin_leases, release_pins=deferred.pin
+                )
+                deferred.owned = False
+                self._send_tier_ack(deferred.lookup_id, 0, "lookup", deferred.epoch)
+                return
+            self._send_tier_ack(
+                deferred.lookup_id, hit_tokens, "lookup", deferred.epoch
+            )
+        self._schedule_tier_drain()
+        return
 
     def _split_metadata_lookup_enabled(self) -> bool:
         cfg = getattr(self, "config", None)
