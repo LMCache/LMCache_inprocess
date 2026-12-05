@@ -32,7 +32,7 @@
 | 22 | minor | _pool_free_stats returns components no caller uses | 旧的多值统计接口已移除；`_pool_allocatable_slots` 仅返回整块可分配数量，不可测时返回 None。空闲区间与碎片回归已覆盖 |
 | 23 | minor | StorageManager re-derives the aligned chunk size | StorageManager 委托 CPU 后端的 `aligned_preload_slot_bytes`；保存和预取按各自分配池对齐方式计算，对齐回归已覆盖 |
 | 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的缓存策略；逐层批量分配对 LFU 先查看候选，再提交实际淘汰；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
-| 25 | minor | _tier_hbm_free goes stale within a schedule pass | 已移除缓存的 `_tier_hbm_free`，每次准入查询从绑定的 block pool 获取空闲状态；公开 hook 回归覆盖状态变化，真实 vLLM/GPU 尚未验证 |
+| 25 | minor | _tier_hbm_free goes stale within a schedule pass | 已移除缓存的 `_tier_hbm_free`，每次准入查询从绑定的 block pool 获取空闲状态；[vLLM 0.33 调度器](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/sched/scheduler.py)调用 `bind_kv_cache_manager`，[连接器基类](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/distributed/kv_transfer/kv_connector/v1/base.py)再调用重写的 `bind_gpu_block_pool`。公开 hook 回归覆盖状态变化；真实 vLLM/GPU 尚未验证 |
 | 26 | minor | The submit_put failure branch has no test | 已覆盖提交失败、引用释放失败重试、容量与在途登记回滚；磁盘关闭在写线程结束后再次检查释放队列 |
 | 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度（含更名后的空闲容量方法）、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；相关调度、并发和存储回归 179 项通过。新增竞态和关闭测试中同类方法也已使用受测试生命周期管理的替换；其他测试仍有直接赋值，需要继续逐处检查 |
 | 28 | minor | get_event_future may have no remaining callers | 项目内生产代码已无调用，但上游已有公开接口且测试用于检查事件；保留以免破坏外部使用者，不能证明仓库外无调用 |
