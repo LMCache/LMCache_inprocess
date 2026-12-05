@@ -133,6 +133,7 @@ def test_skip_prefix_cache_in_legacy_mode():
 @pytest.mark.parametrize("status", [8, 0, None, -1])
 def test_legacy_skip_retires_only_completed_existing_lookup(status):
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = None
     client.lock = threading.Lock()
     client.reqs_status = {} if status == -1 else {"skip": status}
@@ -147,7 +148,9 @@ def test_legacy_skip_retires_only_completed_existing_lookup(status):
     assert impl.get_num_new_matched_tokens(req, 0) == 0
     assert impl.get_num_new_matched_tokens(req, 0) == 0
     if status in (8, 0):
-        client._send_cleanup_message.assert_called_once_with("skip")
+        client._send_cleanup_message.assert_called_once_with(
+            "skip", flags=0, ranks=(0,)
+        )
         assert "skip" not in client.reqs_status
     else:
         client._send_cleanup_message.assert_not_called()
@@ -157,6 +160,7 @@ def test_legacy_skip_retires_only_completed_existing_lookup(status):
 
 def test_legacy_skip_retries_failed_completed_cleanup():
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = None
     client.lock = threading.Lock()
     client.reqs_status = {"skip": 8}
@@ -182,6 +186,7 @@ def test_legacy_pending_skip_keeps_cleanup_until_scheduler_can_send(
     complete_before_finish,
 ):
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = None
     client.lock = threading.Lock()
     client.reqs_status = {"skip": None}
@@ -204,7 +209,9 @@ def test_legacy_pending_skip_keeps_cleanup_until_scheduler_can_send(
         client.reqs_status["skip"] = 8
     impl.request_finished(req, [])
     if complete_before_finish:
-        client._send_cleanup_message.assert_called_once_with("skip")
+        client._send_cleanup_message.assert_called_once_with(
+            "skip", flags=0, ranks=(0,)
+        )
         assert "skip" not in client.reqs_status
     else:
         client._send_cleanup_message.assert_not_called()
@@ -212,12 +219,15 @@ def test_legacy_pending_skip_keeps_cleanup_until_scheduler_can_send(
         assert "skip" in client.aborted_lookups
         client.reqs_status["skip"] = 8
         client.drain_completed_legacy_aborts()
-        client._send_cleanup_message.assert_called_once_with("skip")
+        client._send_cleanup_message.assert_called_once_with(
+            "skip", flags=0, ranks=(0,)
+        )
     assert client.lookup_cache("skip") == -1
 
 
 def test_legacy_cleanup_blocks_id_reuse_until_send_finishes():
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = None
     client.lock = threading.Lock()
     client.reqs_status = {"skip": 8}
@@ -225,7 +235,8 @@ def test_legacy_cleanup_blocks_id_reuse_until_send_finishes():
     client.aborted_lookups = {"skip"}
     client._legacy_retiring = set()
 
-    def send(_req_id):
+    def send(_req_id, *, flags, ranks):
+        assert flags == 0 and ranks == (0,)
         assert client.lookup_cache("skip") is None
         client.clear_lookup_status("skip")
         assert client.reqs_status["skip"] == 8
@@ -318,6 +329,7 @@ def test_immediate_ready_response_does_not_wait_an_extra_turn():
 
 def test_legacy_failed_cleanup_keeps_id_reserved_until_retry():
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.tier_admission = None
     client.lock = threading.Lock()
     client.reqs_status = {"skip": 8}
@@ -338,6 +350,7 @@ def test_legacy_failed_cleanup_keeps_id_reserved_until_retry():
 
 def test_split_send_timeout_is_stable_miss_without_affecting_other_request():
     client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
+    client.world_size = 1
     client.lock = threading.Lock()
     client.tier_admission = TierAdmission()
     client._tier_epoch = {}

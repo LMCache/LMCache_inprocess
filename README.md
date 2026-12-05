@@ -180,7 +180,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 
 Completed locally: split lookup, scheduler admission, prefetch ownership and
 retryable cleanup, repeated retrieval, cache-policy-aware eviction, and disk
-failure handling. LFU batch eviction keeps unselected or ineligible layer groups
+failure handling. Mail-identified allocator and scheduler helpers have type annotations.
+LFU batch eviction keeps unselected or ineligible layer groups
 in the policy index. Layerwise and blending prefetch account for per-layer buffer
 sizes; controlled tests cover local CPU and disk, Redis, loopback S3, P2P,
 and local ZeroMQ communication. The [review audit](docs/pr35-review-audit.md)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import math
@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import PlaceholderRange
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.request import Request
 
     # First Party
@@ -1721,7 +1722,8 @@ class LMCacheConnectorV1Impl:
         """Receive vLLM's block pool through the connector binding hook."""
         self._tier_block_pool = block_pool
 
-    def _waiting_lookup_window(self, scheduler) -> int:
+    def _waiting_lookup_window(self, scheduler: Optional["Scheduler"]) -> int:
+        """Return the scheduler's lookup window, defaulting to one."""
         for owner in (scheduler, getattr(self, "_vllm_config", None)):
             cfg = (
                 getattr(owner, "scheduler_config", None) if owner is not None else None
@@ -1735,7 +1737,10 @@ class LMCacheConnectorV1Impl:
                 continue
         return 1
 
-    def _prepare_lookup_tokens(self, request):
+    def _prepare_lookup_tokens(
+        self, request: "Request"
+    ) -> tuple[Union[Sequence[int], torch.Tensor], Optional[dict[str, Any]]]:
+        """Prepare request tokens and cache-key configuration for lookup."""
         token_ids = request.all_token_ids
         mm_hashes, mm_positions = extract_mm_features(request)
         if mm_hashes and mm_positions:

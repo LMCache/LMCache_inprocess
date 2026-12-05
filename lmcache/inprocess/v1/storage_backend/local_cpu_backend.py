@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections.abc import Iterable
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Union,
+)
 import math
 import threading
 import time
@@ -47,6 +57,12 @@ if TYPE_CHECKING:
     from lmcache.inprocess.v1.cache_controller.worker import LMCacheWorker
 
 logger = init_logger(__name__)
+
+
+class _FreeSpan(Protocol):
+    """The size of one free allocator span."""
+
+    size: int
 
 
 @dataclass(eq=False)
@@ -149,7 +165,9 @@ def aligned_slot_bytes(chunk_bytes: int, align_bytes: int) -> int:
     return ((int(chunk_bytes) + align - 1) // align) * align
 
 
-def aligned_free_slot_count(free_blocks, aligned_bytes: int) -> int:
+def aligned_free_slot_count(
+    free_blocks: Iterable[_FreeSpan], aligned_bytes: int
+) -> int:
     """How many aligned chunks fit in the free address list.
 
     Each contiguous free block contributes ``size // aligned_bytes``. A
@@ -166,10 +184,8 @@ def aligned_free_slot_count(free_blocks, aligned_bytes: int) -> int:
     return slots
 
 
-def _chunk_size_bytes(shapes, dtypes) -> int:
-    """Bytes of one KV chunk. Imported lazily so store pre-evict can load
-    without the vLLM KV-format registry, which asks for native symbols.
-    """
+def _chunk_size_bytes(shapes: list[torch.Size], dtypes: list[torch.dtype]) -> int:
+    """Return the size of one KV chunk in bytes."""
     return int(get_size_bytes(shapes, dtypes))
 
 
@@ -1226,7 +1242,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 select = peek
         return select(candidates, num_candidates=num_candidates)
 
-    def _read_free_blocks(self, allocator):
+    def _read_free_blocks(
+        self, allocator: MemoryAllocatorInterface
+    ) -> tuple[Optional[Iterable[_FreeSpan]], Optional[AbstractContextManager[object]]]:
         """Free address list, or None when this allocator does not expose one."""
         pin = getattr(allocator, "pin_allocator", allocator)
         address_manager = getattr(pin, "address_manager", None)
@@ -1235,7 +1253,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
             return None, None
         return free_blocks, getattr(address_manager, "_lock", None)
 
-    def _pool_allocatable_slots(self, allocator, aligned_bytes: int) -> Optional[int]:
+    def _pool_allocatable_slots(
+        self, allocator: MemoryAllocatorInterface, aligned_bytes: int
+    ) -> Optional[int]:
         """Return one-chunk slots across free spans, or None if unavailable."""
         free_blocks, lock = self._read_free_blocks(allocator)
         if free_blocks is None or lock is None:
