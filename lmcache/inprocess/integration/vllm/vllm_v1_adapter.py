@@ -564,6 +564,10 @@ class LMCacheConnectorV1Impl:
         self.layerwise_retrievers: list[
             Generator[Optional[torch.Tensor], None, None]
         ] = []
+        self._layerwise_load_context: dict[
+            Generator[Optional[torch.Tensor], None, None],
+            tuple[str, torch.Tensor, torch.Tensor],
+        ] = {}
         self._layerwise_save_storers: dict[
             str, Generator[Optional[torch.Tensor], None, None]
         ] = {}
@@ -846,6 +850,7 @@ class LMCacheConnectorV1Impl:
             return
 
         self.layerwise_retrievers = []
+        self._layerwise_load_context = {}
 
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None or not request.load_spec.can_load:
@@ -914,6 +919,11 @@ class LMCacheConnectorV1Impl:
                     next(layerwise_retriever)
                     next(layerwise_retriever)
                     self.layerwise_retrievers.append(layerwise_retriever)
+                    self._layerwise_load_context[layerwise_retriever] = (
+                        request.req_id,
+                        token_mask[:lmcache_cached_tokens],
+                        slot_mapping[:lmcache_cached_tokens],
+                    )
             else:
                 ret_token_mask = self.lmcache_engine.retrieve(
                     tokens[:lmcache_cached_tokens],
@@ -1058,6 +1068,14 @@ class LMCacheConnectorV1Impl:
                 assert ret_token_mask is not None
                 num_retrieved_tokens = ret_token_mask.sum().item()
                 logger.info("Retrieved %s tokens", num_retrieved_tokens)
+                context = self._layerwise_load_context.pop(layerwise_retriever, None)
+                if context is not None:
+                    request_id, expected_mask, slot_mapping = context
+                    self._invalid_block_ids.update(
+                        self.record_failed_blocks(
+                            request_id, expected_mask, ret_token_mask, slot_mapping
+                        )
+                    )
 
         if self.layerwise_retrievers:
             self.current_layer += 1

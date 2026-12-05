@@ -205,7 +205,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   owned by other requests; abandoned reads hand their results to cleanup.
   Consecutive direct and async-prefetched layerwise reads are tested with local
   CPU and disk, including cancellation and device synchronization failures. The vLLM
-  layerwise adapter forwards request identity and lookup epoch to the lease.
+  layerwise adapter forwards request identity and lookup epoch to the lease. It
+  reports blocks missing from the final layerwise retrieval mask.
   Lookup phase APIs document all six states and their return semantics. The
   tier pipeline groups its public classes before module functions.
   Finished requests clear their preemption state directly and idempotently;

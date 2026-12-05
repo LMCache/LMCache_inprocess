@@ -5897,3 +5897,89 @@ def test_vllm_layerwise_adapter_uses_request_prefetch_identity(
                 obj.unpin()
             while obj.get_ref_count():
                 obj.ref_count_down()
+
+
+def test_vllm_layerwise_reports_missing_blocks_per_request(cache_case, monkeypatch):
+    # First Party
+    from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
+        LMCacheConnectorMetadata,
+        LMCacheConnectorV1Impl,
+    )
+
+    engine = cache_case.engine
+    engine.num_layers = 2
+    engine.async_loading = True
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    monkeypatch.setattr(
+        cache_engine_module, "assert_layerwise_gpu_connector", lambda _: None
+    )
+    monkeypatch.setattr(engine, "_drain_after_host_return", MagicMock())
+    first, second = [key.split_layers(2) for key in cache_case.keys[:2]]
+    objects = [create_test_memory_obj() for _ in range(4)]
+    for obj in objects:
+        obj.pin()
+        obj.ref_count_up()
+    assert engine._repeat_retrieval_leases.publish(
+        "complete",
+        1,
+        [(key, obj, True) for key, obj in zip(second, objects[:2], strict=True)],
+    )
+    assert engine._repeat_retrieval_leases.publish(
+        "partial",
+        2,
+        [(key, obj, True) for key, obj in zip(first, objects[2:], strict=True)],
+    )
+
+    def request(name, cached, start, epoch):
+        return SimpleNamespace(
+            req_id=name,
+            token_ids=cache_case.tokens[:8],
+            request_configs={},
+            slot_mapping=torch.arange(start, start + 8),
+            load_spec=SimpleNamespace(
+                can_load=True,
+                vllm_cached_tokens=cached,
+                lmcache_cached_tokens=8,
+                lookup_epoch=epoch,
+            ),
+        )
+
+    requests = [request("complete", 4, 100, 1), request("partial", 0, 200, 2)]
+    metadata = LMCacheConnectorMetadata(requests=requests)
+    adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    adapter._parent = SimpleNamespace(_get_connector_metadata=lambda: metadata)
+    adapter._manager = SimpleNamespace(lmcache_engine=engine)
+    adapter._stats_monitor = MagicMock()
+    adapter.kv_caches = {"layer": torch.empty(1)}
+    adapter.device = "cpu"
+    adapter._lmcache_chunk_size = 4
+    adapter._block_size = 4
+    adapter._invalid_block_ids = set()
+    adapter.num_layers = 2
+    adapter.use_layerwise = True
+    adapter.enable_blending = False
+    adapter.async_loading = True
+
+    def consumer(*_args, **_kwargs):
+        for _ in range(2):
+            yield
+        yield
+        yield
+
+    cache_case.connector.batched_to_gpu.side_effect = consumer
+    try:
+        adapter.start_load_kv(SimpleNamespace(attn_metadata=object()))
+        adapter.wait_for_layer_load("first")
+        adapter.wait_for_layer_load("second")
+        assert adapter.get_block_ids_with_load_errors() == {51}
+        assert adapter.get_block_ids_with_load_errors() == set()
+        assert not adapter._layerwise_load_context
+        engine.lookup_unpin("complete", epoch=1)
+        engine.lookup_unpin("partial", epoch=2)
+        assert all(obj.get_ref_count() == 1 and not obj.is_pinned for obj in objects)
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
