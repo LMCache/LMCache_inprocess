@@ -2115,8 +2115,11 @@ class LMCacheEngine:
     def lookup_unpin(self, lookup_id: str, epoch: int = 0) -> None:
         self._reclaim_failed_transfers()
         leases = getattr(self, "_repeat_retrieval_leases", None)
-        if leases is not None and leases.retire(
-            lookup_id, int(epoch), remove=self._repeat_remove_callback()
+        if leases is not None and leases.retire_current(
+            getattr(self, "event_manager", None),
+            lookup_id,
+            int(epoch),
+            remove=self._repeat_remove_callback(),
         ):
             self._drain_after_host_return()
         if lookup_id in self.lookup_pins:

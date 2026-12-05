@@ -221,6 +221,20 @@ class EventManager:
                 self._abandoned.add(future)
             return True
 
+    def current_event_epoch(
+        self, event_type: EventType, event_id: str
+    ) -> Optional[int]:
+        """Return the active event's epoch, or None when no event exists."""
+        with self.lock:
+            statuses = self.events[event_type]
+            for status in (EventStatus.DONE, EventStatus.ONGOING):
+                future = statuses[status].get(event_id)
+                if future is not None:
+                    return int(getattr(future, LOADING_EPOCH_ATTR, 0) or 0)
+            if (event_type, event_id) in self._pending_lookups:
+                return 0
+            return None
+
     def abandon_or_take_done(
         self, event_type: EventType, event_id: str, epoch: Optional[int] = None
     ) -> Optional[asyncio.Future]:

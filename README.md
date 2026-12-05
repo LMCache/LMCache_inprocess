@@ -207,7 +207,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
   CPU and disk, including cancellation and device synchronization failures. The vLLM
   layerwise adapter forwards request identity and lookup epoch to the lease. It
   reports blocks missing from the final layerwise retrieval mask.
-  Lookup phase APIs document all six states and their return semantics. The
+  Zero-epoch cleanup selects the current request generation across events and
+  repeat-read leases. Lookup phase APIs document all six states and their return semantics. The
   tier pipeline groups its public classes before module functions.
   Finished requests clear their preemption state directly and idempotently;
   the focused regression passed 68 tests and installed-wheel smoke passed 6.

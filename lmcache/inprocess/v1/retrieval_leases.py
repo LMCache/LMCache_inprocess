@@ -210,44 +210,72 @@ class RetrievalLeases:
                             self._entries[key] = tuple(entries)
             return self.borrow(req_id, epoch)
 
+    def _current_epoch_locked(self, req_id: str, epoch: int, event_manager) -> int:
+        if epoch:
+            return int(epoch)
+        candidates = [
+            candidate_epoch
+            for states in (self._pending, self._entries, self._retiring)
+            for candidate_id, candidate_epoch in states
+            if candidate_id == req_id
+        ]
+        event_epoch = (
+            event_manager.current_event_epoch(EventType.LOADING, req_id)
+            if event_manager is not None
+            else None
+        )
+        if event_epoch is not None:
+            candidates.append(event_epoch)
+        return max(candidates, default=0)
+
+    def retire_current(
+        self, event_manager, req_id: str, epoch: int, remove=None
+    ) -> bool:
+        """Retire a specified generation, or the current one when epoch is zero."""
+        with self._lock:
+            current = self._current_epoch_locked(req_id, epoch, event_manager)
+            return self.retire(req_id, current, remove=remove)
+
     def retire_or_abandon(self, event_manager, req_id: str, epoch: int, remove=None):
         """Retire owned results or return a done event for caller cleanup."""
         with self._lock:
-            key = (req_id, epoch)
+            current = self._current_epoch_locked(req_id, epoch, event_manager)
+            key = (req_id, current)
             pending = self._pending.get(key)
             if pending is not None:
                 pending[0] = True
             if key in self._entries or key in self._retiring:
-                self.retire(req_id, epoch, remove=remove)
+                self.retire(req_id, current, remove=remove)
                 return None
             return event_manager.abandon_or_take_done(
-                EventType.LOADING, req_id, epoch=epoch or None
+                EventType.LOADING, req_id, epoch=current or None
             )
 
     def retire_or_adopt_event(
         self, event_manager, req_id: str, epoch: int, remove=None
     ):
         """Retain unclaimed event ownership until all releases succeed."""
-        key = (req_id, epoch)
         with self._lock:
+            current = self._current_epoch_locked(req_id, epoch, event_manager)
+            key = (req_id, current)
             pending = self._pending.get(key)
             if pending is not None:
                 pending[0] = True
             if key in self._entries or key in self._retiring:
-                self.retire(req_id, epoch, remove=remove)
+                self.retire(req_id, current, remove=remove)
                 return True
             future = event_manager.abandon_or_take_done(
-                EventType.LOADING, req_id, epoch=epoch or None
+                EventType.LOADING, req_id, epoch=current or None
             )
             if future is None:
-                return False
+                return pending is not None
             tiers = future.result()
             self._retiring[key] = [
                 [entry[1], prefetch_entry_owner(future, entry), True, entry[0], False]
                 for tier in tiers
                 for entry in tier
             ]
-            self.retire(req_id, epoch)
+            self.retire(req_id, current)
             return True
 
     def retire(self, req_id: str, epoch: int, remove=None) -> bool:

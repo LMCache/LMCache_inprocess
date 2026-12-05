@@ -370,3 +370,154 @@ def test_cancel_before_registration_releases_real_prefetch_object():
             obj.unpin()
         while obj.get_ref_count():
             obj.ref_count_down()
+
+
+@pytest.mark.parametrize("method", ["cleanup", "unpin"])
+def test_zero_epoch_retires_latest_borrowed_lease_only(method):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.lookup_pins = {}
+    engine._drain_after_host_return = MagicMock()
+    objects = [create_test_memory_obj(), create_test_memory_obj()]
+    for epoch, obj in enumerate(objects, 1):
+        obj.pin()
+        obj.ref_count_up()
+        assert engine._repeat_retrieval_leases.publish("r", epoch, [("k", obj, True)])
+    borrowed = engine._repeat_retrieval_leases.borrow("r", 2)
+    assert borrowed is not None
+    try:
+        if method == "cleanup":
+            assert engine.cleanup_memory_objs("r", epoch=0)
+        else:
+            engine.lookup_unpin("r", epoch=0)
+        assert objects[0].is_pinned and objects[0].get_ref_count() == 2
+        assert not objects[1].is_pinned and objects[1].get_ref_count() == 2
+        borrowed[0][1].ref_count_down()
+        assert objects[1].get_ref_count() == 1
+        engine.lookup_unpin("r", epoch=1)
+        assert not objects[0].is_pinned and objects[0].get_ref_count() == 1
+    finally:
+        for obj in objects:
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_zero_epoch_prefers_newer_event_over_old_lease():
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.lookup_pins = {}
+    engine._drain_after_host_return = MagicMock()
+    old, new = create_test_memory_obj(), create_test_memory_obj()
+    loop = asyncio.new_event_loop()
+    try:
+        for obj in (old, new):
+            obj.pin()
+            obj.ref_count_up()
+        assert engine._repeat_retrieval_leases.publish("r", 1, [("old", old, True)])
+        future = loop.create_future()
+        future.set_result([[("new", new)]])
+        setattr(future, LOADING_EPOCH_ATTR, 2)
+        assert engine.event_manager.add_event(EventType.LOADING, "r", future)[0]
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "r", EventStatus.DONE
+        )
+        assert engine.cleanup_memory_objs("r", epoch=0)
+        assert old.is_pinned and old.get_ref_count() == 2
+        assert not new.is_pinned and new.get_ref_count() == 1
+        engine.lookup_unpin("r", epoch=1)
+        assert not old.is_pinned and old.get_ref_count() == 1
+    finally:
+        loop.close()
+        for obj in (old, new):
+            while obj.is_pinned:
+                obj.unpin()
+            while obj.get_ref_count():
+                obj.ref_count_down()
+
+
+def test_zero_epoch_pending_new_generation_preserves_old_event():
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.lookup_pins = {}
+    engine._drain_after_host_return = MagicMock()
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result([[("old", obj)]])
+        setattr(future, LOADING_EPOCH_ATTR, 1)
+        assert engine.event_manager.add_event(EventType.LOADING, "r", future)[0]
+        engine.event_manager.update_event_status(
+            EventType.LOADING, "r", EventStatus.DONE
+        )
+        token = engine._repeat_retrieval_leases.begin_lookup("r", 2)
+        assert token is not None
+        assert engine.cleanup_memory_objs("r", epoch=0)
+        assert engine._repeat_retrieval_leases.lookup_cancelled(token)
+        assert (
+            engine.event_manager.get_event_status(EventType.LOADING, "r")
+            == EventStatus.DONE
+        )
+        assert obj.is_pinned and obj.get_ref_count() == 2
+        engine._repeat_retrieval_leases.finish_lookup("r", 2, token)
+        assert engine.cleanup_memory_objs("r", epoch=1)
+        assert not obj.is_pinned and obj.get_ref_count() == 1
+    finally:
+        loop.close()
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
+
+
+def test_zero_epoch_retries_failed_lease_release(monkeypatch):
+    # First Party
+    from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+
+    engine = LMCacheEngine.__new__(LMCacheEngine)
+    engine.event_manager = EventManager()
+    engine._repeat_retrieval_leases = RetrievalLeases()
+    engine.lookup_pins = {}
+    engine._drain_after_host_return = MagicMock()
+    obj = create_test_memory_obj()
+    obj.pin()
+    obj.ref_count_up()
+    original = obj.ref_count_down
+    attempts = 0
+
+    def release():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("release failure")
+        return original()
+
+    monkeypatch.setattr(obj, "ref_count_down", release)
+    assert engine._repeat_retrieval_leases.publish("r", 5, [("k", obj, True)])
+    try:
+        assert not engine.cleanup_memory_objs("r", epoch=0)
+        assert obj.get_ref_count() == 2 and not obj.is_pinned
+        assert engine.cleanup_memory_objs("r", epoch=0)
+        assert obj.get_ref_count() == 1 and attempts == 2
+    finally:
+        monkeypatch.setattr(obj, "ref_count_down", original)
+        while obj.is_pinned:
+            obj.unpin()
+        while obj.get_ref_count():
+            obj.ref_count_down()
