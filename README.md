@@ -178,85 +178,17 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 
 ## PR 35 implementation status
 
-- Completed: split lookup and prefetch ownership handling, bounded cancellation
-  tracking, cleanup acknowledgements and retry of failed resource releases.
-  A batch skipped for missing attention metadata releases all its prefetches. A
-  concurrent cancellation at DONE publication releases each owned result once.
-  Split lookup responses are counted once per configured worker; the scheduler
-  and workers must use compatible versions that include worker identity. Legacy
-  responses with worker identity are also deduplicated.
-  Legacy aborts with no registered lookup expire after 300 seconds when
-  polled and are capped at 8192 entries; active lookups remain tracked until
-  cleanup.
-  CPU-backed regression tests and local ZeroMQ IPC tests cover these paths;
-  the latest release-retry regression passed 341 tests. Full pre-commit,
-  compilation and package checks passed locally. The installed wheel passed
-  the CI-pinned Python 3.12 smoke and focused CPU tests locally. Cancellation
-  reads its current epoch only when needed and documents its return value. CPU pre-eviction tests
-  follow the corresponding source directory. Controlled P2P tests now cover
-  the engine-to-storage-manager repeat-read path. Failed CPU lookup pin rollbacks
-  are retained for retry without affecting independently held pins; disk lookup
-  pin rollbacks and failed disk prefetch buffer releases use the same retry
-  mechanism, including preparation failures and cancelled reads. Disk-tail
-  cleanup tests verify failed pin releases are retried without affecting others. Failed disk
-  write reference releases are retried after capacity and task rollback.
-  Missing disk metadata and write tensors use explicit runtime validation,
-  including when Python optimization disables assertions.
-  When a later tier fails to start, failed CPU result reference releases are
-  retained for retry without releasing another request's pin; the
-  shared CPU allocator closes after dependent backends. Empty layerwise
-  lookups return an empty mask without starting a device transfer. Layerwise
-  reads retain references through device synchronization and preserve pins
-  owned by other requests; abandoned reads hand their results to cleanup.
-  Consecutive direct and async-prefetched layerwise reads are tested with local
-  CPU and disk, including cancellation and device synchronization failures. The vLLM
-  layerwise adapter forwards request identity and lookup epoch to the lease. It
-  reports blocks missing from the final layerwise retrieval mask.
-  Zero-epoch cleanup selects the current request generation across events and
-  repeat-read leases and does not take a newer stamped event arriving during
-  cleanup; worker cancellation uses that same selected generation. Lookup phase
-  APIs document all six states and their return semantics. The
-  tier pipeline groups its public classes before module functions. Admission
-  keeps only request state used for scheduling.
-  Finished requests clear their preemption state directly and idempotently;
-  the focused regression passed 68 tests and installed-wheel smoke passed 6.
-  S3 batch cancellation waits for started downloads before releasing buffers;
-  failed releases remain queued for retry, including size mismatches and
-  failed or cancelled downloads. Remote prefetch
-  cleanup preserves pins owned by other holders. Redis prefetch returns a
-  contiguous prefix and retries release of discarded buffers. A backend
-  that fails to close remains registered for retry instead of being replaced.
-- Tier scheduler capacity and drain tests restore patched methods after each test.
-  Related scheduling, concurrency and storage regressions passed 179 tests.
-- The allocatable-capacity API documents its allocator type and unknown-capacity
-  behavior; 76 CPU allocator and tier scheduler regression tests passed.
-- Blending forwards request identity, configuration and epoch; local CPU
-  segmented CPU and disk prefetch can be read repeatedly through the blending
-  generator, including a missing-layer case. Missing segment blocks are reported
-  to vLLM; 357 related tests passed and 4 skipped with model/device substitutes.
-  Real GPU/vLLM behavior remains unverified.
-- Async segmented lookups preserve separator positions and send actual segment
-  lengths separately for P2P buffer allocation. Old requests lacking lengths
-  cannot use P2P blending; mixed-version workers need separate verification.
-  Controlled P2P tests cover engine-to-backend segment prefetch, repeated reads,
-  partial hits and cleanup; real network and GPU remain unverified. Related
-  regressions passed 428 tests with 2 skipped.
-- Legacy lookup retains the failing worker after an ambiguous send error, so
-  its response can be cleaned up; an unanswered send remains tracked. The
-  existing worker-failure regressions are retained. Cleanup retries skip workers
-  whose sends already succeeded; ambiguous failures can still be delivered twice.
-  Client close retains connections while registered legacy cleanup is pending,
-  and can be retried once responses and local sends complete.
-- Split-prefetch capacity counts layer objects and rounds long segments up,
-  while excluding CPU objects already resident. Fragmented free slots do not
-  guarantee a contiguous allocation; ordinary failure handling still applies.
-- Remaining: the wheel includes the existing TensorRT compatibility shim, which
-  smoke tests require but the repository guidance does not currently list;
-  resolve that packaging-guidance mismatch. Real GPU/vLLM, S3, RDMA and multi-host validation; repeat
-  retrieval for unsupported configurations listed above; and further verification of
-  shutdown races, process failures and ambiguous release side effects. Legacy
-  lookup has no generation protection for late replies after ID reuse. An
-  earlier local IPC worker exited abnormally once and its cause is unknown.
-  PR #35 remains open and is being reviewed as one change.
+Completed locally: split lookup, scheduler admission, prefetch ownership and
+retryable cleanup, repeated retrieval, cache-policy-aware eviction, and disk
+failure handling. Layerwise and blending prefetch account for per-layer buffer
+sizes; controlled tests cover local CPU and disk, Redis, loopback S3, P2P,
+and local ZeroMQ communication. The [review audit](docs/pr35-review-audit.md)
+records individual findings, validation and configuration limits.
 
-The [review audit](docs/pr35-review-audit.md) tracks individual review points.
+Remaining: real GPU/vLLM, RDMA, cloud S3, cross-host P2P and mixed-version
+validation; upstream's public allocator API does not expose free spans; legacy
+lookup lacks generation protection and remote cleanup acknowledgements.
+Continuous release failures and unanswered legacy requests can retain state.
+The wheel also includes an existing TensorRT compatibility shim not currently
+listed in the repository packaging guidance. PR #35 remains one large change
+and awaits maintainer review.
