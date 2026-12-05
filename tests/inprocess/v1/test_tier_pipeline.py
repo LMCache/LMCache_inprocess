@@ -334,6 +334,7 @@ def _manager(split: bool, backend: _Backend):
     storage_manager = _storage_manager_cls()
     manager = storage_manager.__new__(storage_manager)
     manager._tier_state_lock = threading.RLock()
+    manager._tier_release_lock = threading.Lock()
     manager.config = SimpleNamespace(
         split_metadata_lookup=split,
         enable_async_loading=True,

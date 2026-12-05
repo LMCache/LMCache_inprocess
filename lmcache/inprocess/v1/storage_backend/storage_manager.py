@@ -1594,13 +1594,6 @@ class StorageManager:
             return None
         return int(aligned)
 
-    def _tier_bytes_lock(self) -> threading.Lock:
-        lock = getattr(self, "_tier_release_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._tier_release_lock = lock
-        return lock
-
     def notify_host_memory_returned(self) -> None:
         """Schedule waiting prefetches when returned host memory permits.
 
@@ -1614,7 +1607,7 @@ class StorageManager:
         """
         if not self._split_metadata_lookup_enabled():
             return
-        with self._tier_bytes_lock():
+        with self._tier_release_lock:
             hold = int(getattr(self, "_tier_release_hold", 0))
         if hold <= 0:
             return
@@ -1715,7 +1708,7 @@ class StorageManager:
                     self._launch_tier_get(lookup_id, load)
                     started = True
             if started:
-                with self._tier_bytes_lock():
+                with self._tier_release_lock:
                     self._tier_release_hold = 0
                 if not self._tier_drain_again:
                     return
@@ -1735,7 +1728,7 @@ class StorageManager:
                 retried_for_net_free = True
                 self._tier_drain_again = False
                 continue
-            with self._tier_bytes_lock():
+            with self._tier_release_lock:
                 self._tier_release_hold = hold
             self._tier_drain_again = False
             return

@@ -180,7 +180,8 @@ release artifacts, and publishes to PyPI through Trusted Publishing when the
 
 Completed locally: split lookup, scheduler admission, prefetch ownership and
 retryable cleanup, repeated retrieval, cache-policy-aware eviction, and disk
-failure handling. Mail-identified allocator and scheduler helpers have type annotations.
+failure handling. Mail-identified allocator and scheduler helpers have type annotations;
+worker memory-release notifications use the lock initialized at startup.
 LFU batch eviction keeps unselected or ineligible layer groups
 in the policy index. Layerwise and blending prefetch account for per-layer buffer
 sizes; controlled tests cover local CPU and disk, Redis, loopback S3, P2P,

@@ -39,6 +39,7 @@ def test_cancel_waits_for_read_event_registration():
             split_metadata_lookup=True, enable_async_loading=True
         )
         manager._tier_state_lock = threading.RLock()
+        manager._tier_release_lock = threading.Lock()
         manager._tier_abort = {}
         manager._tier_cancelled = {}
         manager._tier_open = set()
