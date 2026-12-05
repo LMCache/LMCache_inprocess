@@ -29,15 +29,15 @@
 | 19 | minor | Other in-flight containers need the same safeguard | `LocalDiskWorker.prefetch_tasks` 是基线已有字段，项目内仅初始化、没有读写调用；旧协议未知/完成后的迟到响应已过滤并跟踪部分发送；非超时发送错误将出错工作端视为可能收到请求并保留清理责任；清理分工作端记录本地发送进度，失败重试跳过已成功的工作端；异常发送结果不明仍可能重复；客户端关闭会先尝试完成已就绪的旧协议清理，未完成时保留连接并报错供重试。同 ID 重用缺少代次保护，失败释放队列在持续故障下可能积压，外部使用该字段不能排除 |
 | 20 | minor | Exceptions are swallowed without a warning log | 邮件明确列出的 chunk/对齐、HBM 空闲数、drain 调度、store slot 和 abort 回退均有 warning；`test_pr35_fallback_logging.py` 注入异常核对日志。部分启动失败时 CPU 预取引用释放失败也进入重试队列；不能据此声称全部代码中的异常都已逐处核查 |
 | 21 | minor | Unused parameters, methods and fields are kept | 无用预算、前缀助手及 TierAdmission 只写入的 `_order` 已移除；磁盘 `write_back` 属上游已有公开签名而保留，取消跟踪仍有实际调用；内存释放通知改用构造时初始化的锁，已移除重复的惰性创建。其他项继续核对 |
-| 22 | minor | _pool_free_stats returns components no caller uses | 审查命名与无用池统计计划 |
-| 23 | minor | StorageManager re-derives the aligned chunk size | 统一保存与预取 chunk 对齐计划 |
+| 22 | minor | _pool_free_stats returns components no caller uses | 旧的多值统计接口已移除；`_pool_allocatable_slots` 仅返回整块可分配数量，不可测时返回 None。空闲区间与碎片回归已覆盖 |
+| 23 | minor | StorageManager re-derives the aligned chunk size | StorageManager 委托 CPU 后端的 `aligned_preload_slot_bytes`；保存和预取按各自分配池对齐方式计算，对齐回归已覆盖 |
 | 24 | minor | _evict_keys ignores the cache policy; the unpin helpers are duplicates | `_evict_keys` 先筛选目标池再调用配置的缓存策略；逐层批量分配对 LFU 先查看候选，再提交实际淘汰；`_unpin_tier_load` 将释放委托给 `_unpin_deferred`，不再复制释放实现。保留包装以承接 `TierLoad` 的所有权字段；CPU 预驱逐和缓存策略测试 42 项通过 |
-| 25 | minor | _tier_hbm_free goes stale within a schedule pass | 调度期间 HBM 空闲状态刷新计划；另见 vllm-hook 计划 |
+| 25 | minor | _tier_hbm_free goes stale within a schedule pass | 已移除缓存的 `_tier_hbm_free`，每次准入查询从绑定的 block pool 获取空闲状态；公开 hook 回归覆盖状态变化，真实 vLLM/GPU 尚未验证 |
 | 26 | minor | The submit_put failure branch has no test | 已覆盖提交失败、引用释放失败重试、容量与在途登记回滚；磁盘关闭在写线程结束后再次检查释放队列 |
 | 27 | minor | Tests replace methods by attribute assignment | 邮件点名的分层调度（含更名后的空闲容量方法）、磁盘写入及释放测试改用受测试生命周期管理的 `patch.object`；相关调度、并发和存储回归 179 项通过。新增竞态和关闭测试中同类方法也已使用受测试生命周期管理的替换；其他测试仍有直接赋值，需要继续逐处检查 |
 | 28 | minor | get_event_future may have no remaining callers | 项目内生产代码已无调用，但上游已有公开接口且测试用于检查事件；保留以免破坏外部使用者，不能证明仓库外无调用 |
 | 29 | minor | Contains pins keys that are then unpinned when a GET is already reading | 检查到同 ID 正在读取时在 contains 前返回；若读取在检查后启动，则释放本次新取得的 pin。对应状态、竞态和 CPU/磁盘/P2P 所有权回归 140 项通过；真实多机未验证 |
-| 30 | minor | TierLoad.tiers uses positional tuples | 分层加载条目命名和类型计划 |
+| 30 | minor | TierLoad.tiers uses positional tuples | `TierLoad.tiers` 改为 `list[TierRead]`，条目用具名字段描述后端、键、分块数量和长度 |
 | 31 | minor | Public APIs lack precise types and docstrings | `TierRead` 使用后端和缓存键类型；lookup phase、令牌数及 offer 时间接口已补充类型与文档。`allocatable_bytes` 的分配器参数使用共同的 `MemoryAllocatorInterface` 并说明参数、返回值和异常；统计和命中率限制包装器的同名接口亦补充类型与说明；其他接口仍需逐项检查 |
 | 32 | minor | Violates team rule v0016c1-002 | 当前代次仅读取分支需要时获取；排队任务和无活动请求不再提前计算 |
 | 33 | minor | Violates team rule v0019c1-010 | 已以公开的 `notify_host_memory_returned` 接口替代引擎对该私有方法的访问；其他跨类私有接口仍需核对 |
@@ -46,10 +46,10 @@
 | 36 | nit | test_local_cpu_pre_evict.py is not under the mirrored source path | 已移动至 `tests/inprocess/v1/storage_backend/` 并更新测试辅助函数的导入 |
 | 37 | nit | String parameters with fixed values do not list them | 查询阶段使用包含六种值的 `LookupPhase` 并补充准入与取消说明；分配用途与响应 kind 已有类型和校验，其他接口仍需逐项检查 |
 | 38 | nit | tier_pipeline.py does not follow the module layout | 常量和类型之后先定义公开类，再定义公开模块函数 |
-| 39 | nit | _host_free_bytes does not return host free bytes | 审查命名与无用池统计计划 |
+| 39 | nit | _host_free_bytes does not return host free bytes | 原 `_host_free_bytes` 已移除，当前 `_preload_allocatable_bytes` 名称与分配池可用容量的用途一致 |
 | 40 | nit | Trivial single-use helpers | 已移除邮件点名的调度桥接助手与单次调用的 `forget_preempt`；请求结束测试覆盖幂等清理与保留其他请求 |
 | 41 | minor | Reaches into private members of other classes and packages | 引擎已改用 `notify_host_memory_returned`；CPU 后端仍读取上游地址管理器的私有 `_explicit_list` 和 `_lock`。固定版 `d1823b1` 与 dev `9a0f077` 的公开 `get_free_size` 只给总字节数，不能区分碎片，不能准确替代可分配块数。缺少私有字段时回退普通分配；碎片、配置和回退回归 83 项通过。仍需上游公开空闲区间接口或其他可靠方案，其他私有访问也需核实 |
-| 42 | minor | Duplicated alignment helpers and imports inside functions | 统一保存与预取 chunk 对齐计划；其他导入仍需逐项核实 |
+| 42 | minor | Duplicated alignment helpers and imports inside functions | 邮件点名的对齐计算由 CPU 后端统一提供，`_chunk_size_bytes` 使用模块级导入；其他导入仍需逐项核实 |
 | 43 | minor | Stringly-typed protocol and weak typing on new APIs | 用途、响应 kind 和查询阶段已有明确类型；邮件点名的 serializer 和缺失磁盘 key 使用显式处理，磁盘预取缺失 shape/dtype 与写入缺失 tensor 也改为运行时校验，优化模式回归通过。其他接口仍需逐项核实 |
 | 44 | nit | Benchmark changelog prepended to package README | README 已删除逐次工作流水，保留简短完成与未完成状态；历史可在 Git 记录中查看 |
 
