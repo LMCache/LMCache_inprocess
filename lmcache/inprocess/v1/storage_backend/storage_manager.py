@@ -1376,37 +1376,18 @@ class StorageManager:
                 legacy_reservation=legacy_reservation,
             )
 
-            def complete_prefetch(future):
-                def complete(current):
-                    self.prefetch_all_done_callback(
-                        current,
-                        lookup_id,
-                        cum_chunk_lengths_total,
-                        tier_expected_chunks,
-                        keys_per_chunk=keys_per_chunk,
-                        epoch=epoch,
-                    )
-
-                try:
-                    if repeat_lookup is None:
-                        complete(future)
-                    else:
-                        leases, token = repeat_lookup
-                        # Preserve the tier-state -> lease -> event lock order.
-                        with self._tier_state_lock:
-                            leases.complete_lookup_event(
-                                self.event_manager,
-                                lookup_id,
-                                epoch,
-                                token,
-                                future,
-                                complete,
-                            )
-                finally:
-                    if continuation:
-                        self.finish_prefetch_query()
-
-            all_done.add_done_callback(complete_prefetch)
+            all_done.add_done_callback(
+                functools.partial(
+                    self._complete_legacy_prefetch,
+                    lookup_id=lookup_id,
+                    cum_chunk_lengths_total=cum_chunk_lengths_total,
+                    tier_expected_chunks=tier_expected_chunks,
+                    keys_per_chunk=keys_per_chunk,
+                    epoch=epoch,
+                    repeat_lookup=repeat_lookup,
+                    continuation=continuation,
+                )
+            )
             completion_installed = True
         except BaseException:
             if split:
@@ -1437,6 +1418,44 @@ class StorageManager:
                         self._tier_epoch_inflight.pop(lookup_id, None)
                         self._tier_open.discard(lookup_id)
                     self._publish_tier_metrics_locked()
+
+    def _complete_legacy_prefetch(
+        self,
+        future: asyncio.Future,
+        *,
+        lookup_id: str,
+        cum_chunk_lengths_total: list[int],
+        tier_expected_chunks: list[int],
+        keys_per_chunk: int,
+        epoch: int,
+        repeat_lookup: Any,
+        continuation: bool,
+    ) -> None:
+        """Publish a legacy GET result and release its background activity."""
+
+        def complete(current: asyncio.Future) -> None:
+            self.prefetch_all_done_callback(
+                current,
+                lookup_id,
+                cum_chunk_lengths_total,
+                tier_expected_chunks,
+                keys_per_chunk=keys_per_chunk,
+                epoch=epoch,
+            )
+
+        try:
+            if repeat_lookup is None:
+                complete(future)
+            else:
+                leases, token = repeat_lookup
+                # Preserve the tier-state -> lease -> event lock order.
+                with self._tier_state_lock:
+                    leases.complete_lookup_event(
+                        self.event_manager, lookup_id, epoch, token, future, complete
+                    )
+        finally:
+            if continuation:
+                self.finish_prefetch_query()
 
     def _cleanup_started_prefetch(
         self,

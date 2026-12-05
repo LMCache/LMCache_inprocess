@@ -117,5 +117,6 @@ unverified. The allocator still uses private upstream free-span fields, and the
 legacy protocol lacks generation and cleanup acknowledgements. Continuous
 failures or unanswered requests may retain cleanup state. PR #35 remains one
 large change and awaits maintainer review. The deferred queueing phase has been
-separated, along with legacy partial-start cleanup; the main async lookup loop
-still needs simplification.
+separated, along with legacy completion and partial-start cleanup; the main
+async lookup loop still needs simplification. Performance against upstream has
+not yet been measured for the current implementation.
