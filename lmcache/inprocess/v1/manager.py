@@ -24,8 +24,8 @@ from lmcache.inprocess.v1.internal_api_server.api_server import InternalAPIServe
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.offload_server.zmq_server import ZMQOffloadServer
+from lmcache.inprocess.v1.runtime_plugin_launcher import RuntimePluginLauncher
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
 
 if TYPE_CHECKING:
     # First Party
