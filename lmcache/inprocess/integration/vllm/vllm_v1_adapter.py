@@ -1504,7 +1504,6 @@ class LMCacheConnectorV1Impl:
                 // self._lmcache_chunk_size
                 * self._lmcache_chunk_size
             )
-            need_to_allocate = cap
             # Align capped_lmcache_tokens to chunk boundary so that
             # session.get_hashes() receives a chunk-aligned end value.
             capped_lmcache_tokens = (
@@ -1512,6 +1511,7 @@ class LMCacheConnectorV1Impl:
                 // self._lmcache_chunk_size
                 * self._lmcache_chunk_size
             )
+            need_to_allocate = capped_lmcache_tokens - num_computed_tokens
             logger.debug(
                 "Reqid: %s, Chunked KV loading: capped from "
                 "%d to %d external tokens "
