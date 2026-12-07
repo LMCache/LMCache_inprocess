@@ -17,9 +17,23 @@ from lmcache.inprocess.v1.rpc_utils import (
     get_zmq_rpc_path_lmcache,
     get_zmq_socket,
 )
+from lmcache.v1.common.logging import init_logger
+
+logger = init_logger(__name__)
 
 
 class ZMQOffloadServer(OffloadServerInterface):
+    """Serve offload requests over a ZMQ REP socket on a background thread.
+
+    The thread answers each request with one ``OffloadRetMsg`` before receiving
+    the next, because a REP socket cannot receive again until it has replied. A
+    request that is not a single frame, or whose decoding or engine call raises
+    an ``Exception``, is answered with ``success=False`` and does not stop the
+    thread. The thread exits when a socket operation fails or when it finds
+    ``running`` cleared between requests. A request in progress when the socket
+    fails or is closed gets no reply.
+    """
+
     def __init__(
         self,
         lmcache_engine: LMCacheEngine,
@@ -43,38 +57,8 @@ class ZMQOffloadServer(OffloadServerInterface):
         self.lmcache_engine = lmcache_engine
         self.running = True
 
-        def process_request():
-            # First Party
-            from lmcache.v1.common.logging import init_logger
-
-            logger = init_logger(__name__)
-
-            while self.running:
-                try:
-                    frame = self.socket.recv(copy=False)
-                    offload_msg = msgspec.msgpack.decode(frame, type=OffloadMsg)
-                    result = self.offload(
-                        offload_msg.hashes,
-                        offload_msg.slot_mapping,
-                        offload_msg.offsets,
-                    )
-                    response = OffloadRetMsg(success=result)
-                    response = msgspec.msgpack.encode(response)
-                    self.socket.send(response)
-                except zmq.ZMQError as e:
-                    # Socket was closed, exit gracefully
-                    if not self.running:
-                        logger.info("ZMQ socket closed, exiting offload server thread")
-                        break
-                    logger.error("ZMQ error in offload server: %s", e)
-                    break
-                except Exception as e:
-                    logger.error("Unexpected error in offload server: %s", e)
-                    if not self.running:
-                        break
-
         self.thread = threading.Thread(
-            target=process_request, daemon=True, name="offload-server-thread"
+            target=self._serve, daemon=True, name="offload-server-thread"
         )
         self.thread.start()
 
@@ -90,11 +74,6 @@ class ZMQOffloadServer(OffloadServerInterface):
         return True
 
     def close(self) -> None:
-        # First Party
-        from lmcache.v1.common.logging import init_logger
-
-        logger = init_logger(__name__)
-
         logger.info("Closing ZMQOffloadServer...")
         self.running = False
 
@@ -120,3 +99,36 @@ class ZMQOffloadServer(OffloadServerInterface):
                 logger.info("Offload server thread terminated successfully")
         else:
             logger.info("Offload server thread already stopped")
+
+    def _serve(self) -> None:
+        """Answer requests until a socket operation fails or ``running`` is cleared.
+
+        ``running`` is checked between requests, so clearing it takes effect only
+        after the thread has answered the request it is handling or waiting for.
+        """
+        try:
+            while self.running:
+                success = self._handle_request(self.socket.recv_multipart(copy=False))
+                self.socket.send(msgspec.msgpack.encode(OffloadRetMsg(success=success)))
+        except zmq.ZMQError:
+            if self.running:
+                logger.exception("ZMQ error in offload server")
+            else:
+                logger.info("ZMQ socket closed, exiting offload server thread")
+
+    def _handle_request(self, frames: List[zmq.Frame]) -> bool:
+        """Run one offload request and return the ``success`` to reply with.
+
+        Any ``Exception`` from decoding or from the engine stays inside this
+        method, so ``_serve`` sees only socket errors and a ``zmq.ZMQError``
+        raised by the engine is still answered.
+        """
+        if len(frames) != 1:
+            logger.error("Rejected offload request with %d frames", len(frames))
+            return False
+        try:
+            request = msgspec.msgpack.decode(frames[0].buffer, type=OffloadMsg)
+            return self.offload(request.hashes, request.slot_mapping, request.offsets)
+        except Exception:
+            logger.exception("Failed to process offload request")
+            return False
