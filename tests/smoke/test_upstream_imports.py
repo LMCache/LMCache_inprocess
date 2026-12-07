@@ -108,6 +108,50 @@ def _resolve(module: str, name: str):
         return None
 
 
+_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
+
+
+def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    types_ = (
+        handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    )
+    return any(isinstance(t, ast.Name) and t.id in _IMPORT_ERRORS for t in types_)
+
+
+def _upstream_imports(statements: list[ast.stmt]) -> list[ast.ImportFrom]:
+    return [
+        node
+        for node in statements
+        if isinstance(node, ast.ImportFrom)
+        and node.level == 0
+        and node.module is not None
+        and _is_upstream_module(node.module)
+    ]
+
+
+def _fallback_branches(tree: ast.AST) -> list[list[list[ast.ImportFrom]]]:
+    """Return the upstream imports of each ``try``/``except ImportError`` branch.
+
+    Only guards with upstream imports in at least two branches count, so a
+    module imports either the current LMCache path or a legacy one.
+    """
+    groups = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        branches = [_upstream_imports(node.body)] + [
+            _upstream_imports(handler.body)
+            for handler in node.handlers
+            if _catches_import_error(handler)
+        ]
+        branches = [branch for branch in branches if branch]
+        if len(branches) >= 2:
+            groups.append(branches)
+    return groups
+
+
 def test_every_upstream_reference_resolves() -> None:
     root = Path(lmcache.inprocess.__file__).parent
     failures: list[str] = []
@@ -115,6 +159,7 @@ def test_every_upstream_reference_resolves() -> None:
         tree = ast.parse(path.read_text(), str(path))
         where = path.relative_to(root.parent.parent)
         module_aliases: dict[str, str] = {}
+        node_failures: dict[ast.AST, str] = {}
         for node in ast.walk(tree):
             try:
                 if isinstance(node, ast.ImportFrom) and node.level == 0:
@@ -132,7 +177,16 @@ def test_every_upstream_reference_resolves() -> None:
                             if _load(alias.name) is not None:
                                 module_aliases[alias.asname] = alias.name
             except _Unresolvable as exc:
-                failures.append(f"{where}:{node.lineno}: {exc}")
+                node_failures[node] = f"{where}:{node.lineno}: {exc}"
+
+        for branches in _fallback_branches(tree):
+            if any(
+                all(node not in node_failures for node in branch) for branch in branches
+            ):
+                for branch in branches:
+                    for node in branch:
+                        node_failures.pop(node, None)
+        failures.extend(node_failures.values())
 
         for node in ast.walk(tree):
             if not (
