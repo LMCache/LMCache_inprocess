@@ -814,18 +814,8 @@ def _create_metadata(use_mla, kv_caches, engine_kv_format):
 
 
 def test_vllm_paged_connector_v2_from_gpu_syncs_for_cuda_destination():
-    """Regression test for a race where ``from_gpu`` could return before its
-    async transfer into the destination finished.
-
-    ``from_gpu`` launches the KV transfer on ``store_stream`` with
-    ``non_blocking=True`` and used to only call ``store_stream.synchronize()``
-    when the destination ``MemoryObj`` was NOT CUDA. When the destination is
-    itself a CUDA tensor -- e.g. a GPU-resident buffer under PD
-    disaggregation (``pd_buffer_device: "cuda"``) -- that sync was skipped,
-    so a consumer handed the object right after ``from_gpu`` returns (a
-    NIXL/UCX RDMA read issued from a background thread, in the real failure
-    case) could read it while the transfer was still in flight.
-    """
+    """``from_gpu`` into a CUDA-resident MemoryObj syncs ``store_stream``
+    and leaves it idle on return."""
     num_blocks = 4
     block_size = 16
     num_layers = 2
@@ -879,19 +869,15 @@ def test_vllm_paged_connector_v2_from_gpu_syncs_for_cuda_destination():
             "consumer can read the buffer while the async transfer into it "
             "is still in flight."
         )
+    assert connector.store_stream.query()
 
     gpu_allocator.free(memory_obj)
     assert gpu_allocator.memcheck()
 
 
 def test_vllm_paged_connector_v3_from_gpu_syncs_for_cuda_destination():
-    """Regression test for a race where ``from_gpu`` could return before its
-    async transfer into the destination finished.
-
-    See ``test_vllm_paged_connector_v2_from_gpu_syncs_for_cuda_destination``
-    for the full explanation; V3 has the same ``store_stream``-gated-on-
-    ``is_cuda`` pattern.
-    """
+    """``from_gpu`` into a CUDA-resident MemoryObj syncs ``store_stream``
+    and leaves it idle on return."""
     engine_kv_format = lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS
     num_blocks = 4
     block_size = 16
@@ -946,6 +932,7 @@ def test_vllm_paged_connector_v3_from_gpu_syncs_for_cuda_destination():
             "from_gpu() must synchronize store_stream before returning even "
             "when the destination MemoryObj is CUDA-resident."
         )
+    assert connector.store_stream.query()
 
     gpu_allocator.free(memory_obj)
     assert gpu_allocator.memcheck()

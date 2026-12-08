@@ -349,11 +349,9 @@ class VLLMPagedMemGPUConnectorV2(GPUConnectorInterface):
              with -1s until the end of the matched prefix. The start and end
              should NEVER overlap with the prefix caching (which means the
              underlying CUDA kernel will never see -1 in slot_mapping)
-          3. This function blocks until the transfer into memory_obj is
-             complete, regardless of the destination device. It is safe for
-             the caller to read or hand off memory_obj as soon as this
-             function returns, including to a non-torch consumer (e.g. a
-             NIXL/UCX RDMA read from another thread).
+          3. On CUDA, this function blocks until the copy into memory_obj is
+             complete, so the caller can hand memory_obj off as soon as it
+             returns.
 
         :raises ValueError: If 'kvcaches' is not provided in kwargs,
         :raises AssertionError: If the memory object does not have a tensor.
@@ -405,14 +403,10 @@ class VLLMPagedMemGPUConnectorV2(GPUConnectorInterface):
                 )
                 memory_obj.tensor.copy_(tmp_gpu_buffer, non_blocking=True)
 
-        # The D2H/D2D transfer above (and the copy_ in the gpu_buffer branch)
-        # is launched on store_stream with non_blocking=True. Callers read
-        # memory_obj.tensor right after this function returns -- on the CPU
-        # (host offload), on the default CUDA stream (compute), or via a
-        # non-torch consumer such as a NIXL/UCX RDMA read issued from a
-        # background thread (PD disaggregation with a GPU buffer). None of
-        # those wait on store_stream on their own, so we must always
-        # synchronize here regardless of the target device.
+        # NOTE: callers may hand memory_obj to consumers that do not wait on
+        # store_stream (e.g. RDMA from another thread), so always sync.
+        # For better performance, we may not want to sync for every memory
+        # object.
         self.store_stream.synchronize()
 
         if self.use_mla:
@@ -596,11 +590,18 @@ class VLLMPagedMemGPUConnectorV3(GPUConnectorInterface):
         """Load KV data for tokens [start, end) from the engine's paged GPU
         KV cache into memory_obj, one tensor per layer group.
 
-        This function blocks until the transfer into memory_obj is complete,
-        regardless of the destination device. It is safe for the caller to
-        read or hand off memory_obj as soon as this function returns,
-        including to a non-torch consumer (e.g. a NIXL/UCX RDMA read from
-        another thread).
+        On CUDA, this function blocks until the copy into memory_obj is
+        complete, so the caller can hand memory_obj off as soon as it returns.
+
+        :param MemoryObj memory_obj: The memory object to store the data from
+            GPU.
+        :param int start: The starting index of the data in the corresponding
+            token sequence.
+        :param int end: The ending index of the data in the corresponding
+            token sequence.
+        :param kwargs: 'slot_mapping' (required), the full slot mapping of the
+            token sequence; 'kvcaches' (optional), the engine's KV cache
+            tensors, used to (re)initialize the connector's pointers.
 
         :raises AssertionError: If memory_obj has no raw tensor, if
             'slot_mapping' is missing from kwargs, or if the connector has
@@ -657,12 +658,10 @@ class VLLMPagedMemGPUConnectorV3(GPUConnectorInterface):
                     assert memory_obj_tensor is not None
                     memory_obj_tensor.copy_(tmp_gpu_buffer, non_blocking=True)
 
-        # See the matching comment in VLLMPagedMemGPUConnectorV2.from_gpu:
-        # the transfer above is async on store_stream, and callers may
-        # consume memory_obj_tensor through a path that never waits on
-        # store_stream (host reads, a different CUDA stream, or a NIXL/UCX
-        # RDMA read from a background thread under PD disaggregation with a
-        # GPU buffer). Always synchronize here, regardless of target device.
+        # NOTE: callers may hand memory_obj to consumers that do not wait on
+        # store_stream (e.g. RDMA from another thread), so always sync.
+        # For better performance, we may not want to sync for every memory
+        # object.
         self.store_stream.synchronize()
 
         if self.use_mla:
