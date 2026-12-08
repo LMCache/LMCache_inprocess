@@ -15,7 +15,21 @@ To use a configuration file, you can set the ``LMCACHE_CONFIG_FILE`` environment
 
 .. note::
 
-    The environment variable configurations will be ignored if the configuration file is present.
+    With the vLLM integration, ``LMCACHE_`` environment variables are also applied when a configuration file is present, and they take precedence over the file values.
+
+How values are validated
+------------------------
+
+The same rules apply to the configuration file, to environment variables, and to overrides passed programmatically or on the command line:
+
+- A value that cannot be converted to the field's type (for example ``chunk_size: abc``, ``LMCACHE_CHUNK_SIZE=abc``, ``chunk_size: [256]`` or invalid JSON in ``LMCACHE_EXTRA_CONFIG``) stops startup with a ``ValueError`` that names the key, the value and where it came from.
+- Boolean fields accept only ``true``, ``false``, ``1`` or ``0`` (case-insensitive); any other string, such as ``LMCACHE_LOCAL_CPU=yes`` or ``local_cpu: enabled``, is rejected.
+- A key with no value or an explicit ``null`` (for example ``chunk_size:`` with the value commented out) is treated as unset for fields that cannot be empty: the default is used and a warning is logged.
+- For fields that can be empty (for example ``remote_serde``), an explicit ``null`` is kept instead of being replaced by the default.
+
+.. note::
+
+    Earlier versions logged a warning and continued when a value could not be parsed, and a boolean field silently became ``false`` for any value other than ``true`` or ``1``. Configurations that relied on this now fail at startup and need the value corrected or removed.
 
 
 General Configurations

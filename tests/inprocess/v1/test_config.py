@@ -9,7 +9,11 @@ import pytest
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.inprocess.v1.config import LMCacheEngineConfig, load_ec_engine_config
+from lmcache.inprocess.v1.config import (
+    LMCacheEngineConfig,
+    load_ec_engine_config,
+    load_engine_config_with_overrides,
+)
 from lmcache.inprocess.v1.config_base import (
     apply_remote_configs,
     validate_and_set_config_value,
@@ -153,22 +157,29 @@ def test_update_config_from_env_internal_api_server_include_index_list():
         del os.environ["LMCACHE_INTERNAL_API_SERVER_INCLUDE_INDEX_LIST"]
 
 
-def test_update_config_from_env_error_handling():
+@pytest.mark.parametrize(
+    "env_name, env_value, match",
+    [
+        ("LMCACHE_CHUNK_SIZE", "invalid_number", "chunk_size='invalid_number'"),
+        ("LMCACHE_EXTRA_CONFIG", "invalid_json{", "extra_config='invalid_json{'"),
+    ],
+)
+def test_update_config_from_env_invalid_value_raises(
+    monkeypatch, env_name, env_value, match
+):
     config = LMCacheEngineConfig.from_defaults()
-    original_chunk_size, original_extra_config = config.chunk_size, config.extra_config
-    os.environ["LMCACHE_CHUNK_SIZE"] = "invalid_number"
-    os.environ["LMCACHE_EXTRA_CONFIG"] = "invalid_json{"
-    config.update_config_from_env()
-    assert (
-        config.chunk_size == original_chunk_size
-        and config.extra_config == original_extra_config
-    )
-    os.environ["LMCACHE_CONTROLLER_PULL_URL"] = "http://controller.example.com"
-    config.update_config_from_env()
-    assert config.controller_pull_url == "http://controller.example.com"
-    del os.environ["LMCACHE_CHUNK_SIZE"]
-    del os.environ["LMCACHE_EXTRA_CONFIG"]
-    del os.environ["LMCACHE_CONTROLLER_PULL_URL"]
+    monkeypatch.setenv(env_name, env_value)
+    with pytest.raises(ValueError, match=match):
+        config.update_config_from_env()
+
+
+def test_file_with_invalid_env_override_raises(tmp_path: Path, monkeypatch):
+    # With a config file, env vars are applied by update_config_from_env.
+    config_path = tmp_path / "lmcache.yaml"
+    config_path.write_text("chunk_size: 512\n")
+    monkeypatch.setenv("LMCACHE_CHUNK_SIZE", "abc")
+    with pytest.raises(ValueError, match="chunk_size='abc'"):
+        load_engine_config_with_overrides(config_file_path=str(config_path))
 
 
 def test_from_env_invalid_value_raises(monkeypatch):
@@ -220,6 +231,32 @@ def test_from_file_explicit_null_preserved_for_optional_field(tmp_path: Path):
     config = LMCacheEngineConfig.from_file(config_path)
     assert config.remote_serde is None
     assert "remote_serde" in config._user_set_keys
+
+
+def test_from_dict_wrong_type_raises():
+    with pytest.raises(ValueError, match="chunk_size=\\[1\\]"):
+        LMCacheEngineConfig.from_dict({"chunk_size": [1]})
+
+
+def test_from_defaults_invalid_value_raises():
+    with pytest.raises(ValueError, match="chunk_size='abc'"):
+        LMCacheEngineConfig.from_defaults(chunk_size="abc")
+
+
+def test_overrides_invalid_value_raises(monkeypatch):
+    monkeypatch.delenv("LMCACHE_CONFIG_FILE", raising=False)
+    with pytest.raises(ValueError, match="chunk_size='abc'"):
+        load_engine_config_with_overrides(overrides={"chunk_size": "abc"})
+
+
+def test_invalid_bool_value_raises(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "lmcache.yaml"
+    config_path.write_text("local_cpu: enabled\n")
+    with pytest.raises(ValueError, match="local_cpu='enabled'"):
+        LMCacheEngineConfig.from_file(config_path)
+    monkeypatch.setenv("LMCACHE_LOCAL_CPU", "yes")
+    with pytest.raises(ValueError, match="local_cpu='yes'"):
+        LMCacheEngineConfig.from_env()
 
 
 @pytest.mark.parametrize("use_mla", [True, False])

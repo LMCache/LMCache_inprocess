@@ -18,6 +18,7 @@ import yaml
 
 # First Party
 from lmcache.inprocess.v1.config_base import (
+    _convert_loaded_value,
     _parse_local_disk,
     _parse_quoted_string,
     _resolve_config_aliases,
@@ -976,7 +977,11 @@ def _from_legacy(cls, **kwargs):
 
 
 def _update_config_from_env(self):
-    """Update an existing config object with environment variable configurations."""
+    """Update an existing config object with environment variable configurations.
+
+    Raises:
+        ValueError: If a variable holds a value that cannot be converted.
+    """
 
     def get_env_name(attr_name: str) -> str:
         return f"LMCACHE_{attr_name.upper()}"
@@ -1012,22 +1017,15 @@ def _update_config_from_env(self):
     # Update config object with environment values
     for name, config in _CONFIG_DEFINITIONS.items():
         if name in resolved_config:
-            try:
-                # Parse quoted strings and handle escape characters
-                raw_value = resolved_config[name]  # Keep original value for logging
-                value = _parse_quoted_string(raw_value)
-                converted_value = config["env_converter"](value)
+            # Parse quoted strings and handle escape characters
+            value = _parse_quoted_string(resolved_config[name])
+            converted_value, is_user_value = _convert_loaded_value(
+                _CONFIG_DEFINITIONS, name, value, "environment variables"
+            )
+            if is_user_value:
                 setattr(self, name, converted_value)
                 # Mark as user-set
                 self._user_set_keys.add(name)
-            except (ValueError, json.JSONDecodeError) as e:
-                logger.warning(
-                    "Failed to parse %s=%r: %s",
-                    get_env_name(name),
-                    raw_value,
-                    e,
-                )
-                # Keep existing value if conversion fails
     self.validate()
     return self
 
