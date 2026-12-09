@@ -189,10 +189,17 @@ class RequestTracker:
 
         mm_hashes, mm_positions = extract_mm_features(new_request, modify=True)
 
-        return RequestTracker(
+        # vLLM >= 0.34 re-sends a request resumed after preemption as a new
+        # one, with the prompt plus the tokens generated so far in
+        # ``prefill_token_ids``.
+        token_ids = getattr(new_request, "prefill_token_ids", None)
+        if token_ids is None:
+            token_ids = new_request.prompt_token_ids
+
+        tracker = RequestTracker(
             req_id=new_request.req_id,
             prompt_len=len(new_request.prompt_token_ids),
-            token_ids=new_request.prompt_token_ids[:num_tokens_to_compute].copy(),
+            token_ids=token_ids[:num_tokens_to_compute].copy(),
             allocated_block_ids=unfolded_block_ids,
             num_saved_tokens=lmcache_cached_tokens,
             disagg_spec=disagg_spec,
@@ -202,6 +209,10 @@ class RequestTracker:
             request_configs=request_configs,
             num_lmcache_cached_tokens=lmcache_cached_tokens,
         )
+        # A resumed request that prefills generated tokens is past its prompt:
+        # keep it in decode phase, as it was before preemption.
+        tracker.is_decode_phase = len(tracker.token_ids) > tracker.prompt_len
+        return tracker
 
     def update(
         self,
@@ -1769,12 +1780,11 @@ class LMCacheConnectorV1Impl:
                 # Old version with resumed_from_preemption
                 preempted = cached_reqs.resumed_from_preemption[i]
             else:
-                # This case should not be reached with supported vLLM versions.
-                # Raising an error is safer than assuming not preempted.
-                raise AttributeError(
-                    f"Unable to determine preemption status for request {req_id}. "
-                    f"This might be due to an unsupported vLLM version."
-                )
+                # vLLM >= 0.34 (vllm-project/vllm#63373) has neither field: a
+                # resumed request is re-sent in full through
+                # ``scheduled_new_reqs``, where it gets a fresh tracker, so a
+                # cached request is never a resumed one.
+                preempted = False
             if preempted:
                 assert load_spec is not None, (
                     f"Request {req_id} is preempted but was not given a load spec"
