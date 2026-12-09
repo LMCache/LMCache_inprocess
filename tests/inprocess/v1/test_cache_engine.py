@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from array import array
 from collections import OrderedDict
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
@@ -2102,3 +2103,36 @@ def test_store_skips_degenerate_token_ranges() -> None:
     assert engine.storage_manager.allocate.call_count == 1
     engine.gpu_connector.batched_from_gpu.assert_called_once()
     assert engine.storage_manager.batched_put.call_args.args[0] == [full_chunk_key]
+
+
+def test_store_kv_events_carry_lists_for_an_int32_token_buffer() -> None:
+    """store() accepts token ids as an int32 buffer; the KV events it emits
+    carry the ids of each chunk as a plain list."""
+    engine = MagicMock()
+    engine.is_healthy.return_value = True
+    engine.is_frozen.return_value = False
+    engine._is_passive.return_value = False
+    engine._get_req_id.return_value = "req_1"
+    engine.kv_events_enabled = True
+    engine.kv_events = []
+    engine.store_location = "LocalCPUBackend"
+    engine.config.get_extra_config_value.return_value = False
+    engine.metadata.get_shapes.return_value = [torch.Size([2, 16, 8, 128])]
+    engine.metadata.get_dtypes.return_value = [torch.bfloat16]
+    engine.stats_monitor.on_store_request.return_value.time_to_store.return_value = 1.0
+    engine.token_database.process_tokens.return_value = [
+        (0, 4, _make_key(0)),
+        (4, 8, _make_key(1)),
+    ]
+    engine.storage_manager.allocate.return_value = _make_mock_memory_obj()
+    ids = [11, 12, 13, 14, 15, 16, 17, 18]
+
+    LMCacheEngine.store(engine, tokens=array("i", ids))
+    buffer_events = [event.token_ids for event in engine.kv_events]
+    engine.kv_events = []
+    LMCacheEngine.store(engine, tokens=ids)
+    list_events = [event.token_ids for event in engine.kv_events]
+
+    assert len(buffer_events) == 2
+    assert all(type(token_ids) is list for token_ids in buffer_events)
+    assert buffer_events == list_events

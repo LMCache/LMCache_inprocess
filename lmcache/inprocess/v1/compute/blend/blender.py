@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from array import array
 from typing import Optional, Union
 
 # Third Party
@@ -155,7 +156,7 @@ class LMCBlender:
 
     def blend(
         self,
-        tokens: Union[torch.Tensor, list[int]],
+        tokens: Union[torch.Tensor, list[int], array],
         mask: Optional[torch.Tensor] = None,
         **kwargs,
     ):
@@ -163,7 +164,7 @@ class LMCBlender:
         Perform blending for the given tokens.
         """
 
-        if isinstance(tokens, list):
+        if isinstance(tokens, (list, array)):
             tokens = torch.tensor(tokens).to(torch_device_type)
 
         layerwise_blender = self.blend_layer(tokens, mask, **kwargs)
