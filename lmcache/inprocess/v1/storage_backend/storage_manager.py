@@ -572,10 +572,14 @@ class StorageManager:
             convert each tier's per-key result count back to chunk units.
         """
         assert self.async_lookup_server is not None
-        self.event_manager.update_event_status(
-            EventType.LOADING, lookup_id, status=EventStatus.DONE
-        )
-        res = task.result()
+        try:
+            res = task.result()
+        except BaseException:
+            # Nothing to trim: let cleanup_memory_objs() find and drop the event.
+            self.event_manager.update_event_status(
+                EventType.LOADING, lookup_id, status=EventStatus.DONE
+            )
+            raise
 
         # Calculate total retrieved chunks across all tiers based on actual results
         # from batched_get_non_blocking, not the batched_async_contains results.
@@ -634,7 +638,11 @@ class StorageManager:
             # Release the tail rounded off by actual_chunks; else staging buffer leaks.
             tail_start = actual_chunks * keys_per_chunk
             for _, mem_obj in tier_result[tail_start:]:
+                if mem_obj.is_pinned:
+                    mem_obj.unpin()
                 mem_obj.ref_count_down()
+            # Released here, so drop them from the result the retrieve reads.
+            del tier_result[tail_start:]
 
             # If a tier retrieved fewer chunks than expected, we stop counting
             # because subsequent chunks are not contiguous
@@ -642,8 +650,18 @@ class StorageManager:
                 # Release all chunks in subsequent tiers since they won't be used
                 for subsequent_tier in res[tier_idx + 1 :]:
                     for _, mem_obj in subsequent_tier:
+                        if mem_obj.is_pinned:
+                            mem_obj.unpin()
                         mem_obj.ref_count_down()
+                    subsequent_tier.clear()
                 break
+
+        # Mark the event done only now: cleanup_memory_objs() may pop a done
+        # event from another thread, and must not read the result while the
+        # objects released above are still in it.
+        self.event_manager.update_event_status(
+            EventType.LOADING, lookup_id, status=EventStatus.DONE
+        )
 
         retrieved_length = cum_chunk_lengths_total[total_retrieved_chunks]
         logger.info(
