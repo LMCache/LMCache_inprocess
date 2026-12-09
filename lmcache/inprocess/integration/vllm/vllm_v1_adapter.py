@@ -754,7 +754,12 @@ class LMCacheConnectorV1Impl:
         #  not called, we should consider removing it.
         assert len(self.kv_caches) == 0 and len(kv_caches) > 0
         self.kv_caches = kv_caches
-        self._manager.post_init()
+        # post_init builds the GPU connector's KV layer groups from the KV
+        # caches before it creates the storage backends:
+        # LMCacheMetadata.get_shapes() then returns the per-kernel-group shapes
+        # for every memory object, including the first stored chunks (models
+        # whose layers have different KV layouts).
+        self._manager.post_init(kv_caches=list(kv_caches.values()))
 
     @_lmcache_nvtx_annotate
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
