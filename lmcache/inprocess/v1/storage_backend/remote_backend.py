@@ -105,6 +105,22 @@ class RemoteBackend(StorageBackendInterface):
         self._get_blocking_failed_count = 0
         self._put_failed_count = 0
 
+        # Opt-in (remote_prefetch_write_back): a chunk prefetched from the
+        # remote store is also kept in the local CPU backend, so the next
+        # lookup that needs it does not fetch it again. Whether it applies is
+        # asked for every prefetch (LocalCPUBackend.keeps_remote_prefetch):
+        # the hot cache can be switched at runtime.
+        if (
+            config.get_extra_config_value("remote_prefetch_write_back", False)
+            and local_cpu_backend is not None
+            and not local_cpu_backend.use_hot
+        ):
+            logger.warning(
+                "remote_prefetch_write_back is set but the local CPU hot cache "
+                "is off (local_cpu: false): prefetched chunks are not kept "
+                "until it is turned on"
+            )
+
         self._setup_metrics()
 
     def _setup_metrics(self) -> None:
@@ -570,11 +586,29 @@ class RemoteBackend(StorageBackendInterface):
                 "Connection is None in batched_get_non_blocking, returning empty list"
             )
             return []
+        if self.local_cpu_backend.keeps_remote_prefetch():
+            return await self._prefetch_with_write_back(
+                lookup_id, keys, self.local_cpu_backend, self.connection
+            )
+        return self._leading_chunks(
+            await self._fetch_non_blocking(lookup_id, keys, self.connection)
+        )
+
+    async def _fetch_non_blocking(
+        self,
+        lookup_id: str,
+        keys: List[CacheEngineKey],
+        connection: RemoteConnector,
+    ) -> Sequence[Optional[MemoryObj]]:
+        """
+        Fetch `keys` from the connector. A timeout or a connector error is
+        logged and gives an empty result.
+        """
         try:
             # warning, this timeout will not actually stop the
             # scheduler from waiting for the result
             return await asyncio.wait_for(
-                self.connection.batched_get_non_blocking(lookup_id, keys),
+                connection.batched_get_non_blocking(lookup_id, keys),
                 self.config.blocking_timeout_secs,
             )
         except asyncio.TimeoutError:
@@ -583,6 +617,79 @@ class RemoteBackend(StorageBackendInterface):
         except Exception as e:
             logger.warning("Error occurred in batched_get_non_blocking: %s", e)
             return []
+
+    async def _prefetch_with_write_back(
+        self,
+        lookup_id: str,
+        keys: List[CacheEngineKey],
+        local_cpu_backend: LocalCPUBackend,
+        connection: RemoteConnector,
+    ) -> List[MemoryObj]:
+        """
+        Prefetch `keys` and keep what was fetched in the local CPU backend.
+
+        The lookup found these chunks only in the remote store. Since then an
+        earlier prefetch may have put some of them into the local CPU backend:
+        those are taken from there, and only the rest is fetched. A chunk is
+        therefore fetched once, however many lookups need it.
+
+        A timeout or a connector error is logged and gives a shorter prefix.
+        A cancellation is raised again once the references taken from the
+        local CPU backend are released. A chunk fetched after a gap is kept in
+        the local CPU backend although it is not returned.
+
+        :param lookup_id: the lookup this prefetch belongs to.
+        :param keys: the keys of the chunks to obtain, in prefix order.
+        :param local_cpu_backend: the backend the fetched chunks are kept in.
+        :param connection: the connector to fetch from.
+
+        :return: the chunks obtained, as a prefix of `keys`, each holding a
+            reference for the caller.
+        """
+        memory_objs: List[Optional[MemoryObj]] = [
+            local_cpu_backend.get_blocking(key) for key in keys
+        ]
+        missing = [i for i, memory_obj in enumerate(memory_objs) if memory_obj is None]
+        if missing:
+            try:
+                fetched = await self._fetch_non_blocking(
+                    lookup_id, [keys[i] for i in missing], connection
+                )
+            except asyncio.CancelledError:
+                for memory_obj in memory_objs:
+                    if memory_obj is not None:
+                        memory_obj.ref_count_down()
+                raise
+            # A result shorter than the request does not say which key each
+            # chunk belongs to if the connector left out a chunk in the
+            # middle: it is not kept. The hot cache may also have been turned
+            # off during the fetch.
+            keep = len(fetched) == len(missing) and local_cpu_backend.use_hot
+            # Last chunk first, so that a suffix is evicted before its prefix.
+            for i, memory_obj in reversed(list(zip(missing, fetched, strict=False))):
+                if memory_obj is not None:
+                    if keep:
+                        local_cpu_backend.submit_put_task(keys[i], memory_obj)
+                    memory_objs[i] = memory_obj
+
+        return self._leading_chunks(memory_objs)
+
+    @staticmethod
+    def _leading_chunks(memory_objs: Sequence[Optional[MemoryObj]]) -> List[MemoryObj]:
+        """
+        Return the chunks before the first missing one, and release the
+        caller's reference to the chunks after it.
+        """
+        prefix: List[MemoryObj] = []
+        for i, memory_obj in enumerate(memory_objs):
+            if memory_obj is None:
+                # Chunks after a gap cannot be used.
+                for rest in memory_objs[i + 1 :]:
+                    if rest is not None:
+                        rest.ref_count_down()
+                break
+            prefix.append(memory_obj)
+        return prefix
 
     def pin(self, key: CacheEngineKey) -> bool:
         logger.debug(

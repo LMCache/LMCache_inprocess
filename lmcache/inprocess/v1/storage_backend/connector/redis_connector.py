@@ -138,25 +138,32 @@ class RESPConnector(RemoteConnector):
         return True
 
     async def _batched_get(
-        self, keys: List[CacheEngineKey]
+        self, keys: List[CacheEngineKey], wait_for_memory: bool = True
     ) -> List[Optional[MemoryObj]]:
         key_strs = [key.to_string() for key in keys]
-        memory_objs = [
-            self.local_cpu_backend.allocate(
+        memory_objs: List[MemoryObj] = []
+        for _ in keys:
+            memory_obj = self.local_cpu_backend.allocate(
                 self.meta_shapes,
                 self.meta_dtypes,
                 self.meta_fmt,
+                busy_loop=wait_for_memory,
             )
-            for _ in keys
-        ]
+            if memory_obj is None:
+                # No memory without waiting: a miss from this key on.
+                break
+            memory_objs.append(memory_obj)
+        num_missed = len(keys) - len(memory_objs)
+        if not memory_objs:
+            return [None] * num_missed
         recv_bufs = [
             memory_obj.byte_array
             if isinstance(memory_obj.byte_array, memoryview)
             else memoryview(memory_obj.byte_array)
             for memory_obj in memory_objs
         ]
-        await self.client.batch_get(key_strs, recv_bufs)
-        return memory_objs
+        await self.client.batch_get(key_strs[: len(memory_objs)], recv_bufs)
+        return memory_objs + [None] * num_missed
 
     async def batched_get(
         self, keys: List[CacheEngineKey]
@@ -223,9 +230,15 @@ class RESPConnector(RemoteConnector):
         lookup_id: str,
         keys: List[CacheEngineKey],
     ) -> List[MemoryObj]:
+        # With remote_prefetch_write_back the local CPU backend is full by
+        # design. A prefetch must then not wait for memory: it runs on the
+        # storage event loop, and the wait would stall every lookup.
         # prefetch priority
         return await self.pq_executor.submit_job(
-            self._batched_get, keys=keys, priority=Priorities.PREFETCH
+            self._batched_get,
+            keys=keys,
+            wait_for_memory=not self.local_cpu_backend.keeps_remote_prefetch(),
+            priority=Priorities.PREFETCH,
         )
 
     # TODO
