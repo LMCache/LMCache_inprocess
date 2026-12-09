@@ -16,8 +16,17 @@ from lmcache.inprocess.v1.storage_backend.naive_serde.serde import Serializer
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.gpu_connector.gpu_ops import lmcache_memcpy_async_h2d
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import BytesBufferMemoryObj, MemoryObj
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+        LazyMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 
 logger = init_logger(__name__)
 

@@ -51,10 +51,6 @@ from lmcache.inprocess.v1.token_database import (
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import CacheStoreEvent, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.utils import compress_slot_mapping, convert_tokens_to_list
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,
@@ -63,6 +59,22 @@ from lmcache.v1.memory_management import (
     TensorMemoryObj,
 )
 from lmcache.v1.platform import current_device_spec
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+        MixedMemoryAllocator,
+    )
+    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
+        PagedTensorMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
+    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
+        PagedTensorMemoryAllocator,
+    )
 
 logger = init_logger(__name__)
 

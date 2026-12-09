@@ -44,7 +44,6 @@ from lmcache.inprocess.v1.storage_backend.plugins.rust_raw_block_backend import 
 )
 from lmcache.inprocess.v1.storage_backend.remote_backend import RemoteBackend
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,
@@ -52,6 +51,18 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
 
 logger = init_logger(__name__)
 # Type aliases

@@ -14,11 +14,22 @@ from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.transfer_channel.nixl_channel import NixlChannel
 from lmcache.inprocess.v1.transfer_channel.transfer_utils import get_correct_device
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
 
 pytest.importorskip("nixl", reason="nixl package is required for nixl tests")
 

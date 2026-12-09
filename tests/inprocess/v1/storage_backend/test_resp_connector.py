@@ -28,7 +28,6 @@ from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.storage_backend import LocalCPUBackend
 from lmcache.inprocess.v1.storage_backend.connector import CreateConnector
-from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
 from tests.inprocess.conftest import MockRESPClient
 from tests.inprocess.utils import (
     check_mem_obj_equal,
@@ -36,6 +35,16 @@ from tests.inprocess.utils import (
     dumb_cache_engine_key,
     init_asyncio_loop,
 )
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.pin_memory_allocator import (
+        PinMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
 
 _RESP_OPERATION_TIMEOUT_SECONDS = 30.0
 

@@ -16,7 +16,6 @@ from lmcache.inprocess.v1.gpu_connector.musa_connectors import (
     VLLMPagedMemMUSAConnectorV2,
 )
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
-from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -26,6 +25,16 @@ from tests.inprocess.utils import (
     generate_kv_cache_paged_list_tensors,
 )
 import lmcache.lmcache_native as lmcache_native
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.pin_memory_allocator import (
+        PinMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
 
 pytestmark = pytest.mark.musa
 

@@ -21,7 +21,16 @@ import torch
 # First Party
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine, LMCacheEngineBuilder
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+        MixedMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 # This is to mock the constructor and destructor of
 # MixedMemoryAllocator and PinMemoryAllocator to
@@ -76,12 +85,14 @@ def patch_mixed_allocator():
             self._unregistered = True
 
     with (
-        patch(
-            "lmcache.v1.memory_allocators.mixed_memory_allocator.MixedMemoryAllocator.__init__",
+        patch.object(
+            MixedMemoryAllocator,
+            "__init__",
             fake_mixed_init,
         ),
-        patch(
-            "lmcache.v1.memory_allocators.mixed_memory_allocator.MixedMemoryAllocator.close",
+        patch.object(
+            MixedMemoryAllocator,
+            "close",
             fake_mixed_close,
         ),
     ):
