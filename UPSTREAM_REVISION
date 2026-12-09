@@ -2,3 +2,4 @@ repository=https://github.com/LMCache/LMCache
 revision=6d82647e9a978de6df33b8809a33ea89d98d64c2
 ref=dev
 copied_at=2026-12-07
+tensorrt_exports_revision=463d798a1d185f8f40a188975ecfb674c7535803
