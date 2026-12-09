@@ -3,7 +3,14 @@
 # First Party
 from lmcache.inprocess.v1.lookup_client.record_strategies.base import RecordStrategy
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.bloom_filter import BloomFilter
+
+# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.common.bloom_filter import BloomFilter
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.utils.bloom_filter import BloomFilter
 
 logger = init_logger(__name__)
 
