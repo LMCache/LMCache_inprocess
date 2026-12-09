@@ -216,7 +216,7 @@ Settings for the KV cache controller functionality.
      - Whether to enable controller. Values: true/false. Default: false
    * - lmcache_instance_id
      - LMCACHE_LMCACHE_INSTANCE_ID
-     - ID of the LMCache instance. Must be non-null if ``enable_controller`` is true. If omitted, a unique ``lmcacheengineconfig_<uuid>`` value is generated
+     - ID of the LMCache instance. Must be non-null if ``enable_controller`` is true. If omitted, a unique ``lmcacheengineconfig_<uuid>`` value is generated. With the controller enabled and vLLM data parallelism (``--data-parallel-size`` > 1), each data-parallel engine registers as ``<lmcache_instance_id>-dp<rank>``
    * - controller_pull_url
      - LMCACHE_CONTROLLER_PULL_URL
      - URL used by workers to pull commands from the controller server. Required if ``enable_controller`` is true
@@ -225,7 +225,7 @@ Settings for the KV cache controller functionality.
      - URL used by workers to send replies to the controller server. Required if ``enable_controller`` is true
    * - lmcache_worker_ports
      - LMCACHE_LMCACHE_WORKER_PORTS
-     - Non-empty list of port numbers for LMCache workers. Required if ``enable_controller`` is true
+     - Non-empty list of port numbers for LMCache workers. Required if ``enable_controller`` is true. With vLLM data parallelism, the engine with local data-parallel rank ``r`` uses the ports starting at index ``r * n``, where ``n`` is the number of LMCache workers per engine (1 for MLA models unless ``lmcache_worker_ids`` is set, otherwise the TP x PP world size), so a host needs ``n`` ports per local engine. Startup fails with an error if the list is too short
 
 Disaggregated Prefill Configurations
 -------------------------------------------
