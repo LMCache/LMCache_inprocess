@@ -53,7 +53,7 @@ Basic cache settings that control the core functionality of LMCache.
      - Maximum disk cache size in GB. Default: 0.0
    * - remote_url
      - LMCACHE_REMOTE_URL
-     - Remote storage URL. Format: "protocol://host:port".
+     - Remote storage URL. Format: "protocol://host:port". ``{rank}`` in the URL is replaced with the worker's rank (``worker_id``), so each worker can use its own remote instance, e.g. ``resp://valkey-{rank}.ns.svc.cluster.local:6379``; reconnects keep the same instance. Use it only when every worker reads and writes its own chunks: for MLA models with ``remote_enable_mla_worker_id_as0`` (the default), workers other than 0 do not store and read the chunks of worker 0, so they connect to the instance of rank 0. ``{rank}`` is not replaced when the URL is read by a storage plugin (``plugin://``).
    * - remote_serde
      - LMCACHE_REMOTE_SERDE
      - Serialization format. Values: "naive" or "cachegen". Default: "naive"
