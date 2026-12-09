@@ -98,7 +98,7 @@ Basic cache settings that control the core functionality of LMCache.
      - List of storage backend names to search when retrieving or looking up KV caches. When specified, only the listed backends are searched. Valid values are the backend class names registered in the storage manager, including: ``"LocalCPUBackend"``, ``"LocalDiskBackend"``, ``"RemoteBackend"``, ``"PDBackend"``, ``"P2PBackend"``, ``"GdsBackend"``, etc, and any storage plugin backends. Default: null (search all active backends)
    * - extra_config
      - LMCACHE_EXTRA_CONFIG={"key": value, ...}
-     - Additional configuration as JSON dict. For NUMA manual mode, include "gpu_to_numa_mapping": {gpu_id: numa_node, ...}. Default: {}
+     - Additional configuration as JSON dict. For NUMA manual mode, include "gpu_to_numa_mapping": {gpu_id: numa_node, ...}. ``"store_skip_chunks_in_local_cpu": true`` makes a store skip the chunks the local CPU backend already holds instead of copying them from the GPU again; this applies only when ``store_location`` is unset or ``"LocalCPUBackend"``, and is ignored for any other store location. A skipped chunk is not written to any other backend by that store, so a disk or remote tier that does not hold the chunk is not filled by it. This includes a tier that evicted the chunk, a chunk that was copied into the local CPU backend from the remote or P2P backend on a retrieve (such a chunk never reaches the disk backend), and a chunk stored while a backend was bypassed as unhealthy. The check does not pin the chunk, so a chunk evicted from the local CPU backend right after the check is not stored again by that store. Default: {}
 
 Lazy Memory Allocator Configurations
 ------------------------------------

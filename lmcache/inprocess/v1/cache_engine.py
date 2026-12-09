@@ -195,6 +195,11 @@ class LMCacheEngine:
         self.store_location = config.store_location
         self.retrieve_locations = config.retrieve_locations
 
+        # Opt-in: a store skips the chunks the local CPU backend already holds
+        self.store_skip_chunks_in_local_cpu = bool(
+            config.get_extra_config_value("store_skip_chunks_in_local_cpu", False)
+        )
+
         self.num_layers = metadata.kv_shape[0]
         self.fmt = None
         if self.use_layerwise:
@@ -475,6 +480,20 @@ class LMCacheEngine:
         if request_configs is not None and len(request_configs) != 0:
             assert isinstance(request_configs, dict)
 
+        # Opt-in: a chunk the local CPU backend already holds is not copied
+        # from the GPU again. Other backends are not given the chunk by this
+        # request either, so this only applies when the store targets all
+        # backends or the local CPU backend alone. The check does not pin the
+        # chunk: one evicted right after it is not stored by this request.
+        held_chunks_backend = None
+        if self.store_skip_chunks_in_local_cpu and self.store_location in (
+            None,
+            "LocalCPUBackend",
+        ):
+            held_chunks_backend = self.storage_manager.storage_backends.get(
+                "LocalCPUBackend"
+            )
+
         with store_stats.profile_process_tokens():
             prev_key = 0
             for start, end, key in self.token_database.process_tokens(
@@ -494,6 +513,14 @@ class LMCacheEngine:
                     logger.debug(
                         "Skipping empty token range [%d, %d) during store", start, end
                     )
+                    continue
+
+                if held_chunks_backend is not None and held_chunks_backend.contains(
+                    key
+                ):
+                    if self.kv_events_enabled:
+                        # Keep the parent chain of the chunks that follow.
+                        prev_key = key.chunk_hash
                     continue
 
                 # Allocate the memory object
@@ -558,6 +585,8 @@ class LMCacheEngine:
 
         # memory_objs might be empty, directly return to avoid sending tokens
         if not memory_objs:
+            # Finish the request, or its stats entry is kept forever.
+            self.stats_monitor.on_store_finished(store_stats, 0)
             return
 
         with store_stats.profile_from_gpu():
