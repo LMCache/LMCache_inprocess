@@ -8,7 +8,14 @@ from fastapi import APIRouter
 
 # First Party
 from lmcache.v1.multiprocess.http_apis import common as shared_common
-from lmcache.v1.utils.router_discovery import discover_api_routers
+
+# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.router_discovery import discover_api_routers
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.utils.router_discovery import discover_api_routers
 
 APICategory = Literal["common", "vllm", "controller"]
 
