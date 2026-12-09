@@ -291,6 +291,10 @@ class ReqMeta:
     disagg_spec: Optional[DisaggSpec] = None
     # the configs of the request
     request_configs: Optional[dict] = None
+    # vLLM block ids allocated to the request, used to report failed loads
+    # for token ranges the (chunk-truncated) slot mapping does not cover.
+    # Only filled for requests that are scheduled to load.
+    block_ids: list[int] = field(default_factory=list)
 
     @staticmethod
     def from_request_tracker(
@@ -430,6 +434,11 @@ class ReqMeta:
             load_spec=load_spec,
             disagg_spec=tracker.disagg_spec,
             request_configs=tracker.request_configs,
+            block_ids=(
+                list(tracker.allocated_block_ids)
+                if load_spec is not None and load_spec.can_load
+                else []
+            ),
         )
 
 
@@ -591,6 +600,9 @@ class LMCacheConnectorV1Impl:
             )
         )
         self._invalid_block_ids: set[int] = set()
+        # Scheduler side: requests whose KV load from LMCache failed. They
+        # recompute instead of being promised the same chunks again.
+        self._load_failed_req_ids: set[str] = set()
 
     def _check_legacy_register_kv_caches(self) -> None:
         """Check for legacy connector without register_kv_caches implementation."""
@@ -897,7 +909,58 @@ class LMCacheConnectorV1Impl:
                         ret_token_mask,
                         slot_mapping[:lmcache_cached_tokens],
                     )
+                    # Tokens promised past the load token list (truncated to
+                    # whole saved chunks) are never retrieved, and neither the
+                    # masks nor the slot mapping can name their blocks. Report
+                    # them from the request's block ids so vLLM recomputes
+                    # them.
+                    tail_start = max(request.load_spec.vllm_cached_tokens, len(tokens))
+                    if tail_start < lmcache_cached_tokens:
+                        tail_blocks = self._blocks_in_token_range(
+                            request.block_ids, tail_start, lmcache_cached_tokens
+                        )
+                        logger.warning(
+                            "Request %s: promised tokens [%d, %d) are past the "
+                            "%d-token load list; marking %d block(s) invalid",
+                            request.req_id,
+                            tail_start,
+                            lmcache_cached_tokens,
+                            len(tokens),
+                            len(tail_blocks),
+                        )
+                        missing_blocks |= tail_blocks
                     self._invalid_block_ids.update(missing_blocks)
+
+    def _blocks_in_token_range(
+        self, block_ids: list[int], start: int, end: int
+    ) -> set[int]:
+        """Return the vLLM block ids holding tokens [start, end) of a request.
+
+        Args:
+            block_ids: the block ids allocated to the request, in token order.
+            start: the first token of the range.
+            end: one past the last token of the range.
+
+        Returns:
+            The ids of the blocks that hold the range. Blocks the range needs
+            past the end of ``block_ids`` cannot be named: they are left out
+            and an error is logged.
+        """
+        if end <= start:
+            return set()
+        first = start // self._block_size
+        last = cdiv(end, self._block_size)
+        if last > len(block_ids):
+            logger.error(
+                "Tokens [%d, %d) need blocks [%d, %d) but the request has only "
+                "%d block(s); the missing ones cannot be reported",
+                start,
+                end,
+                first,
+                last,
+                len(block_ids),
+            )
+        return set(block_ids[first:last])
 
     def record_failed_blocks(
         self,
@@ -1402,6 +1465,16 @@ class LMCacheConnectorV1Impl:
         if self.lookup_client is None:
             return 0
 
+        if req_id in self._load_failed_req_ids:
+            # A resumed request must have a load spec: record one that loads
+            # nothing.
+            self.load_specs[req_id] = LoadSpec(
+                vllm_cached_tokens=num_computed_tokens,
+                lmcache_cached_tokens=num_computed_tokens,
+                can_load=False,
+            )
+            return 0
+
         if (
             num_external_hit_tokens := self.lookup_client.lookup_cache(lookup_id=req_id)
         ) != -1:
@@ -1640,6 +1713,9 @@ class LMCacheConnectorV1Impl:
 
         for finished_req_id in scheduler_output.finished_req_ids:
             self._request_trackers.pop(finished_req_id, None)
+            # A failed load can be reported after request_finished, while the
+            # tracker is still here.
+            self._load_failed_req_ids.discard(finished_req_id)
             self._unfinished_requests.pop(finished_req_id, None)
 
         # We should load KV for:
@@ -1858,11 +1934,36 @@ class LMCacheConnectorV1Impl:
         return meta
 
     @_lmcache_nvtx_annotate
+    def record_load_failures(self, invalid_block_ids: set[int]) -> None:
+        """Mark the requests that own blocks whose KV load failed.
+
+        Scheduler side. A marked request is not promised LMCache tokens again:
+        ``get_num_new_matched_tokens`` returns 0 for it, so it recomputes on
+        every later resume, also the chunks that are still loadable. The mark
+        is dropped when the request finishes.
+
+        Args:
+            invalid_block_ids: the vLLM block ids that failed to load, as
+                reported by the workers. Ids owned by no tracked request are
+                ignored. May be called repeatedly with the same ids.
+        """
+        for req_id, tracker in self._request_trackers.items():
+            if req_id in self._load_failed_req_ids:
+                continue
+            if not invalid_block_ids.isdisjoint(tracker.allocated_block_ids):
+                self._load_failed_req_ids.add(req_id)
+                logger.warning(
+                    "Request %s: KV load from LMCache failed, recomputing "
+                    "instead of loading it again",
+                    req_id,
+                )
+
     def request_finished(
         self,
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        self._load_failed_req_ids.discard(request.request_id)
         # Layerwise save uses request-scoped generators. If request finishes
         # without entering wait_for_save (abort/error/evict path), make sure
         # we release the generator entry to avoid leaking state.

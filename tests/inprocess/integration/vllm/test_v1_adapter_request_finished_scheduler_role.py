@@ -140,6 +140,7 @@ def _make_connector(
     )
     connector.async_loading = async_loading
     connector.use_layerwise = False
+    connector._load_failed_req_ids = set()
     connector.config = SimpleNamespace(
         get_extra_config_value=lambda key, default: default
     )

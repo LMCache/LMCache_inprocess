@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vllm.attention.backends.abstract import AttentionMetadata
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -191,6 +192,19 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
         return self._lmcache_engine.build_connector_meta(scheduler_output)
+
+    def update_connector_output(self, connector_output: "KVConnectorOutput"):
+        """
+        Update KVConnector state from worker-side connectors output.
+
+        Args:
+            connector_output (KVConnectorOutput): the worker-side
+                connectors output.
+        """
+        # Older vLLM versions do not report invalid block ids.
+        invalid_block_ids = getattr(connector_output, "invalid_block_ids", None)
+        if invalid_block_ids:
+            self._lmcache_engine.record_load_failures(invalid_block_ids)
 
     def request_finished(
         self,

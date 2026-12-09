@@ -39,6 +39,13 @@ class FullSyncCommand(HeartbeatCommand, tag="full_sync"):
         )
 
         sender = worker._get_full_sync_sender()
+        if sender is None:
+            # Storage is not created yet, so there is nothing to sync; keys
+            # stored later reach the controller as incremental events. The
+            # controller also asks again on later heartbeats while its
+            # need_full_sync_all flag is set.
+            logger.debug("Storage is not initialized yet, skipping full sync")
+            return
 
         # Check if full sync is already in progress
         if sender.is_syncing:
