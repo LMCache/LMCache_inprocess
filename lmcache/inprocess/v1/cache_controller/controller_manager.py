@@ -26,7 +26,6 @@ from lmcache.inprocess.v1.rpc_utils import (
     get_zmq_socket,
 )
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.rpc_utils import get_ip
 
 from lmcache.inprocess.v1.cache_controller.message import (  # isort: skip
     BatchedKVOperationMsg,
@@ -57,6 +56,14 @@ from lmcache.inprocess.v1.cache_controller.message import (  # isort: skip
     WorkerReqMsg,
     WorkerReqRetMsg,
 )
+
+# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.rpc_utils import get_ip
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.rpc_utils import get_ip
 
 logger = init_logger(__name__)
 

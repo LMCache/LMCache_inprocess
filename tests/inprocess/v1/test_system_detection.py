@@ -3,7 +3,13 @@
 # First Party
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.system_detection import NUMADetector
-from lmcache.v1.system_detection import NUMAMapping
+
+try:
+    # First Party
+    from lmcache.v1.common.system_detection import NUMAMapping
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.system_detection import NUMAMapping
 
 
 def test_manual_numa_mapping_uses_shared_type() -> None:
