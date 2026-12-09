@@ -13,6 +13,7 @@ import torch
 from lmcache import torch_dev, torch_device_type
 from lmcache.inprocess.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.inprocess.utils import CacheEngineKey
+from lmcache.inprocess.v1 import pcp_shard
 from lmcache.inprocess.v1.cache_controller.message import OpType
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.memory_allocators.paged_cpu_gpu_memory_allocator import (
@@ -358,6 +359,14 @@ class LocalCPUBackend(AllocatorBackendInterface):
         # Effective memory: min(configured_size, available_memory - reserve_size)
         if system_available_memory_gb > 0:
             max_usable_memory = max(0, system_available_memory_gb - reserve_cpu_size)
+            # PCP shard mode: every rank on this node allocates, so each gets
+            # its share of the node's memory.
+            if metadata is not None and pcp_shard.shard_store_enabled(
+                config, metadata.use_mla, metadata.world_size
+            ):
+                max_usable_memory = max_usable_memory / max(
+                    1, metadata.local_world_size
+                )
             effective_cpu_size = min(configured_cpu_size, max_usable_memory)
             logger.info(
                 "Adjusted CPU memory size from %.2f GB "
@@ -398,6 +407,14 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 cpu_size = config.get_extra_config_value(
                     "first_rank_max_local_cpu_size", cpu_size
                 )
+
+            # PCP shard mode: every rank holds its own chunks, so the configured
+            # size (a node's total) is split over the ranks on this node.
+            if pcp_shard.shard_store_enabled(
+                config, metadata.use_mla, metadata.world_size
+            ):
+                cpu_size = config.max_local_cpu_size / max(1, metadata.local_world_size)
+                logger.info("PCP shard store: L1 size per rank: %.2f GB", cpu_size)
 
         # Detect the numa mapping
         numa_mapping = NUMADetector.get_numa_mapping(config)
