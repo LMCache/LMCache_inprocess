@@ -25,7 +25,9 @@ from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInter
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
 from lmcache.inprocess.v1.offload_server.zmq_server import ZMQOffloadServer
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
+from lmcache.v1.server_common.plugin.runtime_plugin_launcher import (
+    RuntimePluginLauncher,
+)
 
 if TYPE_CHECKING:
     # First Party
