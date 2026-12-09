@@ -12,6 +12,7 @@ import zmq
 # First Party
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config_base import _to_bool
 from lmcache.inprocess.v1.lookup_client.abstract_client import LookupClientInterface
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import (
     LookupCleanupMsg,
@@ -36,6 +37,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
     ZMQ-based lookup client that communicates with a lookup server.
 
     Related extra_config:
+    - lookup_backoff_time:
+        seconds the scheduler waits each time it polls a lookup that is
+        still in progress, default 0.01.
+    - lookup_backoff_once_per_pass:
+        the scheduler polls every waiting request in each scheduling pass,
+        and by default waits lookup_backoff_time for each of them. If true,
+        it waits at most once between two end_scheduling_pass() calls,
+        default False.
     - lookup_server_worker_ids:
         is a config to control create lookup server on some workers.
         if mla is not enabled, default is [];
@@ -155,6 +164,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             self.lookup_backoff_time = float(
                 config.extra_config.get("lookup_backoff_time", self.lookup_backoff_time)
             )
+        self.backoff_once_per_pass = _to_bool(
+            config.get_extra_config_value("lookup_backoff_once_per_pass", False)
+        )
+        # Whether the current scheduling pass has already waited
+        self._backed_off_this_pass = False
 
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
         """
@@ -173,7 +187,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 first_lookup_time = self.first_lookup_time.get(lookup_id)
                 if first_lookup_time is None:
                     return 0
-                time.sleep(self.lookup_backoff_time)
+                self._backoff()
                 if (
                     time.time() - first_lookup_time
                 ) * 1000 > self.config.lookup_timeout_ms:
@@ -220,7 +234,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         for i in range(self.world_size):
             self.push_sockets[i].send(msg_buf, copy=False)
-        time.sleep(self.lookup_backoff_time)
+        self._backoff()
         return None
 
     def process_responses_from_workers(self):
@@ -259,6 +273,17 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
     def cancel_lookup(self, lookup_id: str) -> None:
         """Mark lookup as aborted. Cleanup will happen after task finishes."""
         self.aborted_lookups.add(lookup_id)
+
+    def end_scheduling_pass(self) -> None:
+        self._backed_off_this_pass = False
+
+    def _backoff(self) -> None:
+        """Wait before the scheduler polls again, at most once per pass."""
+        if self.backoff_once_per_pass:
+            if self._backed_off_this_pass:
+                return
+            self._backed_off_this_pass = True
+        time.sleep(self.lookup_backoff_time)
 
     def _cleanup_finished_aborted_lookups(self) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""

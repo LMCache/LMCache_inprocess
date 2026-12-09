@@ -97,6 +97,21 @@ Architecture (Worker Side)
        style G fill:#dfd,stroke:#333,stroke-width:1px
 
 
+Scheduler Backoff
+-----------------
+
+While a lookup is in progress, the scheduler polls it in every scheduling pass and waits before it polls again. Two ``extra_config`` keys control the wait:
+
+- ``lookup_backoff_time``: seconds to wait, default ``0.01``.
+- ``lookup_backoff_once_per_pass``: by default the scheduler waits ``lookup_backoff_time`` for each request it polls and for each new lookup it sends, so a pass with 64 waiting requests waits 0.64 s. If ``true``, a pass waits once, whatever the number of waiting requests. Default ``false``.
+
+.. code-block:: yaml
+
+    enable_async_loading: true
+    extra_config:
+      lookup_backoff_time: 0.01
+      lookup_backoff_once_per_pass: true
+
 Benefits
 --------
 
