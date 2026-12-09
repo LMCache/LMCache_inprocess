@@ -17,17 +17,17 @@ the accelerator pipelines install and test against.
 
 ## Install
 
-Install a compatible LMCache build first, then this package:
+Install this package with its LMCache dependency:
 
 ```bash
-python -m pip install 'lmcache>=0.5.9.dev0'
 python -m pip install lmcache_inprocess
 ```
 
-To run on the rolling LMCache nightly CUDA 13.0 wheels instead of a release:
+If PyPI does not have a compatible LMCache release yet, use the rolling
+LMCache nightly CUDA 13.0 wheels:
 
 ```bash
-uv pip install lmcache --pre \
+uv pip install 'lmcache>=0.5.10.dev53' --pre \
   --extra-index-url https://download.pytorch.org/whl/cu130 \
   --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/nightly \
   --index-strategy unsafe-best-match
@@ -53,9 +53,8 @@ operations; CPU validation uses `NO_GPU_EXT=1`.
 - Import namespace: `lmcache.inprocess`
 - Compatibility imports: `lmcache.integration.vllm.vllm_v1_adapter` and
   `lmcache.integration.tensorrt_llm.tensorrt_adapter`
-- Base dependency: `lmcache>=0.5.9.dev0` (LMCache v0.5.9rc1 or later, or a
-  nightly `0.5.9.devN` wheel; v0.5.8 and earlier use the old shared-module
-  layout and are not supported)
+- Base dependency: `lmcache>=0.5.10.dev53`, the first Core revision with
+  `RuntimePluginLauncher` under `lmcache.v1.server_common.plugin`
 - Python: 3.10 through 3.14
 - Supported source of shared native extensions: the installed `lmcache` package
 
