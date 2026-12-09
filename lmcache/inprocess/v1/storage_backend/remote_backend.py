@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections import OrderedDict
 from concurrent.futures import Future, TimeoutError
-from typing import Any, Callable, List, Optional, Sequence, Set
+from typing import Any, Callable, List, Optional, Sequence, Set, Tuple
 import asyncio
 import threading
 import time
@@ -27,6 +28,11 @@ from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.memory_management import MemoryObj
 
 logger = init_logger(__name__)
+
+# Bound on the number of remembered writes (remote_put_dedup_ttl_secs). At the
+# bound the records take about 65 MB, their keys included (tracemalloc,
+# CPython 3.12).
+_MAX_RECENT_PUTS = 200_000
 
 
 class RemoteBackend(StorageBackendInterface):
@@ -105,6 +111,14 @@ class RemoteBackend(StorageBackendInterface):
         self._get_blocking_failed_count = 0
         self._put_failed_count = 0
 
+        # Opt-in: do not write a chunk again while a write of it is in flight
+        # or within this many seconds of a successful one. 0 disables it.
+        self._put_dedup_ttl = float(
+            config.get_extra_config_value("remote_put_dedup_ttl_secs", 0)
+        )
+        # key -> time.monotonic() of its last successful write, oldest first
+        self._recent_puts: OrderedDict[CacheEngineKey, float] = OrderedDict()
+
         self._setup_metrics()
 
     def _setup_metrics(self) -> None:
@@ -175,16 +189,19 @@ class RemoteBackend(StorageBackendInterface):
             key = key.with_new_worker_id(0)
 
         try:
+            lookup_start = time.monotonic()
             if self.config.extra_config is not None and self.config.extra_config.get(
                 "use_exists_sync", False
             ):
-                return self.connection.exists_sync(key)
+                res = self.connection.exists_sync(key)
             else:
                 future = asyncio.run_coroutine_threadsafe(
                     self.connection.exists(key), self.loop
                 )
                 res = future.result()
-                return res
+            if not res:
+                self._forget_puts([key], before=lookup_start)
+            return res
         except Exception as e:
             logger.warning("Remote connection failed in contains: %s", e)
             logger.warning("Returning False")
@@ -200,13 +217,22 @@ class RemoteBackend(StorageBackendInterface):
             return 0
 
         if not self.connection.support_batched_contains():
-            return super().batched_contains(keys, pin)
+            lookup_start = time.monotonic()
+            num_hit = super().batched_contains(keys, pin)
+            # contains() stops at the first miss, see below.
+            self._forget_puts(keys[num_hit:], before=lookup_start)
+            return num_hit
 
         if self._mla_worker_id_as0_mode:
             keys = [key.with_new_worker_id(0) for key in keys]
 
         try:
-            return self.connection.batched_contains(keys)
+            lookup_start = time.monotonic()
+            num_hit = self.connection.batched_contains(keys)
+            # The lookup stops at the first miss and says nothing about the
+            # keys after it.
+            self._forget_puts(keys[num_hit:], before=lookup_start)
+            return num_hit
         except Exception as e:
             logger.warning("Remote connection failed in batched_contains: %s", e)
             return 0
@@ -215,9 +241,84 @@ class RemoteBackend(StorageBackendInterface):
         with self.lock:
             return key in self.put_tasks
 
-    def put_callback(self, future: Future, key: CacheEngineKey):
+    def _written_recently(self, key: CacheEngineKey, now: float) -> bool:
+        """Whether `key` was written within the dedup TTL. Call with the lock."""
+        written_at = self._recent_puts.get(key)
+        return written_at is not None and now - written_at <= self._put_dedup_ttl
+
+    def _forget_puts(
+        self,
+        keys: Sequence[CacheEngineKey],
+        before: Optional[float] = None,
+    ) -> None:
+        """
+        The remote store does not have `keys` (evicted, expired or removed
+        there), or it is not known whether it does: allow writing them again.
+
+        :param before: time.monotonic() at which the lookup that reported the
+            keys missing started. A write that finished after that is kept:
+            the lookup may have been answered before the write arrived.
+        """
+        if self._put_dedup_ttl <= 0:
+            return
         with self.lock:
-            self.put_tasks.discard(key)
+            for key in keys:
+                written_at = self._recent_puts.get(key)
+                if written_at is not None and (before is None or written_at < before):
+                    del self._recent_puts[key]
+
+    def _finish_puts(self, keys: Sequence[CacheEngineKey], written: bool) -> None:
+        """
+        Mark `keys` as no longer being written and, if the write succeeded,
+        remember it. Both happen under one lock acquisition, so no other
+        thread sees a written key as neither in flight nor written.
+        """
+        with self.lock:
+            self.put_tasks.difference_update(keys)
+            if not written or self._put_dedup_ttl <= 0:
+                return
+            now = time.monotonic()
+            # Last chunk first, so that the size bound drops the record of a
+            # suffix before the record of its prefix.
+            for key in reversed(keys):
+                self._recent_puts[key] = now
+                self._recent_puts.move_to_end(key)
+            # The records are ordered by write time: drop the expired ones
+            # from the front, then enforce the bound.
+            while self._recent_puts:
+                oldest = next(iter(self._recent_puts.values()))
+                if (
+                    now - oldest <= self._put_dedup_ttl
+                    and len(self._recent_puts) <= _MAX_RECENT_PUTS
+                ):
+                    break
+                self._recent_puts.popitem(last=False)
+
+    def _reserve_puts(
+        self,
+        keys: Sequence[CacheEngineKey],
+        memory_objs: List[MemoryObj],
+    ) -> Tuple[List[CacheEngineKey], List[MemoryObj]]:
+        """
+        Drop the chunks that are being written or were written within the
+        dedup TTL, and mark the others as being written.
+        """
+        now = time.monotonic()
+        kept_keys: List[CacheEngineKey] = []
+        kept_objs: List[MemoryObj] = []
+        with self.lock:
+            for key, memory_obj in zip(keys, memory_objs, strict=False):
+                if key in self.put_tasks or self._written_recently(key, now):
+                    continue
+                self.put_tasks.add(key)
+                kept_keys.append(key)
+                kept_objs.append(memory_obj)
+        return kept_keys, kept_objs
+
+    def put_callback(self, future: Future, key: CacheEngineKey):
+        self._finish_puts(
+            [key], written=not future.cancelled() and future.exception() is None
+        )
         try:
             future.result()
         except Exception as e:
@@ -250,7 +351,11 @@ class RemoteBackend(StorageBackendInterface):
         if self._mla_worker_id_as0_mode:
             return create_immediate_empty_future()
 
-        if self.exists_in_put_tasks(key):
+        if self._put_dedup_ttl > 0:
+            # One locked check-and-reserve, as in the batched path.
+            if not self._reserve_puts([key], [memory_obj])[0]:
+                return create_immediate_empty_future()
+        elif self.exists_in_put_tasks(key):
             return create_immediate_empty_future()
 
         memory_obj.ref_count_up()
@@ -281,8 +386,9 @@ class RemoteBackend(StorageBackendInterface):
         """
         Callback function for batched put tasks.
         """
-        with self.lock:
-            self.put_tasks.difference_update(keys)
+        self._finish_puts(
+            keys, written=not future.cancelled() and future.exception() is None
+        )
 
     def batched_submit_put_task(
         self,
@@ -295,7 +401,9 @@ class RemoteBackend(StorageBackendInterface):
         Submit batched put tasks to store KV caches to remote storage.
 
         :param on_complete_callback: Optional callback invoked once per key
-            after that key's write completes (not once per batch).
+            after that key's write completes (not once per batch). It is not
+            invoked for a key that ``remote_put_dedup_ttl_secs`` leaves out of
+            the write (being written by another call, or written recently).
         """
         if self.connection is None:
             logger.warning(
@@ -306,6 +414,11 @@ class RemoteBackend(StorageBackendInterface):
             if self._mla_worker_id_as0_mode:
                 return
 
+            if self._put_dedup_ttl > 0:
+                keys, memory_objs = self._reserve_puts(keys, memory_objs)
+                if not keys:
+                    return
+
             # First, increment reference counts for all objects
             for memory_obj in memory_objs:
                 memory_obj.ref_count_up()
@@ -314,6 +427,10 @@ class RemoteBackend(StorageBackendInterface):
             try:
                 for memory_obj in memory_objs:
                     compressed_memory_objs.append(self.serializer.serialize(memory_obj))
+            except Exception:
+                # No write was submitted: these keys are not being written.
+                self._finish_puts(keys, written=False)
+                raise
             finally:
                 # Always decrement reference counts for all objects,
                 # regardless of whether serialization succeeded or failed
@@ -332,10 +449,15 @@ class RemoteBackend(StorageBackendInterface):
                                 "on_complete_callback failed for key %s: %s", key, e
                             )
 
-            future = asyncio.run_coroutine_threadsafe(
-                self.connection.batched_put(keys, compressed_memory_objs),  # type: ignore
-                self.loop,
-            )
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self.connection.batched_put(keys, compressed_memory_objs),  # type: ignore
+                    self.loop,
+                )
+            except Exception:
+                # No write was submitted: these keys are not being written.
+                self._finish_puts(keys, written=False)
+                raise
             future.add_done_callback(batched_done_callback)
         else:
             for key, memory_obj in zip(keys, memory_objs, strict=False):
@@ -370,6 +492,9 @@ class RemoteBackend(StorageBackendInterface):
 
         try:
             memory_obj = future.result(self.config.blocking_timeout_secs)
+            if memory_obj is None:
+                # The remote store does not have the key.
+                self._forget_puts([key])
         except Exception as e:
             if isinstance(e, TimeoutError):
                 logger.warning("get blocking timeout, trigger cancel the future task")
@@ -427,6 +552,14 @@ class RemoteBackend(StorageBackendInterface):
             )
             try:
                 memory_objs = future.result(self.config.blocking_timeout_secs)
+                # The remote store does not have the keys it returned None for.
+                self._forget_puts(
+                    [
+                        key
+                        for key, memory_obj in zip(keys, memory_objs, strict=False)
+                        if memory_obj is None
+                    ]
+                )
             except Exception as e:
                 if isinstance(e, TimeoutError):
                     logger.warning(
@@ -456,10 +589,13 @@ class RemoteBackend(StorageBackendInterface):
             ]
             memory_objs = []
             failed = False
-            for fut in futures:
+            for key, fut in zip(keys, futures, strict=True):
                 if not failed:
                     try:
                         memory_obj = fut.result(self.config.blocking_timeout_secs)
+                        if memory_obj is None:
+                            # The remote store does not have the key.
+                            self._forget_puts([key])
                     except Exception as e:
                         failed = True
                         if isinstance(e, TimeoutError):
@@ -532,12 +668,17 @@ class RemoteBackend(StorageBackendInterface):
             assert self.connection.support_batched_async_contains(), (
                 f"Connector {self.connection} does not support batched async contains"
             )
+            lookup_start = time.monotonic()
             # warning, this timeout will not actually stop the
             # scheduler from waiting for the result
-            return await asyncio.wait_for(
+            num_hit = await asyncio.wait_for(
                 self.connection.batched_async_contains(lookup_id, keys, pin),
                 self.config.blocking_timeout_secs,
             )
+            # The lookup stops at the first miss and says nothing about the
+            # keys after it.
+            self._forget_puts(keys[num_hit:], before=lookup_start)
+            return num_hit
         except asyncio.TimeoutError:
             logger.warning("batched_async_contains timed out")
             return 0
@@ -603,6 +744,8 @@ class RemoteBackend(StorageBackendInterface):
             logger.warning("Connection is None in remove, returning False")
             return False
 
+        # Removed or not, the key is no longer known to be in the remote store.
+        self._forget_puts([key])
         try:
             return self.connection.remove_sync(key)
         except Exception as e:
