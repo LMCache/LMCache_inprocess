@@ -349,6 +349,9 @@ class VLLMPagedMemGPUConnectorV2(GPUConnectorInterface):
              with -1s until the end of the matched prefix. The start and end
              should NEVER overlap with the prefix caching (which means the
              underlying CUDA kernel will never see -1 in slot_mapping)
+          3. On CUDA, this function blocks until the copy into memory_obj is
+             complete, so the caller can hand memory_obj off as soon as it
+             returns.
 
         :raises ValueError: If 'kvcaches' is not provided in kwargs,
         :raises AssertionError: If the memory object does not have a tensor.
@@ -400,11 +403,11 @@ class VLLMPagedMemGPUConnectorV2(GPUConnectorInterface):
                 )
                 memory_obj.tensor.copy_(tmp_gpu_buffer, non_blocking=True)
 
-        if not memory_obj.tensor.is_cuda:
-            # Force a synchronize if the target buffer is NOT CUDA device
-            # NOTE: for better performance, we may not want to sync for every
-            # memory object
-            self.store_stream.synchronize()
+        # NOTE: callers may hand memory_obj to consumers that do not wait on
+        # store_stream (e.g. RDMA from another thread), so always sync.
+        # For better performance, we may not want to sync for every memory
+        # object.
+        self.store_stream.synchronize()
 
         if self.use_mla:
             memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
@@ -584,6 +587,26 @@ class VLLMPagedMemGPUConnectorV3(GPUConnectorInterface):
 
     @_lmcache_nvtx_annotate
     def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """Load KV data for tokens [start, end) from the engine's paged GPU
+        KV cache into memory_obj, one tensor per layer group.
+
+        On CUDA, this function blocks until the copy into memory_obj is
+        complete, so the caller can hand memory_obj off as soon as it returns.
+
+        :param MemoryObj memory_obj: The memory object to store the data from
+            GPU.
+        :param int start: The starting index of the data in the corresponding
+            token sequence.
+        :param int end: The ending index of the data in the corresponding
+            token sequence.
+        :param kwargs: 'slot_mapping' (required), the full slot mapping of the
+            token sequence; 'kvcaches' (optional), the engine's KV cache
+            tensors, used to (re)initialize the connector's pointers.
+
+        :raises AssertionError: If memory_obj has no raw tensor, if
+            'slot_mapping' is missing from kwargs, or if the connector has
+            not been initialized with matching kvcaches.
+        """
         assert memory_obj.raw_tensor is not None
         assert "slot_mapping" in kwargs
 
@@ -635,11 +658,11 @@ class VLLMPagedMemGPUConnectorV3(GPUConnectorInterface):
                     assert memory_obj_tensor is not None
                     memory_obj_tensor.copy_(tmp_gpu_buffer, non_blocking=True)
 
-        if not memory_obj.raw_tensor.is_cuda:
-            # Force a synchronize if the target buffer is NOT CUDA device
-            # NOTE: for better performance, we may not want to sync for every
-            # memory object
-            self.store_stream.synchronize()
+        # NOTE: callers may hand memory_obj to consumers that do not wait on
+        # store_stream (e.g. RDMA from another thread), so always sync.
+        # For better performance, we may not want to sync for every memory
+        # object.
+        self.store_stream.synchronize()
 
         if self.use_mla:
             memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
