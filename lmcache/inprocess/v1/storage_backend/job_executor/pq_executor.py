@@ -10,8 +10,25 @@ import itertools
 from lmcache.inprocess.v1.storage_backend.job_executor.base_executor import (
     BaseJobExecutor,
 )
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.memory_management import MemoryObj
+
+logger = init_logger(__name__)
 
 _SENTINEL = object()
+
+
+def _release_undelivered(result: Any) -> None:
+    """Release the MemoryObjs in a job result that no caller will receive.
+
+    Args:
+        result: The job's return value. Only a MemoryObj, or a list/tuple
+            holding MemoryObjs, is released; anything else is ignored.
+    """
+    objs = result if isinstance(result, (list, tuple)) else (result,)
+    for obj in objs:
+        if isinstance(obj, MemoryObj):
+            obj.ref_count_down()
 
 
 class AsyncPQExecutor(BaseJobExecutor):
@@ -52,7 +69,19 @@ class AsyncPQExecutor(BaseJobExecutor):
         priority = kwargs.pop("priority", 0)
         done: asyncio.Future[Any] = self.loop.create_future()
         await self._queue.put((priority, next(self._counter), fn, args, kwargs, done))
-        return await done
+        try:
+            return await done
+        except CancelledError:
+            # Cancelled after the worker stored the result but before this
+            # coroutine resumed: nobody else holds the result.
+            if done.done() and not done.cancelled() and done.exception() is None:
+                _release_undelivered(done.result())
+            raise
+
+    async def _run_job(
+        self, fn: Callable[..., Any], args: Any, kwargs: dict[str, Any]
+    ) -> Any:
+        return await fn(*args, **kwargs)
 
     async def _worker(self):
         while True:
@@ -78,11 +107,34 @@ class AsyncPQExecutor(BaseJobExecutor):
                 break
 
             _, _, fn, args, kwargs, done = item
+            if done.done():
+                # The caller already gave up (e.g. its asyncio.wait_for timed
+                # out and cancelled `done`): skip the job.
+                self._queue.task_done()
+                continue
             try:
-                result = await fn(*args, **kwargs)
-                done.set_result(result)
+                result = await self._run_job(fn, args, kwargs)
+                # `done` may have been cancelled while the job ran. Resolving a
+                # cancelled future raises InvalidStateError, which would end
+                # this worker; once every worker is gone, all queued jobs wait
+                # forever.
+                if not done.done():
+                    done.set_result(result)
+                else:
+                    logger.debug(
+                        "Job %s finished after its caller left; releasing its result",
+                        getattr(fn, "__name__", fn),
+                    )
+                    _release_undelivered(result)
             except Exception as e:
-                done.set_exception(e)
+                if not done.done():
+                    done.set_exception(e)
+                else:
+                    logger.debug(
+                        "Job %s failed after its caller left: %s",
+                        getattr(fn, "__name__", fn),
+                        e,
+                    )
             finally:
                 # decrement task count
                 # join needs to wait until task count is zero
@@ -158,39 +210,10 @@ class AsyncPQThreadPoolExecutor(AsyncPQExecutor):
             )
         self._closed = False
 
-    async def _worker(self):
-        while True:
-            try:
-                item = await self._queue.get()
-            except GeneratorExit:
-                # GeneratorExit means the generator/coroutine is being closed,
-                # likely during interpreter shutdown.
-                # Just exit without calling task_done()
-                break
-            except CancelledError:
-                # Task cancellation, we should exit cleanly
-                break
-            except Exception:
-                # Any other exception, break the loop
-                break
-
-            # Detect sentinel both as raw object and wrapped tuple
-            if item is _SENTINEL or (
-                isinstance(item, tuple) and len(item) >= 3 and item[2] is _SENTINEL
-            ):
-                self._queue.task_done()
-                break
-
-            _, _, fn, args, kwargs, done = item
-            try:
-                result = await asyncio.to_thread(fn, *args, **kwargs)
-                done.set_result(result)
-            except Exception as e:
-                done.set_exception(e)
-            finally:
-                # decrement task count
-                # join needs to wait until task count is zero
-                self._queue.task_done()
+    async def _run_job(
+        self, fn: Callable[..., Any], args: Any, kwargs: dict[str, Any]
+    ) -> Any:
+        return await asyncio.to_thread(fn, *args, **kwargs)
 
     async def shutdown_async(self, wait: bool = True) -> None:
         """Async shutdown — safe to call from a coroutine on the event loop.
