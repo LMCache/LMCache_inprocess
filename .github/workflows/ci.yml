@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LMCACHE_PINNED_REVISION: d1823b1e575b35f379c0faa3ea1cfc2cd690578f
+  LMCACHE_PINNED_REVISION: 6d82647e9a978de6df33b8809a33ea89d98d64c2
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
@@ -49,7 +49,7 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.13"]
         lmcache_ref:
-          - d1823b1e575b35f379c0faa3ea1cfc2cd690578f
+          - 6d82647e9a978de6df33b8809a33ea89d98d64c2
         include:
           - python: "3.12"
             lmcache_ref: dev
