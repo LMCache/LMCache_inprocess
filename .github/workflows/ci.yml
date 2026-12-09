@@ -52,6 +52,8 @@ jobs:
           - 6d82647e9a978de6df33b8809a33ea89d98d64c2
         include:
           - python: "3.12"
+            lmcache_ref: v0.5.9
+          - python: "3.12"
             lmcache_ref: dev
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1

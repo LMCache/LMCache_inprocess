@@ -25,6 +25,12 @@
   first compatible development build's version as the lower bound. Check
   the built Core wheel metadata because earlier builds from the same
   development series can lack the API.
+- Keep `lmcache_inprocess` installable against LMCache v0.5.9, the dependency
+  lower bound. When LMCache `dev` moves a module this package imports, import
+  the new path first and fall back to the old one on `ModuleNotFoundError`,
+  with a comment naming the upstream PR, rather than raising the bound. The
+  `Smoke (3.12, v0.5.9)` CI job guards this. Remove a fallback only when the
+  bound moves to a final release that has the new path.
 - `UPSTREAM_REVISION` is a key/value manifest; CI installers must read the
   `revision=<40-character-sha>` entry rather than treating its first line as
   the revision.

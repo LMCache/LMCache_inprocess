@@ -8,9 +8,6 @@ import torch
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,
@@ -25,6 +22,18 @@ try:
 except ModuleNotFoundError:
     # First Party
     from lmcache.v1.system_detection import NUMAMapping
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
+        PagedTensorMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
+        PagedTensorMemoryAllocator,
+    )
 
 
 class PagedCpuGpuMemoryAllocator(MemoryAllocatorInterface):

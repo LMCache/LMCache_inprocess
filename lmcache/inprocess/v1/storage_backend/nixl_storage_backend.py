@@ -73,10 +73,6 @@ from lmcache.inprocess.v1.storage_backend.path_sharder import PathSharder
 from lmcache.inprocess.v1.transfer_channel.transfer_utils import get_correct_device
 from lmcache.integration.vllm.utils import get_size_bytes
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -89,6 +85,22 @@ from lmcache.v1.memory_management import (
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+        MixedMemoryAllocator,
+    )
+    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
+        PagedTensorMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
+    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
+        PagedTensorMemoryAllocator,
+    )
 
 logger = init_logger(__name__)
 

@@ -29,8 +29,6 @@ from lmcache.v1.common.utils import (
     get_page_buffer_size,
     normalize_kv_and_discover_format,
 )
-from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -44,6 +42,20 @@ import lmcache.lmcache_native as lmcache_native
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.metadata import LMCacheMetadata
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
+        GPUMemoryAllocator,
+    )
+    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+        LazyMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
+    from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 
 logger = init_logger(__name__)
 

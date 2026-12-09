@@ -16,12 +16,21 @@ from lmcache.inprocess.v1.storage_backend import (
     local_cpu_backend as local_cpu_backend_module,
 )
 from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
 from tests.inprocess.utils import create_test_memory_obj
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+        MixedMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 
 class MockLookupServer:

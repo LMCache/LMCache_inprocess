@@ -34,9 +34,16 @@ if TYPE_CHECKING:
     from lmcache.inprocess.v1.manager import LMCacheManager
     from lmcache.inprocess.v1.metadata import LMCacheMetadata
     from lmcache.inprocess.v1.offload_server.zmq_server import ZMQOffloadServer
-    from lmcache.v1.server_common.plugin.runtime_plugin_launcher import (
-        RuntimePluginLauncher,
-    )
+
+    # LMCache#7217 moved this module; fall back to the v0.5.9 layout.
+    try:
+        # First Party
+        from lmcache.v1.server_common.plugin.runtime_plugin_launcher import (
+            RuntimePluginLauncher,
+        )
+    except ModuleNotFoundError:
+        # First Party
+        from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
 
 logger = init_logger(__name__)
 

@@ -31,9 +31,18 @@ from lmcache.inprocess.v1.storage_backend.nixl_storage_backend import (
     NixlStorageConfig,
 )
 from lmcache.inprocess.v1.transfer_channel.transfer_utils import get_correct_device
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
+        PagedTensorMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
+        PagedTensorMemoryAllocator,
+    )
 
 # Scratch directory for cuFile-backed GDS probes and tests.
 _TEST_TMPDIR = os.environ.get("LMCACHE_TEST_TMPDIR") or None

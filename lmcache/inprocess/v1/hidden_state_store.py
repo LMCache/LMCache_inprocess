@@ -20,7 +20,6 @@ from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.token_database import TokenDatabase
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -29,6 +28,16 @@ from lmcache.v1.memory_management import (
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.storage_backend.storage_manager import StorageManager
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+        MixedMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 logger = init_logger(__name__)
 

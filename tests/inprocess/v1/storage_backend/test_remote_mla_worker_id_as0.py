@@ -83,10 +83,17 @@ def test_remote_mla_worker_id_as0(mock_stream):
     )
 
     # Create memory allocator and local backend
-    # First Party
-    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
-        AdHocMemoryAllocator,
-    )
+    # LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+    try:
+        # First Party
+        from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+            AdHocMemoryAllocator,
+        )
+    except ModuleNotFoundError:
+        # First Party
+        from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
+            AdHocMemoryAllocator,
+        )
 
     pin_allocator = AdHocMemoryAllocator()
     local_cpu_backend = LocalCPUBackend(

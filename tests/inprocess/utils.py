@@ -22,7 +22,6 @@ from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.inprocess.v1.gpu_connector.gpu_connectors import VLLMPagedMemGPUConnectorV2
 from lmcache.inprocess.v1.metadata import LMCacheMetadata
-from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -32,6 +31,18 @@ from tests.v1.utils import check_paged_kv_cache_equal as check_paged_kv_cache_eq
 from tests.v1.utils import (
     generate_kv_cache_paged_list_tensors as generate_kv_cache_paged_list_tensors,
 )
+
+# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
+try:
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
+except ModuleNotFoundError:
+    # First Party
+    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
+        AdHocMemoryAllocator,
+    )
 
 
 def _probe_cufile_register() -> bool:
