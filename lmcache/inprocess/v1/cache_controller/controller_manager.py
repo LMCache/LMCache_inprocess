@@ -533,7 +533,16 @@ class LMCacheControllerManager:
                         ip=worker_info.ip,
                         port=worker_info.port,
                     )
-                    await self._deregister_on_socket_loop(deregister_msg)
+                    try:
+                        await self._deregister_on_socket_loop(deregister_msg)
+                    except Exception as e:
+                        logger.error(
+                            "Failed to deregister worker %s_%s: %r. "
+                            "Retrying at the next health check.",
+                            worker_info.instance_id,
+                            worker_info.worker_id,
+                            e,
+                        )
 
     async def _deregister_on_socket_loop(self, msg: DeRegisterMsg) -> None:
         """Deregister a worker on the loop that owns its socket.
@@ -542,6 +551,11 @@ class LMCacheControllerManager:
         own thread, so it must not close a socket the start_all() loop uses.
         Before start_all() runs no loop uses the sockets, and the call is made
         directly.
+
+        Raises:
+            asyncio.TimeoutError: If the socket loop does not finish the
+                deregistration within health_check_interval seconds. The
+                deregistration is cancelled.
         """
         socket_loop = self._socket_loop
         if (
@@ -551,10 +565,13 @@ class LMCacheControllerManager:
         ):
             await self.reg_controller.deregister(msg)
             return
-        await asyncio.wrap_future(
-            asyncio.run_coroutine_threadsafe(
-                self.reg_controller.deregister(msg), socket_loop
-            )
+        await asyncio.wait_for(
+            asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(
+                    self.reg_controller.deregister(msg), socket_loop
+                )
+            ),
+            timeout=self.health_check_interval,
         )
 
     async def start_all(self):
@@ -577,10 +594,14 @@ class LMCacheControllerManager:
             logger.warning("Heartbeat socket is None, heartbeat handler not started!")
         logger.info("Starting pull request handler on %s", self.controller_urls["pull"])
         tasks.append(self.handle_batched_push_request(self.controller_pull_socket))
-        await asyncio.gather(
-            *tasks,
-            return_exceptions=True,
-        )
+        try:
+            await asyncio.gather(
+                *tasks,
+                return_exceptions=True,
+            )
+        finally:
+            # The handlers have returned: this loop no longer uses the sockets.
+            self._socket_loop = None
 
     def close(self):
         """Clean up all resources owned by the controller manager."""
