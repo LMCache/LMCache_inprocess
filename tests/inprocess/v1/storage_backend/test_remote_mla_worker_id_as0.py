@@ -8,6 +8,7 @@ import asyncio
 import threading
 
 # Third Party
+import pytest
 import torch
 
 # First Party
@@ -43,9 +44,10 @@ class MockConnector(RemoteConnector):
         return []
 
 
-# Mock the selected device Stream class
+@pytest.mark.no_shared_allocator
+@pytest.mark.parametrize("use_layerwise", [False, True])
 @mock.patch.object(torch_dev, "Stream")
-def test_remote_mla_worker_id_as0(mock_stream):
+def test_remote_mla_worker_id_as0(mock_stream, use_layerwise):
     # Create configuration
     config = LMCacheEngineConfig(
         chunk_size=256,
@@ -55,7 +57,7 @@ def test_remote_mla_worker_id_as0(mock_stream):
         max_local_disk_size=0.0,
         remote_url="mock://100",
         remote_serde="naive",
-        use_layerwise=False,
+        use_layerwise=use_layerwise,
         save_decode_cache=False,
         enable_blending=False,
         extra_config={"remote_enable_mla_worker_id_as0": True},
@@ -111,7 +113,7 @@ def test_remote_mla_worker_id_as0(mock_stream):
         model_name="test-model",
         world_size=4,
         worker_id=2,
-        chunk_hash="test_hash",
+        chunk_hash=42,
         dtype=torch.float32,
     )
 
@@ -130,9 +132,14 @@ def test_remote_mla_worker_id_as0(mock_stream):
         model_name="test-model",
         world_size=4,
         worker_id=0,
-        chunk_hash="test_hash",
+        chunk_hash=42,
         dtype=torch.float32,
     )
+
+    if use_layerwise:
+        # Store only layer 1 so a remap to the default layer cannot pass.
+        key = key.split_layers(2)[1]
+        key0 = key0.split_layers(2)[1]
 
     # Test not contains before adding data
     assert not backend.contains(key)
@@ -157,6 +164,8 @@ def test_remote_mla_worker_id_as0(mock_stream):
     assert backend0.contains(key0)
     # Test contains after adding data since we use worker_id 0 instead
     assert backend.contains(key)
+    if use_layerwise:
+        assert not backend.contains(key.get_first_layer())
 
     # Test get_blocking
     retrieved = backend.get_blocking(key)
@@ -171,8 +180,6 @@ def test_remote_mla_worker_id_as0(mock_stream):
             task.cancel()
         # Wait for all tasks to be cancelled (or completed)
         await asyncio.gather(*tasks, return_exceptions=True)
-        # Then stop the loop
-        loop.stop()
 
     # Schedule the shutdown coroutine in the event loop thread
     future = asyncio.run_coroutine_threadsafe(shutdown(), loop)
@@ -182,6 +189,8 @@ def test_remote_mla_worker_id_as0(mock_stream):
     except Exception as e:
         print(f"Error during shutdown: {e}")
     finally:
+        # Let the shutdown future resolve before stopping the loop.
+        loop.call_soon_threadsafe(loop.stop)
         # Wait for the loop thread to finish
         loop_thread.join(timeout=1.0)
         loop.close()
