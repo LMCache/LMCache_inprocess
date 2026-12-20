@@ -156,6 +156,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                 config.extra_config.get("lookup_backoff_time", self.lookup_backoff_time)
             )
 
+    def _register_lookup(self, lookup_id: str) -> None:
+        self.reqs_status[lookup_id] = None
+        self.first_lookup_time[lookup_id] = time.time()
+
     def lookup_cache(self, lookup_id: str) -> Optional[int]:
         """
         -1 means not found;
@@ -167,8 +171,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         with self.lock:
             if (req_status := self.reqs_status.get(lookup_id, -1)) == -1:
-                self.reqs_status[lookup_id] = None
-                self.first_lookup_time[lookup_id] = time.time()
+                self._register_lookup(lookup_id)
             elif req_status is None:
                 first_lookup_time = self.first_lookup_time.get(lookup_id)
                 if first_lookup_time is None:
@@ -217,6 +220,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         # Serialize message using msgspec
         msg_buf = msgspec.msgpack.encode(msg)
+
+        # Direct callers can submit without polling lookup_cache first.
+        # Preserve the original timeout for lookups registered by the scheduler.
+        with self.lock:
+            if lookup_id not in self.reqs_status:
+                self._register_lookup(lookup_id)
 
         for i in range(self.world_size):
             self.push_sockets[i].send(msg_buf, copy=False)
