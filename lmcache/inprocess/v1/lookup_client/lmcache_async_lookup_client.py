@@ -127,7 +127,8 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         self.lock = threading.Lock()
 
         # map from lookup_id (i.e., req_id) to req's status.
-        # None indicates ongoing.
+        # None indicates ongoing while the timer exists. After timeout the
+        # scheduler keeps returning a miss until allocation or cancellation.
         # int indicates number of hit tokens.
         self.reqs_status: dict[str, Optional[int]] = {}
 
@@ -173,6 +174,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
         with self.lock:
             if (req_status := self.reqs_status.get(lookup_id, -1)) == -1:
+                # A preempted request may return before its previous lookup
+                # drains. Replies carry only the ID, so do not mix generations.
+                if (
+                    lookup_id in self.aborted_lookups
+                    or lookup_id in self._ready_for_cleanup
+                ):
+                    self.reqs_status[lookup_id] = None
+                    return 0
                 self._register_lookup(lookup_id)
             elif req_status is None:
                 first_lookup_time = self.first_lookup_time.get(lookup_id)
@@ -253,14 +262,14 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     if len(all_res) == self.world_size:
                         self.res_for_each_worker.pop(lookup_id)
 
-                        # NOTE: it is possible that the number of hit
-                        # tokens is different across (TP and PP) ranks, so we
-                        # can use the minimum value as the number of
-                        # hit tokens.
-                        self.reqs_status[lookup_id] = min(all_res)
                         if lookup_id in self.aborted_lookups:
                             self.aborted_lookups.remove(lookup_id)
                             self._ready_for_cleanup.add(lookup_id)
+                            # Late hits belong to the buffers being released.
+                            # Never publish them or recreate an allocated result.
+                            continue
+                        # TP and PP ranks may report different hit counts.
+                        self.reqs_status[lookup_id] = min(all_res)
 
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
@@ -276,8 +285,12 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             # Aborts before submission or after allocation own no lookup.
             if lookup_id not in self.reqs_status:
                 return
-            if self.reqs_status[lookup_id] is None:
-                self.aborted_lookups.add(lookup_id)
+            status = self.reqs_status.pop(lookup_id)
+            started = self.first_lookup_time.pop(lookup_id, None)
+            if status is None:
+                # A missing timer means the timeout already requested cleanup.
+                if started is not None:
+                    self.aborted_lookups.add(lookup_id)
             else:
                 self._ready_for_cleanup.add(lookup_id)
 
@@ -291,7 +304,6 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                     return
                 lookup_id = self._ready_for_cleanup.pop()
             self._send_cleanup_message(lookup_id)
-            self.clear_lookup_status(lookup_id)
 
     def _send_cleanup_message(self, lookup_id: str) -> None:
         """Send cleanup message to workers to release memory objects."""

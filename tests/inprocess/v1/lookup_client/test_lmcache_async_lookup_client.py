@@ -43,7 +43,8 @@ def receive(client, lookup_id, hits):
 
 @pytest.mark.no_shared_allocator
 def test_cancel_only_tracks_outstanding_lookups(client):
-    client.reqs_status = {"allocated": 128, "pending": None, "miss": 0}
+    client.reqs_status = {"allocated": 128, "miss": 0}
+    assert client.lookup_cache("pending") == -1
     # update_state_after_alloc clears the result before a later abort.
     client.clear_lookup_status("allocated")
     for lookup_id in ("allocated", "never-started", "pending", "miss", "miss"):
@@ -102,3 +103,64 @@ def test_timeout_cleanup_survives_allocation(client, clear_after, hits):
     client._send_cleanup_message.assert_called_once_with("slow")
     assert "slow" not in client.reqs_status
     assert "slow" not in client.aborted_lookups
+
+
+@pytest.mark.no_shared_allocator
+@pytest.mark.parametrize("abort", [False, True])
+@pytest.mark.parametrize("reply_during_poll", [False, True])
+def test_timeout_stays_a_miss_until_allocation_or_abort(
+    client, abort, reply_during_poll
+):
+    client.config = Mock(lookup_timeout_ms=500)
+    assert client.lookup_cache("slow") == -1
+    client.first_lookup_time["slow"] -= 1
+    assert client.lookup_cache("slow") == 0
+
+    if reply_during_poll:
+        # A reply can arrive between draining cleanups and reading the status.
+        drain = client._cleanup_finished_aborted_lookups
+
+        def drain_then_reply():
+            client._cleanup_finished_aborted_lookups = drain
+            drain()
+            receive(client, "slow", 128)
+
+        client._cleanup_finished_aborted_lookups = drain_then_reply
+    else:
+        receive(client, "slow", 128)
+
+    # The scheduler has not allocated blocks yet. It must neither consume
+    # the late hit nor submit a new lookup for the same request.
+    assert client.lookup_cache("slow") == 0
+    assert client.lookup_cache("slow") == 0
+    if abort:
+        client.cancel_lookup("slow")
+    else:
+        client.clear_lookup_status("slow")
+    assert client.lookup_cache("other") == -1
+    client._send_cleanup_message.assert_called_once_with("slow")
+    assert "slow" not in client.aborted_lookups
+    assert "slow" not in client.reqs_status
+    assert client.lookup_cache("slow") == -1
+
+
+@pytest.mark.no_shared_allocator
+def test_preempted_request_does_not_mix_lookup_replies(client):
+    client.config = Mock(lookup_timeout_ms=500)
+    client.world_size = 2
+    assert client.lookup_cache("preempted") == -1
+    receive(client, "preempted", 128)
+    client.first_lookup_time["preempted"] -= 1
+    assert client.lookup_cache("preempted") == 0
+    client.clear_lookup_status("preempted")
+
+    # A new scheduling attempt cannot reuse the ID until the old ranks drain.
+    assert client.lookup_cache("preempted") == 0
+    receive(client, "preempted", 64)
+    assert client.lookup_cache("preempted") == 0
+    client._send_cleanup_message.assert_called_once_with("preempted")
+    client.clear_lookup_status("preempted")
+    assert client.lookup_cache("preempted") == -1
+    receive(client, "preempted", 256)
+    receive(client, "preempted", 192)
+    assert client.lookup_cache("preempted") == 192
