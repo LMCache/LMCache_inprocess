@@ -137,8 +137,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         # The two parts are [lookup_id (i.e., req_id), num_hit_tokens]
         self.num_parts = 2
 
-        # Track lookup_ids that have been aborted for cleanup
+        # A cancelled lookup waits for all ranks before the scheduler can
+        # send cleanup. Allocation may clear reqs_status in the meantime.
         self.aborted_lookups: set[str] = set()
+        self._ready_for_cleanup: set[str] = set()
 
         self.running = True
 
@@ -189,7 +191,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         lookup_id,
                         self.config.lookup_timeout_ms // 1000,
                     )
-                    self.cancel_lookup(lookup_id)
+                    self.aborted_lookups.add(lookup_id)
                     self.first_lookup_time.pop(lookup_id, None)
                     return 0
 
@@ -256,6 +258,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
                         # can use the minimum value as the number of
                         # hit tokens.
                         self.reqs_status[lookup_id] = min(all_res)
+                        if lookup_id in self.aborted_lookups:
+                            self.aborted_lookups.remove(lookup_id)
+                            self._ready_for_cleanup.add(lookup_id)
 
             except Exception as e:
                 logger.error("Error processing response from worker: %s", e)
@@ -267,25 +272,24 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def cancel_lookup(self, lookup_id: str) -> None:
         """Mark lookup as aborted. Cleanup will happen after task finishes."""
-        # vLLM can abort before lookup or after allocation cleared the result.
-        # No worker reply will arrive to retire those IDs on a later poll.
-        if lookup_id in self.reqs_status:
-            self.aborted_lookups.add(lookup_id)
+        with self.lock:
+            # Aborts before submission or after allocation own no lookup.
+            if lookup_id not in self.reqs_status:
+                return
+            if self.reqs_status[lookup_id] is None:
+                self.aborted_lookups.add(lookup_id)
+            else:
+                self._ready_for_cleanup.add(lookup_id)
 
     def _cleanup_finished_aborted_lookups(self) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""
-        # A lookup whose status is None is still loading.
-        # We wait for it to finish before cleanup.
-        finished_lookups = [
-            lookup_id
-            for lookup_id in self.aborted_lookups
-            if self.reqs_status.get(lookup_id) is not None
-        ]
-        if finished_lookups:
-            self.aborted_lookups.difference_update(finished_lookups)
-
-        # Tell the server to free the reserved memory buffers for each aborted lookup.
-        for lookup_id in finished_lookups:
+        # Only the scheduler owns the PUSH sockets. Do not block the response
+        # thread on a send or scan all outstanding cancellations on every poll.
+        while True:
+            with self.lock:
+                if not self._ready_for_cleanup:
+                    return
+                lookup_id = self._ready_for_cleanup.pop()
             self._send_cleanup_message(lookup_id)
             self.clear_lookup_status(lookup_id)
 
