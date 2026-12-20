@@ -258,7 +258,10 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
     def cancel_lookup(self, lookup_id: str) -> None:
         """Mark lookup as aborted. Cleanup will happen after task finishes."""
-        self.aborted_lookups.add(lookup_id)
+        # vLLM can abort before lookup or after allocation cleared the result.
+        # No worker reply will arrive to retire those IDs on a later poll.
+        if lookup_id in self.reqs_status:
+            self.aborted_lookups.add(lookup_id)
 
     def _cleanup_finished_aborted_lookups(self) -> None:
         """Check for finished aborted lookups and send cleanup messages to workers."""
