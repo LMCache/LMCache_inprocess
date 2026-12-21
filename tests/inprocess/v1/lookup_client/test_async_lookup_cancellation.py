@@ -1,32 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from unittest.mock import Mock
-import threading
+from unittest.mock import Mock, patch
 
 # Third Party
 import msgspec
 import pytest
 
 # First Party
+from lmcache.inprocess.v1.lookup_client import lmcache_async_lookup_client
 from lmcache.inprocess.v1.lookup_client.async_lookup_message import LookupResponseMsg
 from lmcache.inprocess.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupClient,
 )
+from tests.inprocess.utils import create_test_config, create_test_metadata
 
 
 @pytest.fixture
 def client():
-    # Drive the scheduler and response loop without starting sockets or threads.
-    client = LMCacheAsyncLookupClient.__new__(LMCacheAsyncLookupClient)
-    client.lock = threading.Lock()
-    client.first_lookup_time = {}
-    client.reqs_status = {}
-    client.aborted_lookups = set()
-    client._ready_for_cleanup = set()
-    client.res_for_each_worker = {}
-    client.world_size = 1
-    client.lookup_backoff_time = 0
-    client.pull_socket = Mock()
+    # Use the real client state, but drive replies synchronously without IPC.
+    config = create_test_config(extra_config={"lookup_backoff_time": 0})
+    config.lookup_timeout_ms = 500
+    with (
+        patch.object(lmcache_async_lookup_client, "get_zmq_context"),
+        patch.object(lmcache_async_lookup_client, "get_zmq_socket"),
+        patch("threading.Thread.start"),
+    ):
+        client = LMCacheAsyncLookupClient(config, create_test_metadata())
     client._send_cleanup_message = Mock()
     return client
 
@@ -80,7 +79,6 @@ def test_cancel_direct_lookup_before_worker_reply(client):
 @pytest.mark.parametrize("clear_after", [0, 1, 2])
 @pytest.mark.parametrize("hits", [0, 128])
 def test_timeout_cleanup_survives_allocation(client, clear_after, hits):
-    client.config = Mock(lookup_timeout_ms=500)
     client.world_size = 2
     assert client.lookup_cache("slow") == -1
     client.first_lookup_time["slow"] -= 1
@@ -111,7 +109,6 @@ def test_timeout_cleanup_survives_allocation(client, clear_after, hits):
 def test_timeout_stays_a_miss_until_allocation_or_abort(
     client, abort, reply_during_poll
 ):
-    client.config = Mock(lookup_timeout_ms=500)
     assert client.lookup_cache("slow") == -1
     client.first_lookup_time["slow"] -= 1
     assert client.lookup_cache("slow") == 0
@@ -146,7 +143,6 @@ def test_timeout_stays_a_miss_until_allocation_or_abort(
 
 @pytest.mark.no_shared_allocator
 def test_preempted_request_does_not_mix_lookup_replies(client):
-    client.config = Mock(lookup_timeout_ms=500)
     client.world_size = 2
     assert client.lookup_cache("preempted") == -1
     receive(client, "preempted", 128)
