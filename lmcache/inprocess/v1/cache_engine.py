@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 import asyncio
 import gc
 import multiprocessing
+import threading
 import time
 
 # Third Party
@@ -214,6 +215,11 @@ class LMCacheEngine:
         self.lookup_pins: dict[str, dict[str, list]] = defaultdict(
             lambda: defaultdict(list)
         )
+        # Lookups whose request ended while their async prefetch was still
+        # loading. cleanup_memory_objs() cannot release those objects yet, so
+        # they are released by a later lookup_unpin() once loading is done.
+        self._pending_prefetch_cleanup: set[str] = set()
+        self._pending_prefetch_cleanup_lock = threading.Lock()
 
         InitializeUsageContext(config, metadata)
         self.stats_monitor = LMCStatsMonitor.GetOrCreate()
@@ -1358,6 +1364,19 @@ class LMCacheEngine:
         """
         assert self.storage_manager is not None
 
+        # A new lookup reuses the event id of an earlier lookup with the same id
+        # (e.g. a preempted request). Settle a pending cleanup of the earlier
+        # prefetch now, so a later lookup_unpin() cannot release this one.
+        with self._pending_prefetch_cleanup_lock:
+            was_pending = lookup_id in self._pending_prefetch_cleanup
+            self._pending_prefetch_cleanup.discard(lookup_id)
+        if (
+            was_pending
+            and self.event_manager.get_event_status(EventType.LOADING, lookup_id)
+            == EventStatus.DONE
+        ):
+            self.cleanup_memory_objs(lookup_id)
+
         keys: list[CacheEngineKey] = []
         cum_chunk_lengths = [0]
 
@@ -1405,10 +1424,14 @@ class LMCacheEngine:
         """
         try:
             # Get the completed future from event_manager
-            if (
-                self.event_manager.get_event_status(EventType.LOADING, lookup_id)
-                != EventStatus.DONE
-            ):
+            status = self.event_manager.get_event_status(EventType.LOADING, lookup_id)
+            if status != EventStatus.DONE:
+                if status == EventStatus.ONGOING:
+                    # The prefetch is still loading. Its objects keep the
+                    # lookup's reference and pin when it finishes, so remember
+                    # the lookup and release them once loading is done.
+                    with self._pending_prefetch_cleanup_lock:
+                        self._pending_prefetch_cleanup.add(lookup_id)
                 logger.debug(
                     "No completed event found for lookup_id=%s to clean up.", lookup_id
                 )
@@ -1559,8 +1582,33 @@ class LMCacheEngine:
 
         return num_tokens
 
+    def _cleanup_finished_pending_prefetches(self) -> None:
+        """
+        Release prefetches whose request ended while they were still loading.
+
+        A lookup whose LOADING event is now DONE is cleaned up; one whose event
+        is gone (a retrieve consumed it) is forgotten; one still ONGOING is kept
+        for the next call.
+        """
+        with self._pending_prefetch_cleanup_lock:
+            if not self._pending_prefetch_cleanup:
+                return
+            finished = []
+            for lookup_id in list(self._pending_prefetch_cleanup):
+                status = self.event_manager.get_event_status(
+                    EventType.LOADING, lookup_id
+                )
+                if status == EventStatus.ONGOING:
+                    continue
+                self._pending_prefetch_cleanup.discard(lookup_id)
+                if status == EventStatus.DONE:
+                    finished.append(lookup_id)
+        for lookup_id in finished:
+            self.cleanup_memory_objs(lookup_id)
+
     @_lmcache_nvtx_annotate
     def lookup_unpin(self, lookup_id: str) -> None:
+        self._cleanup_finished_pending_prefetches()
         if lookup_id in self.lookup_pins:
             assert self.storage_manager is not None
             for location, keys in self.lookup_pins.pop(lookup_id).items():
