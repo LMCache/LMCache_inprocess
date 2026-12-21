@@ -29,3 +29,15 @@ def test_bypass_scheduler_poll(blending):
     assert engine.lookup.call_args.kwargs["pin"] is False
     client.clear_lookup_status("req")
     assert client.lookup_cache("req") == -1
+
+
+@pytest.mark.no_shared_allocator
+def test_bypass_rejects_async_loading():
+    config = create_test_config()
+    config.enable_scheduler_bypass_lookup = True
+    config.enable_async_loading = True
+
+    with pytest.raises(
+        ValueError, match="enable_scheduler_bypass_lookup.*enable_async_loading"
+    ):
+        LookupClientFactory.create_lookup_client(config, create_test_metadata(), Mock())
