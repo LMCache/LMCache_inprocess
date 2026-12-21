@@ -202,7 +202,7 @@ def test_full_worker_queue_retries_only_unsent_cleanups(client):
 
     client.cancel_lookup("last")
     first.send.assert_called_once()
-    last.send.assert_not_called()
+    last.send.assert_called_once()
     assert client.lookup_cache("last") == 0
     client.clear_lookup_status("last")
     assert client.lookup_cache("last") == -1
@@ -212,6 +212,43 @@ def test_full_worker_queue_retries_only_unsent_cleanups(client):
         for call in sock.send.call_args_list:
             assert call.kwargs["flags"] == zmq.NOBLOCK
             assert msgspec.msgpack.decode(call.args[0])["lookup_id"] == "last"
+    assert not client._ready_for_cleanup
+
+
+@pytest.mark.no_shared_allocator
+def test_backpressure_is_local_to_each_worker(client):
+    client.world_size = 3
+    client.push_sockets = [Mock() for _ in range(3)]
+    first, second, third = client.push_sockets
+    first.send.side_effect = zmq.Again()
+    second.send.side_effect = zmq.Again()
+
+    for key in ("a", "b"):
+        assert client.lookup_cache(key) == -1
+        client.cancel_lookup(key)
+        for _ in client.push_sockets:
+            receive(client, key, 128)
+    client.lookup_cache("probe")
+
+    def sent(socket):
+        return [
+            msgspec.msgpack.decode(c.args[0])["lookup_id"]
+            for c in socket.send.call_args_list
+        ]
+
+    # Even with two full queues, the last worker can release both prefetches.
+    assert sent(third) == ["a", "b"]
+    first.reset_mock()
+    second.reset_mock()
+    second.send.side_effect = None
+    assert client.lookup_cache("a") == 0
+    assert sent(second) == ["a", "b"]
+    # Only the oldest pending cleanup on a blocked socket is retried per poll.
+    assert sent(first) == ["a"]
+    first.reset_mock()
+    first.send.side_effect = None
+    client.lookup_cache("next")
+    assert cleanups(client) == ["a", "b"]
     assert not client._ready_for_cleanup
 
 

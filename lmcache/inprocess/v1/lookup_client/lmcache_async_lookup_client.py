@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections import OrderedDict
 from typing import Optional, Union
 import threading
 import time
@@ -141,8 +142,9 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         # A cancelled lookup waits for all ranks before the scheduler can
         # send cleanup. Allocation may clear reqs_status in the meantime.
         self.aborted_lookups: set[str] = set()
-        # Map completed cancellations to the first worker still owed cleanup.
-        self._ready_for_cleanup: dict[str, int] = {}
+        # Each worker drains independently. A full PUSH socket must not keep
+        # other workers from releasing their prefetched buffers.
+        self._ready_for_cleanup: dict[int, OrderedDict[str, bytes]] = {}
 
         self.running = True
 
@@ -177,10 +179,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
             if (req_status := self.reqs_status.get(lookup_id, -1)) == -1:
                 # A preempted request may return before its previous lookup
                 # drains. Replies carry only the ID, so do not mix generations.
-                if (
-                    lookup_id in self.aborted_lookups
-                    or lookup_id in self._ready_for_cleanup
-                ):
+                if self._cleanup_pending(lookup_id):
                     self.reqs_status[lookup_id] = None
                     return 0
                 self._register_lookup(lookup_id)
@@ -236,16 +235,11 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         # Direct callers can submit without polling lookup_cache first.
         # Reusing an ID must not mix generations or let a cleanup follow
         # the new request on a worker's socket.
+        self._cleanup_finished_aborted_lookups()
         with self.lock:
-            if lookup_id in self.aborted_lookups:
+            if self._cleanup_pending(lookup_id):
                 return 0
-            first_worker = self._ready_for_cleanup.pop(lookup_id, None)
-            if first_worker is None and lookup_id not in self.reqs_status:
-                self._register_lookup(lookup_id)
-        if first_worker is not None:
-            if not self._send_cleanup_message(lookup_id, first_worker):
-                return 0
-            with self.lock:
+            if lookup_id not in self.first_lookup_time:
                 self._register_lookup(lookup_id)
 
         for i in range(self.world_size):
@@ -274,7 +268,7 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
 
                         if lookup_id in self.aborted_lookups:
                             self.aborted_lookups.remove(lookup_id)
-                            self._ready_for_cleanup[lookup_id] = 0
+                            self._queue_cleanup(lookup_id)
                             # Late hits belong to the buffers being released.
                             # Never publish them or recreate an allocated result.
                             continue
@@ -294,44 +288,49 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
         with self.lock:
             status = self.reqs_status.pop(lookup_id, None)
             started = self.first_lookup_time.pop(lookup_id, None)
-            # A timed-out lookup may already have received its final reply.
-            first_worker = self._ready_for_cleanup.pop(lookup_id, None)
             if cancelled:
                 if status is not None:
-                    first_worker = 0
+                    self._queue_cleanup(lookup_id)
                 elif started is not None:
                     self.aborted_lookups.add(lookup_id)
 
-        # The scheduler may go idle after allocation or cancellation. Release
-        # completed prefetches now, but leave normal allocations to the worker.
-        if first_worker is not None:
-            self._send_cleanup_message(lookup_id, first_worker)
+        # The scheduler may go idle after allocation or cancellation.
+        self._cleanup_finished_aborted_lookups()
+
+    def _cleanup_pending(self, lookup_id: str) -> bool:
+        """Check for replies or unsent cleanups while holding self.lock."""
+        return lookup_id in self.aborted_lookups or any(
+            lookup_id in queue for queue in self._ready_for_cleanup.values()
+        )
+
+    def _queue_cleanup(self, lookup_id: str) -> None:
+        """Queue one shared message for all workers while holding self.lock."""
+        buf = msgspec.msgpack.encode(LookupCleanupMsg(lookup_id=lookup_id))
+        for rank in range(self.world_size):
+            self._ready_for_cleanup.setdefault(rank, OrderedDict())[lookup_id] = buf
 
     def _cleanup_finished_aborted_lookups(self) -> None:
-        """Drain completed cancellations on the scheduler's PUSH sockets."""
-        while True:
-            with self.lock:
-                if not self._ready_for_cleanup:
-                    return
-                lookup_id, first_worker = self._ready_for_cleanup.popitem()
-            if not self._send_cleanup_message(lookup_id, first_worker):
+        """Only the scheduler sends on the PUSH sockets and removes entries."""
+        with self.lock:
+            if not self._ready_for_cleanup:
                 return
+            # Bound this pass even if the response thread keeps adding work.
+            pending = [(rank, len(q)) for rank, q in self._ready_for_cleanup.items()]
 
-    def _send_cleanup_message(self, lookup_id: str, first_worker: int) -> bool:
-        """Return False if a full worker queue requires a later retry."""
-        msg = LookupCleanupMsg(lookup_id=lookup_id)
-        msg_buf = msgspec.msgpack.encode(msg)
-
-        for i in range(first_worker, self.world_size):
-            try:
-                self.push_sockets[i].send(msg_buf, flags=zmq.NOBLOCK, copy=False)
-            except zmq.Again:
-                # Retrying earlier workers could release a second prefetch.
+        for rank, count in pending:
+            for _ in range(count):
                 with self.lock:
-                    self._ready_for_cleanup[lookup_id] = i
-                return False
-        logger.debug("Sent cleanup message for lookup_id=%s", lookup_id)
-        return True
+                    queue = self._ready_for_cleanup[rank]
+                    buf = next(iter(queue.values()))
+                try:
+                    self.push_sockets[rank].send(buf, flags=zmq.NOBLOCK, copy=False)
+                except zmq.Again:
+                    # Retry this worker's oldest cleanup on the next poll.
+                    break
+                with self.lock:
+                    queue.popitem(last=False)
+                    if not queue:
+                        del self._ready_for_cleanup[rank]
 
     def supports_producer_reuse(self) -> bool:
         """Return True as LMCacheLookupClient supports producer kvcache reuse"""
