@@ -17,6 +17,7 @@ import torch
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory
 from lmcache.inprocess.v1.lookup_client.mooncake_lookup_client import (
     MooncakeLookupClient,
 )
@@ -64,6 +65,32 @@ def _stored_keys(
         assert isinstance(key, CacheEngineKey)
         keys.add(key.to_string())
     return keys
+
+
+@pytest.mark.no_shared_allocator
+@pytest.mark.parametrize("legacy", [False, True])
+def test_lookup_uses_external_master_address(
+    monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    """The scheduler must query the configured store even on a nondefault port."""
+    addresses = []
+
+    def setup(*args: Any) -> int:
+        if legacy:
+            if len(args) == 1:
+                raise TypeError("positional setup required")
+            addresses.append(args[6])
+        else:
+            addresses.append(args[0].get("master_server_addr", "localhost:50051"))
+        return 0
+
+    _install_fake_mooncake_store(monkeypatch, set())
+    store = sys.modules["mooncake.store"].MooncakeDistributedStore
+    monkeypatch.setattr(store, "setup", staticmethod(setup))
+    config = create_test_config()
+    config.external_lookup_client = "mooncakestore://cache.example:50371"
+    LookupClientFactory.create_lookup_client(config, create_test_metadata(), None)
+    assert addresses == ["cache.example:50371"]
 
 
 class TestMooncakeLookupClientRequestTags:
