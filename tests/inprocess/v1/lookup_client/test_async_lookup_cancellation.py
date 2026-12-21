@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 # Third Party
 import msgspec
 import pytest
+import zmq
 
 # First Party
 from lmcache.inprocess.v1.lookup_client import lmcache_async_lookup_client
@@ -26,8 +27,18 @@ def client():
         patch("threading.Thread.start"),
     ):
         client = LMCacheAsyncLookupClient(config, create_test_metadata())
-    client._send_cleanup_message = Mock()
+    client.push_sockets = [Mock(), Mock()]
     return client
+
+
+def cleanups(client):
+    """Check that every worker received the same cleanup IDs in order."""
+    sent = []
+    for socket in client.push_sockets[: client.world_size]:
+        frames = [msgspec.msgpack.decode(c.args[0]) for c in socket.send.call_args_list]
+        sent.append([m["lookup_id"] for m in frames if m["type"] == "LookupCleanupMsg"])
+    assert all(ids == sent[0] for ids in sent)
+    return sent[0]
 
 
 def receive(client, lookup_id, hits):
@@ -49,13 +60,14 @@ def test_cancel_only_tracks_outstanding_lookups(client):
     for lookup_id in ("allocated", "never-started", "pending", "miss", "miss"):
         client.cancel_lookup(lookup_id)
 
+    # No further scheduler poll is needed once the answer is known.
+    assert cleanups(client) == ["miss"]
     assert client.lookup_cache("next") == -1
-    client._send_cleanup_message.assert_called_once_with("miss")
     assert client.aborted_lookups == {"pending"}
 
     receive(client, "pending", 64)
     assert client.lookup_cache("another") == -1
-    client._send_cleanup_message.assert_called_with("pending")
+    assert cleanups(client) == ["miss", "pending"]
     assert not client.aborted_lookups
 
 
@@ -71,7 +83,7 @@ def test_cancel_direct_lookup_before_worker_reply(client):
     assert client.aborted_lookups == {"direct"}
     receive(client, "direct", 2)
     client.lookup_cache("next")
-    client._send_cleanup_message.assert_called_once_with("direct")
+    assert cleanups(client) == ["direct"]
     assert "direct" not in client.first_lookup_time
 
 
@@ -91,14 +103,15 @@ def test_timeout_cleanup_survives_allocation(client, clear_after, hits):
         receive(client, "slow", result)
         if index == 0:
             client.lookup_cache("other")
-            client._send_cleanup_message.assert_not_called()
+            assert cleanups(client) == []
     if clear_after == 2:
         client.clear_lookup_status("slow")
-
-    client._send_cleanup_message.assert_not_called()
+        assert cleanups(client) == ["slow"]
+    else:
+        assert cleanups(client) == []
     client.lookup_cache("next")
     client.lookup_cache("again")
-    client._send_cleanup_message.assert_called_once_with("slow")
+    assert cleanups(client) == ["slow"]
     assert "slow" not in client.reqs_status
     assert "slow" not in client.aborted_lookups
 
@@ -135,7 +148,7 @@ def test_timeout_stays_a_miss_until_allocation_or_abort(
     else:
         client.clear_lookup_status("slow")
     assert client.lookup_cache("other") == -1
-    client._send_cleanup_message.assert_called_once_with("slow")
+    assert cleanups(client) == ["slow"]
     assert "slow" not in client.aborted_lookups
     assert "slow" not in client.reqs_status
     assert client.lookup_cache("slow") == -1
@@ -154,9 +167,75 @@ def test_preempted_request_does_not_mix_lookup_replies(client):
     assert client.lookup_cache("preempted") == 0
     receive(client, "preempted", 64)
     assert client.lookup_cache("preempted") == 0
-    client._send_cleanup_message.assert_called_once_with("preempted")
+    assert cleanups(client) == ["preempted"]
     client.clear_lookup_status("preempted")
     assert client.lookup_cache("preempted") == -1
     receive(client, "preempted", 256)
     receive(client, "preempted", 192)
     assert client.lookup_cache("preempted") == 192
+
+
+@pytest.mark.no_shared_allocator
+@pytest.mark.parametrize("hits", [0, 128])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_abort_after_last_reply_needs_no_further_poll(client, hits, timed_out):
+    client.world_size = 2
+    assert client.lookup_cache("last") == -1
+    if timed_out:
+        client.first_lookup_time["last"] -= 1
+        assert client.lookup_cache("last") == 0
+    receive(client, "last", 256)
+    receive(client, "last", hits)
+    client.cancel_lookup("last")
+    client.cancel_lookup("last")
+    assert cleanups(client) == ["last"]
+    assert not client.aborted_lookups and not client._ready_for_cleanup
+
+
+@pytest.mark.no_shared_allocator
+def test_full_worker_queue_retries_only_unsent_cleanups(client):
+    client.world_size = 3
+    client.push_sockets = [Mock() for _ in range(3)]
+    first, busy, last = client.push_sockets
+    busy.send.side_effect = [zmq.Again(), zmq.Again(), None]
+    client.reqs_status["last"] = 128
+
+    client.cancel_lookup("last")
+    first.send.assert_called_once()
+    last.send.assert_not_called()
+    assert client.lookup_cache("last") == 0
+    client.clear_lookup_status("last")
+    assert client.lookup_cache("last") == -1
+
+    assert [s.send.call_count for s in client.push_sockets] == [1, 3, 1]
+    for sock in client.push_sockets:
+        for call in sock.send.call_args_list:
+            assert call.kwargs["flags"] == zmq.NOBLOCK
+            assert msgspec.msgpack.decode(call.args[0])["lookup_id"] == "last"
+    assert not client._ready_for_cleanup
+
+
+@pytest.mark.no_shared_allocator
+def test_direct_lookup_does_not_overtake_cleanup(client):
+    client.token_database = Mock()
+    client.token_database.process_tokens.return_value = [(0, 2, 42)]
+    socket = client.push_sockets[0]
+    assert client.lookup([1, 2], "reuse") is None
+    client.cancel_lookup("reuse")
+    assert client.lookup([3, 4], "reuse") == 0
+    socket.send.assert_called_once()
+
+    receive(client, "reuse", 2)
+    socket.send.side_effect = zmq.Again()
+    assert client.lookup([3, 4], "reuse") == 0
+    socket.send.side_effect = None
+    assert client.lookup([3, 4], "reuse") is None
+    frames = [msgspec.msgpack.decode(c.args[0]) for c in socket.send.call_args_list]
+    assert [m["type"] for m in frames] == [
+        "LookupRequestMsg",
+        "LookupCleanupMsg",  # Full queue
+        "LookupCleanupMsg",  # Retry
+        "LookupRequestMsg",
+    ]
+    receive(client, "reuse", 1)
+    assert client.lookup_cache("reuse") == 1
