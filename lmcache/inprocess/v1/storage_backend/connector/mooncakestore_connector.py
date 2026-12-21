@@ -89,6 +89,7 @@ def setup_mooncake_store(
         None.  ``store`` is mutated in place.
 
     Raises:
+        RuntimeError: Mooncake returned a non-zero setup status.
         Exception: Any exception raised by ``store.setup()``
             other than :class:`TypeError` is propagated to the
             caller (``TypeError`` is caught and used as the
@@ -97,7 +98,7 @@ def setup_mooncake_store(
     setup_dict = config.setup_config
     try:
         # New API (Mooncake PR #1445): setup(config: dict)
-        store.setup(setup_dict)
+        status = store.setup(setup_dict)
         logger.info("Using dict-based setup API (new)")
     except TypeError:
         # Legacy API: setup with positional arguments.
@@ -115,7 +116,10 @@ def setup_mooncake_store(
                 except (TypeError, ValueError):
                     v = 0
             args.append(v)
-        store.setup(*args)
+        status = store.setup(*args)
+
+    if status != 0:
+        raise RuntimeError(f"Mooncake setup failed with status {status}")
 
 
 # Prefix for keys that should be forwarded to mooncake setup.
@@ -485,10 +489,18 @@ class MooncakestoreConnector(RemoteConnector):
         return True
 
     async def exists(self, key: CacheEngineKey) -> bool:
-        return self.store.is_exist(key.to_string())
+        return self.exists_sync(key)
 
     def exists_sync(self, key: CacheEngineKey) -> bool:
-        return self.store.is_exist(key.to_string())
+        # Mooncake returns 1 for a hit, 0 for a miss and negative error codes.
+        status = self.store.is_exist(key.to_string())
+        if status < 0:
+            logger.warning(
+                "Mooncake is_exist failed for chunk %s with status %d",
+                key.chunk_hash_hex,
+                status,
+            )
+        return status == 1
 
     async def batched_get(
         self, keys: List[CacheEngineKey]
@@ -519,7 +531,7 @@ class MooncakestoreConnector(RemoteConnector):
     ) -> int:
         num_hit_counts = 0
         for key in keys:
-            if not self.store.is_exist(key.to_string()):
+            if not self.exists_sync(key):
                 break
             num_hit_counts += 1
         return num_hit_counts
@@ -688,15 +700,24 @@ class MooncakestoreConnector(RemoteConnector):
         Uses put_from (without metadata) or
         put_parts (with metadata) to match get behavior.
         """
-        key_str = key.to_string()
-
         # Check metadata handling mode to match get behavior
         if self.save_chunk_meta:
             # Use put_parts with metadata stored remotely
-            await self._put_with_metadata(key_str, memory_obj)
+            await self._put_with_metadata(key, memory_obj)
         else:
             # Use put_from without metadata (zero-copy)
-            await self._put_without_metadata(key_str, memory_obj)
+            await self._put_without_metadata(key, memory_obj)
+
+    @staticmethod
+    def _check_put_status(operation: str, key: CacheEngineKey, status: int) -> None:
+        # Keep puts best-effort. Avoid exposing request tags in the full key.
+        if status != 0:
+            logger.warning(
+                "Mooncake %s failed for chunk %s with status %d",
+                operation,
+                key.chunk_hash_hex,
+                status,
+            )
 
     def support_batched_put(self) -> bool:
         return True
@@ -733,7 +754,7 @@ class MooncakestoreConnector(RemoteConnector):
             buffer_sizes.append(obj.get_size())
 
         try:
-            await asyncio.wait_for(
+            statuses = await asyncio.wait_for(
                 asyncio.to_thread(
                     self.store.batch_put_from,
                     key_strs,
@@ -743,6 +764,8 @@ class MooncakestoreConnector(RemoteConnector):
                 ),
                 timeout=self.config.transfer_timeout,
             )
+            for key, status in zip(keys, statuses, strict=False):
+                self._check_put_status("batch_put_from", key, status)
         except asyncio.TimeoutError:
             logger.warning(
                 "Timeout during batch_put_from; some decoders may redo prefill."
@@ -754,19 +777,20 @@ class MooncakestoreConnector(RemoteConnector):
         memory_objs: List[MemoryObj],
     ) -> None:
         for key, obj in zip(keys, memory_objs, strict=False):
-            await self._put_with_metadata(key.to_string(), obj)
+            await self._put_with_metadata(key, obj)
 
-    async def _put_without_metadata(self, key_str: str, memory_obj: MemoryObj):
+    async def _put_without_metadata(self, key: CacheEngineKey, memory_obj: MemoryObj):
         """
         Zero-copy put using put_from when metadata is not stored remotely.
         This is used when save_chunk_meta=False (matches _batch_get_into).
         """
+        key_str = key.to_string()
         try:
             assert memory_obj.raw_tensor is not None
             buffer_ptr = memory_obj.data_ptr
             buffer_size = memory_obj.get_size()
 
-            await asyncio.wait_for(
+            status = await asyncio.wait_for(
                 asyncio.to_thread(
                     self.store.put_from,
                     key_str,
@@ -776,6 +800,7 @@ class MooncakestoreConnector(RemoteConnector):
                 ),
                 timeout=self.config.transfer_timeout,
             )
+            self._check_put_status("put_from", key, status)
         except asyncio.TimeoutError:
             logger.warning(
                 "Timeout when putting key %s using put_from. "
@@ -791,11 +816,12 @@ class MooncakestoreConnector(RemoteConnector):
             )
             raise
 
-    async def _put_with_metadata(self, key_str: str, memory_obj: MemoryObj):
+    async def _put_with_metadata(self, key: CacheEngineKey, memory_obj: MemoryObj):
         """
         Put using put_parts when metadata is stored remotely.
         This is used when save_chunk_meta=True (matches _batch_get_buffer).
         """
+        key_str = key.to_string()
         try:
             # Serialize data and metadata
             kv_bytes = memory_obj.byte_array
@@ -808,12 +834,13 @@ class MooncakestoreConnector(RemoteConnector):
             ).serialize()
             assert len(metadata_bytes) == self.remote_metadata_bytes
 
-            await asyncio.wait_for(
+            status = await asyncio.wait_for(
                 asyncio.to_thread(
                     self.store.put_parts, key_str, metadata_bytes, kv_bytes
                 ),
                 timeout=self.config.transfer_timeout,
             )
+            self._check_put_status("put_parts", key, status)
         except asyncio.TimeoutError:
             logger.warning(
                 "Timeout when putting key %s using put_parts. "
