@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from unittest.mock import Mock
 import hashlib
 import os
 
@@ -70,6 +71,32 @@ def test_chunked_token_database(chunk_length, save_unfull_chunk):
             st, ed, key = new_results[j]
             assert st == original_results[j + i][0]
             assert ed == original_results[j + i][1]
+
+
+@pytest.mark.no_shared_allocator
+@pytest.mark.parametrize(
+    "separator,tokens,spans",
+    [
+        ([], [1, 2], [(0, 2)]),
+        ([7, 8], [1], [(0, 1)]),
+        ([7, 7], [1, 7, 7, 7, 2], [(0, 1), (3, 5)]),
+        ([7, 8, 7], [1, 7, 8, 7, 8, 7, 2, 7, 8, 7, 3], [(0, 1), (4, 7), (10, 11)]),
+    ],
+)
+def test_segment_boundaries(monkeypatch, separator, tokens, spans):
+    """Each matched separator consumes its tokens exactly once."""
+    tokenizer = Mock()
+    tokenizer.encode.return_value = [0, *separator]
+    monkeypatch.setattr(
+        "lmcache.inprocess.v1.token_database.AutoTokenizer.from_pretrained",
+        lambda _: tokenizer,
+    )
+    db = SegmentTokenDatabase(LMCacheEngineConfig.from_legacy(), dumb_metadata())
+
+    segments = list(db.process_tokens(tokens=tokens))
+    assert [(start, end) for start, end, _ in segments] == spans
+    for start, end, key in segments:
+        assert key.chunk_hash == db._hash_tokens(tokens[start:end])
 
 
 @pytest.mark.parametrize("prefix_length", [0, 16, 64, 256])
