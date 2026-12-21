@@ -83,6 +83,13 @@ class LookupClientFactory:
 
             # Check if bypass lookup is enabled and lmcache_engine is provided
             if config.enable_scheduler_bypass_lookup and lmcache_engine is not None:
+                if config.enable_async_loading:
+                    # Bypass only checks metadata on the scheduler. No worker
+                    # prefetch event would exist for an async retrieve.
+                    raise ValueError(
+                        "enable_scheduler_bypass_lookup is incompatible with "
+                        "enable_async_loading. Disable one of these options."
+                    )
                 client = LMCacheBypassLookupClient(config, metadata, lmcache_engine)
             elif config.enable_async_loading:
                 client = LMCacheAsyncLookupClient(config, metadata)

@@ -58,6 +58,8 @@ class LMCacheBypassLookupClient(LookupClientInterface):
         lookup_id: str,
         request_configs: Optional[dict] = None,
     ) -> Optional[int]:
+        # Bypass checks run on the scheduler. A worker's load or save
+        # cannot release lookup pins in this separate engine.
         try:
             if not self.enable_blending:
                 # Process tokens to get hashes and offsets
@@ -76,7 +78,7 @@ class LMCacheBypassLookupClient(LookupClientInterface):
                     hashes=hashes,
                     offsets=offsets,
                     lookup_id=lookup_id,
-                    pin=True,
+                    pin=False,
                     request_configs=request_configs,
                 )
             else:
@@ -84,7 +86,7 @@ class LMCacheBypassLookupClient(LookupClientInterface):
                 result = self.lmcache_engine.lookup(
                     tokens=token_ids,
                     lookup_id=lookup_id,
-                    pin=True,
+                    pin=False,
                     request_configs=request_configs,
                 )
 
