@@ -473,6 +473,7 @@ class SegmentTokenDatabase(TokenDatabase):
 
         if self.sep_len == 0 or len(tokens) < self.sep_len:
             yield tokens
+            return
 
         # Unfold into sliding windows
         # shape: (num_tokens-sep_len+1, sep_len)
@@ -486,6 +487,9 @@ class SegmentTokenDatabase(TokenDatabase):
         # Split based on matches
         start = 0
         for idx in matches:
+            # Sliding windows can overlap a separator we already consumed.
+            if idx < start:
+                continue
             yield tokens[start:idx]
             start = idx + self.sep_len
         # yield last chunk
@@ -527,6 +531,9 @@ class SegmentTokenDatabase(TokenDatabase):
         """
 
         if tokens is not None:
+            # skip_last_n_tokens can leave a short prompt with no lookup keys.
+            if len(tokens) == 0:
+                return
             if not isinstance(tokens, torch.Tensor):
                 tokens = torch.tensor(tokens, dtype=torch.long, device="cpu")
             else:
