@@ -77,6 +77,8 @@ def test_chunked_token_database(chunk_length, save_unfull_chunk):
 @pytest.mark.parametrize(
     "separator,tokens,spans",
     [
+        ([], [], []),
+        ([7, 8], [], []),
         ([], [1, 2], [(0, 2)]),
         ([7, 8], [1], [(0, 1)]),
         ([7, 7], [1, 7, 7, 7, 2], [(0, 1), (3, 5)]),

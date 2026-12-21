@@ -531,6 +531,9 @@ class SegmentTokenDatabase(TokenDatabase):
         """
 
         if tokens is not None:
+            # skip_last_n_tokens can leave a short prompt with no lookup keys.
+            if len(tokens) == 0:
+                return
             if not isinstance(tokens, torch.Tensor):
                 tokens = torch.tensor(tokens, dtype=torch.long, device="cpu")
             else:
