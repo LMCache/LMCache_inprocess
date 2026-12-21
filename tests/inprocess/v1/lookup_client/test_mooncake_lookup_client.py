@@ -80,7 +80,10 @@ class TestMooncakeLookupClientRequestTags:
         )
         client = MooncakeLookupClient(config, create_test_metadata(), "localhost:50051")
 
-        assert client.lookup(tokens, request_configs=request_configs) == 512
+        # vLLM only submits a lookup when this poll reports a cache miss.
+        assert client.lookup_cache("req") == -1
+        result = client.lookup(tokens, lookup_id="req", request_configs=request_configs)
+        assert result == 512
 
     @pytest.mark.parametrize(
         "stored_configs,lookup_configs",
