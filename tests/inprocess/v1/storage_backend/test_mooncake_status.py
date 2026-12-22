@@ -3,6 +3,8 @@
 
 # Standard
 from unittest.mock import Mock, patch
+import asyncio
+import threading
 
 # Third Party
 import pytest
@@ -11,6 +13,10 @@ import torch
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.storage_backend.connector import mooncakestore_connector as mc
+from lmcache.inprocess.v1.storage_backend.connector.instrumented_connector import (
+    InstrumentedRemoteConnector,
+)
+from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
 
 # These tests only use a fake store and do not need the 5 GiB allocator.
 pytestmark = pytest.mark.no_shared_allocator
@@ -92,3 +98,55 @@ async def test_put_status(connector, operation, status):
         assert operation in message and "-500" in message
         assert "abcd" in message and "1234" not in message
         assert "private" not in message
+
+
+@pytest.mark.parametrize("operation", ["put_from", "put_parts", "batch_put_from"])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_put_keeps_buffers_until_store_returns(connector, operation, cancel):
+    """A timed-out write can outlive the instrumented connector's reference."""
+    batch = operation == "batch_put_from"
+    count = 2 if batch else 1
+    pool = TensorMemoryAllocator(torch.empty(count * 4096, dtype=torch.uint8))
+    objs = [pool.allocate(torch.Size([4096]), torch.uint8) for _ in range(count)]
+    assert all(obj is not None for obj in objs)
+    connector.save_chunk_meta = operation == "put_parts"
+    connector.remote_metadata_bytes = 4
+    connector.config.transfer_timeout = 10 if cancel else 0.25
+    wrapped = InstrumentedRemoteConnector.__new__(InstrumentedRemoteConnector)
+    wrapped._connector = connector
+    wrapped._stats_monitor = Mock()
+    wrapped.name = "test"
+    started = threading.Event()
+    finish = threading.Event()
+
+    def write(*args):
+        started.set()
+        assert finish.wait(5)
+        return [0] * count if batch else 0
+
+    getattr(connector.store, operation).side_effect = write
+
+    async def exercise():
+        op = (
+            wrapped.batched_put([key(i) for i in range(count)], objs)
+            if batch
+            else wrapped.put(key(0), objs[0])
+        )
+        task = asyncio.create_task(op)
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+            assert pool.total_allocated_size == count * 4096
+        finally:
+            finish.set()
+
+    with patch.object(mc, "RemoteMetadata") as meta:
+        meta.return_value.serialize.return_value = b"meta"
+        # asyncio.run joins the default executor before returning.
+        asyncio.run(exercise())
+    assert pool.total_allocated_size == 0

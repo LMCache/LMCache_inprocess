@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from typing import Any, Dict, List, Optional, no_type_check
+from contextlib import ExitStack
+from typing import Any, Callable, Dict, List, Optional, no_type_check
 import asyncio
 import json
 import os
+import threading
 
 # Third Party
 import torch
@@ -740,6 +742,34 @@ class MooncakestoreConnector(RemoteConnector):
         else:
             await self._batched_put_zero_copy(keys, memory_objs)
 
+    async def _run_put(
+        self, memory_objs: List[MemoryObj], put: Callable[..., Any], *args: Any
+    ) -> Any:
+        """Keep the source buffers allocated while a store thread reads them."""
+        lock = threading.Lock()
+        expired = False
+
+        def write():
+            # Cancelling to_thread cannot stop a running call. Either take
+            # references before the caller releases its own, or skip a write
+            # that was still queued when the caller stopped waiting.
+            with ExitStack() as refs:
+                with lock:
+                    if expired:
+                        return
+                    for obj in memory_objs:
+                        obj.ref_count_up()
+                        refs.callback(obj.ref_count_down)
+                return put(*args)
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(write), timeout=self.config.transfer_timeout
+            )
+        finally:
+            with lock:
+                expired = True
+
     async def _batched_put_zero_copy(
         self,
         keys: List[CacheEngineKey],
@@ -754,15 +784,13 @@ class MooncakestoreConnector(RemoteConnector):
             buffer_sizes.append(obj.get_size())
 
         try:
-            statuses = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self.store.batch_put_from,
-                    key_strs,
-                    buffer_ptrs,
-                    buffer_sizes,
-                    self.replica_config,
-                ),
-                timeout=self.config.transfer_timeout,
+            statuses = await self._run_put(
+                memory_objs,
+                self.store.batch_put_from,
+                key_strs,
+                buffer_ptrs,
+                buffer_sizes,
+                self.replica_config,
             )
             for key, status in zip(keys, statuses, strict=False):
                 self._check_put_status("batch_put_from", key, status)
@@ -790,15 +818,13 @@ class MooncakestoreConnector(RemoteConnector):
             buffer_ptr = memory_obj.data_ptr
             buffer_size = memory_obj.get_size()
 
-            status = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self.store.put_from,
-                    key_str,
-                    buffer_ptr,
-                    buffer_size,
-                    self.replica_config,
-                ),
-                timeout=self.config.transfer_timeout,
+            status = await self._run_put(
+                [memory_obj],
+                self.store.put_from,
+                key_str,
+                buffer_ptr,
+                buffer_size,
+                self.replica_config,
             )
             self._check_put_status("put_from", key, status)
         except asyncio.TimeoutError:
@@ -834,11 +860,8 @@ class MooncakestoreConnector(RemoteConnector):
             ).serialize()
             assert len(metadata_bytes) == self.remote_metadata_bytes
 
-            status = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self.store.put_parts, key_str, metadata_bytes, kv_bytes
-                ),
-                timeout=self.config.transfer_timeout,
+            status = await self._run_put(
+                [memory_obj], self.store.put_parts, key_str, metadata_bytes, kv_bytes
             )
             self._check_put_status("put_parts", key, status)
         except asyncio.TimeoutError:
