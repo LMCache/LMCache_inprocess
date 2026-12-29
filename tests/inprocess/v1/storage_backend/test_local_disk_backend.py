@@ -613,6 +613,62 @@ class TestBatchedGetBlocking:
         local_disk_backend.local_cpu_backend.memory_allocator.close()
 
 
+class TestMultiGroupRoundTrip:
+    """A chunk of several KV groups keeps every group through the disk."""
+
+    _SHAPES = [
+        torch.Size([1, 2, 64, 32]),
+        torch.Size([1, 2, 16, 1]),
+        torch.Size([1, 4, 3, 4, 8]),
+    ]
+    _DTYPES = [torch.uint8, torch.float16, torch.float32]
+
+    @pytest.mark.parametrize("num_groups", [1, 3])
+    @pytest.mark.parametrize("read", ["blocking", "batched", "prefetch"])
+    def test_round_trip(
+        self,
+        local_disk_backend: LocalDiskBackend,
+        async_loop: asyncio.AbstractEventLoop,
+        num_groups: int,
+        read: str,
+    ) -> None:
+        shapes = self._SHAPES[:num_groups]
+        dtypes = self._DTYPES[:num_groups]
+        keys = [create_test_key(i) for i in range(300, 303)]
+        expected = []
+        for key in keys:
+            obj = local_disk_backend.local_cpu_backend.allocate(
+                shapes, dtypes, MemoryFormat.KV_MLA_FMT
+            )
+            assert obj is not None and obj.raw_tensor is not None
+            obj.raw_tensor.random_(0, 256)
+            expected.append(bytes(obj.byte_array))
+            stored = asyncio.Event()
+            local_disk_backend.submit_put_task(
+                key,
+                obj,
+                lambda _, e=stored: async_loop.call_soon_threadsafe(e.set),
+            )
+            async_loop.run_until_complete(asyncio.wait_for(stored.wait(), 10))
+            obj.ref_count_down()
+
+        if read == "blocking":
+            loaded = [local_disk_backend.get_blocking(key) for key in keys]
+        elif read == "batched":
+            loaded = local_disk_backend.batched_get_blocking(keys)
+        else:
+            loaded = async_loop.run_until_complete(
+                local_disk_backend.batched_get_non_blocking("lookup", keys)
+            )
+
+        assert len(loaded) == len(keys)
+        for got, want in zip(loaded, expected, strict=True):
+            assert got is not None
+            assert got.get_shapes() == shapes
+            assert got.get_dtypes() == dtypes
+            assert bytes(got.byte_array) == want
+
+
 class TestSubmitPutTask:
     """Tests for LocalDiskBackend.submit_put_task()."""
 

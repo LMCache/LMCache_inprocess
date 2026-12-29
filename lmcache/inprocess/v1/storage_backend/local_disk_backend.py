@@ -2,7 +2,7 @@
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
 import asyncio
 import os
 import threading
@@ -311,8 +311,8 @@ class LocalDiskBackend(StorageBackendInterface):
         self,
         key: CacheEngineKey,
         size: int,
-        shape: torch.Size,
-        dtype: torch.dtype,
+        shape: Union[torch.Size, list[torch.Size]],
+        dtype: Union[torch.dtype, list[torch.dtype]],
         fmt: MemoryFormat,
         cached_positions: Optional[torch.Tensor] = None,
     ) -> None:
@@ -353,7 +353,7 @@ class LocalDiskBackend(StorageBackendInterface):
         :returns: Always ``None``. The task is skipped when a write for this
             key is already in flight or when the key is already on disk.
         """
-        assert memory_obj.tensor is not None
+        assert memory_obj.raw_tensor is not None
 
         with self.disk_lock:
             if key in self.dict:
@@ -692,8 +692,7 @@ class LocalDiskBackend(StorageBackendInterface):
             write completes for this key. Callback exceptions are caught and
             logged.
         """
-        kv_chunk = memory_obj.tensor
-        assert kv_chunk is not None
+        assert memory_obj.raw_tensor is not None
         buffer = memory_obj.byte_array
         path = self._key_to_path(key)
 
@@ -711,13 +710,17 @@ class LocalDiskBackend(StorageBackendInterface):
         # TODO(Jiayi): This could be problematic if the
         # freed memory object is immediately reused.
         size = memory_obj.get_physical_size()
-        shape = memory_obj.metadata.shape
-        dtype = memory_obj.metadata.dtype
+        # Record every group: the restore allocates from these, and the first
+        # group's shape alone covers only part of a multi-group chunk.
+        shapes = memory_obj.get_shapes()
+        dtypes = memory_obj.get_dtypes()
         fmt = memory_obj.metadata.fmt
         cached_positions = memory_obj.metadata.cached_positions
         memory_obj.ref_count_down()
 
-        self.insert_key(key, size, shape, dtype, fmt, cached_positions=cached_positions)
+        self.insert_key(
+            key, size, shapes, dtypes, fmt, cached_positions=cached_positions
+        )
 
         self.disk_worker.remove_put_task(key)
 
@@ -760,8 +763,8 @@ class LocalDiskBackend(StorageBackendInterface):
         self,
         key: CacheEngineKey,
         path: str,
-        dtype: torch.dtype,
-        shape: torch.Size,
+        dtype: Union[torch.dtype, list[torch.dtype]],
+        shape: Union[torch.Size, list[torch.Size]],
         fmt: MemoryFormat,
     ) -> Optional[MemoryObj]:
         """
