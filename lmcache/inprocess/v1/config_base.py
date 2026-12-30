@@ -8,7 +8,7 @@ for all LMCache configuration systems to avoid code duplication.
 
 # Standard
 from dataclasses import make_dataclass
-from typing import Any, Callable, Dict, Optional, Protocol, Union
+from typing import Any, Callable, Dict, Optional, Protocol, Union, get_args
 import ast
 import json
 import os
@@ -44,6 +44,51 @@ def _apply_env_converter_safely(config_definitions, name, value):
             # Return None if conversion fails
             return None
     return value
+
+
+def _convert_loaded_value(
+    config_definitions: dict[str, dict[str, Any]], name: str, value: Any, source: str
+) -> tuple[Any, bool]:
+    """Convert a value read by a config loader (env, file, dict or overrides).
+
+    Args:
+        config_definitions: Mapping of field names to their definitions.
+        name: The configuration field name.
+        value: The raw value given by the user.
+        source: Where the value came from, used in messages.
+
+    Returns:
+        A ``(value, is_user_value)`` tuple. A null value for a field whose
+        type does not allow None (and whose default is not None) is treated
+        as unset: the converted default is returned with ``False``, and the
+        caller neither applies it over an earlier value nor records the key
+        as user-set.
+
+    Raises:
+        ValueError: If the value cannot be converted (the converter raised
+            ValueError, TypeError or AttributeError). The message names the
+            key, the raw value and the source.
+    """
+    config = config_definitions[name]
+    if value is None:
+        if config["default"] is not None and type(None) not in get_args(config["type"]):
+            logger.warning(
+                "Config %s from %s is null but the field is not nullable; "
+                "treating it as unset",
+                name,
+                source,
+            )
+            default = _apply_env_converter_safely(
+                config_definitions, name, config["default"]
+            )
+            return default, False
+        return None, True
+    try:
+        return config["env_converter"](value), True
+    except (ValueError, TypeError, AttributeError) as e:
+        raise ValueError(
+            f"Invalid value for config {name}={value!r} from {source}: {e}"
+        ) from e
 
 
 # Common configuration parsing utilities
@@ -126,12 +171,22 @@ def _to_str_list(
 
 
 def _to_bool(
-    value: Optional[Union[bool, int, str]],
+    value: Union[bool, int, str],
 ) -> bool:
-    """Convert value to boolean"""
+    """Convert value to boolean.
+
+    Raises:
+        ValueError: If the value is not a bool or one of "true", "false",
+            "1", "0" (case-insensitive).
+    """
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in ["true", "1"]
+    normalized = str(value).strip().lower()
+    if normalized in ("true", "1"):
+        return True
+    if normalized in ("false", "0"):
+        return False
+    raise ValueError(f"expected true, false, 1 or 0, got {value!r}")
 
 
 def _parse_quoted_string(value: str) -> str:
@@ -258,7 +313,11 @@ def create_config_class(
             self.lmcache_instance_id = f"{config_name.lower()}_{uuid.uuid4().hex}"
 
     def _from_env(cls):
-        """Load configuration from environment variables"""
+        """Load configuration from environment variables.
+
+        Raises:
+            ValueError: If a variable holds a value that cannot be converted.
+        """
 
         def get_env_name(attr_name: str) -> str:
             return f"{env_prefix}{attr_name.upper()}"
@@ -285,25 +344,12 @@ def create_config_class(
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in resolved_config:
-                try:
-                    raw_value = resolved_config[name]
-                    value = _parse_quoted_string(raw_value)
-                    # Apply env_converter safely
-                    config_values[name] = _apply_env_converter_safely(
-                        config_definitions, name, value
-                    )
+                value = _parse_quoted_string(resolved_config[name])
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions, name, value, "environment variables"
+                )
+                if is_user_value:
                     user_set_keys.add(name)  # Mark as user-set
-                except (ValueError, json.JSONDecodeError) as e:
-                    raw_value_for_log = resolved_config.get(name, "unknown value")
-                    log_message = (
-                        f"Failed to parse {get_env_name(name)}"
-                        f"={raw_value_for_log!r}: {e}"
-                    )
-                    logger.warning(log_message)
-                    # Use default value with conversion
-                    config_values[name] = _apply_env_converter_safely(
-                        config_definitions, name, config["default"]
-                    )
             else:
                 # Use default value with conversion
                 config_values[name] = _apply_env_converter_safely(
@@ -316,7 +362,11 @@ def create_config_class(
         return instance
 
     def _from_file(cls, file_path: str):
-        """Load configuration from file"""
+        """Load configuration from file.
+
+        Raises:
+            ValueError: If a key holds a value that cannot be converted.
+        """
         with open(file_path, "r") as fin:
             file_config = yaml.safe_load(fin) or {}
 
@@ -333,14 +383,18 @@ def create_config_class(
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in resolved_config:
-                value = resolved_config[name]
-                user_set_keys.add(name)  # Mark as user-set
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions,
+                    name,
+                    resolved_config[name],
+                    f"file: {file_path}",
+                )
+                if is_user_value:
+                    user_set_keys.add(name)  # Mark as user-set
             else:
-                value = config["default"]
-            # Apply env_converter safely regardless of whether value is None or not
-            config_values[name] = _apply_env_converter_safely(
-                config_definitions, name, value
-            )
+                config_values[name] = _apply_env_converter_safely(
+                    config_definitions, name, config["default"]
+                )
 
         instance = cls(**config_values)
         # Store user-set keys in the instance
@@ -348,19 +402,24 @@ def create_config_class(
         return instance
 
     def _from_defaults(cls, **kwargs):
-        """Create configuration from defaults"""
+        """Create configuration from defaults, with kwargs overriding them.
+
+        Raises:
+            ValueError: If a keyword argument cannot be converted.
+        """
         config_values = {}
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in kwargs:
-                value = kwargs[name]
-                user_set_keys.add(name)  # Mark as user-set
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions, name, kwargs[name], "from_defaults arguments"
+                )
+                if is_user_value:
+                    user_set_keys.add(name)  # Mark as user-set
             else:
-                value = config["default"]
-            # Apply env_converter safely regardless of whether value is None or not
-            config_values[name] = _apply_env_converter_safely(
-                config_definitions, name, value
-            )
+                config_values[name] = _apply_env_converter_safely(
+                    config_definitions, name, config["default"]
+                )
 
         instance = cls(**config_values)
         # Store user-set keys in the instance
@@ -368,7 +427,11 @@ def create_config_class(
         return instance
 
     def _update_config_from_env(self):
-        """Update an existing config object with environment variable configurations."""
+        """Update an existing config object with environment variable configurations.
+
+        Raises:
+            ValueError: If a variable holds a value that cannot be converted.
+        """
 
         def get_env_name(attr_name: str) -> str:
             return f"{env_prefix}{attr_name.upper()}"
@@ -398,25 +461,23 @@ def create_config_class(
         # Update config object
         for name, config in config_definitions.items():
             if name in resolved_config:
-                try:
-                    raw_value = resolved_config[name]
-                    value = _parse_quoted_string(raw_value)
-                    converted_value = config["env_converter"](value)
+                value = _parse_quoted_string(resolved_config[name])
+                converted_value, is_user_value = _convert_loaded_value(
+                    config_definitions, name, value, "environment variables"
+                )
+                if is_user_value:
                     setattr(self, name, converted_value)
                     # Mark as user-set
                     self._user_set_keys.add(name)
-                except (ValueError, json.JSONDecodeError) as e:
-                    raw_value_for_log = resolved_config.get(name, "unknown value")
-                    log_message = (
-                        f"Failed to parse {get_env_name(name)}"
-                        f"={raw_value_for_log!r}: {e}"
-                    )
-                    logger.warning(log_message)
 
         return self
 
     def _from_dict(cls, config_dict: dict):
-        """Create configuration from a dictionary."""
+        """Create configuration from a dictionary.
+
+        Raises:
+            ValueError: If a key holds a value that cannot be converted.
+        """
         resolved_config = _resolve_config_aliases(
             config_dict,
             "dictionary input",
@@ -428,13 +489,16 @@ def create_config_class(
         user_set_keys = set()  # Track keys explicitly set by user
         for name, config in config_definitions.items():
             if name in resolved_config:
-                value = resolved_config[name]
-                user_set_keys.add(name)  # Mark as user-set
+                config_values[name], is_user_value = _convert_loaded_value(
+                    config_definitions, name, resolved_config[name], "dictionary input"
+                )
+                if is_user_value:
+                    user_set_keys.add(name)  # Mark as user-set
             else:
                 value = config["default"]
-            if value is not None:
-                value = config["env_converter"](value)
-            config_values[name] = value
+                if value is not None:
+                    value = config["env_converter"](value)
+                config_values[name] = value
         instance = cls(**config_values)
         # Store user-set keys in the instance
         object.__setattr__(instance, "_user_set_keys", user_set_keys)
@@ -562,6 +626,10 @@ def load_config_with_overrides(
 
     Returns:
         Loaded and validated configuration instance
+
+    Raises:
+        ValueError: If a file, environment or override value cannot be
+            converted.
     """
     # Load configuration from file or environment
     actual_config_path = config_file_path or os.getenv(config_file_env_var)
@@ -586,11 +654,11 @@ def load_config_with_overrides(
                     hasattr(config, "_config_definitions")
                     and key in config._config_definitions
                 ):
-                    # Use the global helper function to safely apply env_converter
-                    new_value = _apply_env_converter_safely(
-                        config._config_definitions, key, value
+                    new_value, is_user_value = _convert_loaded_value(
+                        config._config_definitions, key, value, "overrides"
                     )
-                    setattr(config, key, new_value)
+                    if is_user_value:
+                        setattr(config, key, new_value)
                 else:
                     setattr(config, key, value)
 

@@ -13,6 +13,9 @@ This script tests the ControllerConfig class and its functionality:
 import os
 import tempfile
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.inprocess.v1.cache_controller.config import (
     ControllerConfig,
@@ -309,3 +312,11 @@ def test_load_controller_config_with_overrides():
     config.log_config()
 
     logger.info("✓ load_controller_config_with_overrides test passed")
+
+
+def test_file_with_invalid_env_override_raises(tmp_path, monkeypatch):
+    config_path = tmp_path / "controller.yaml"
+    config_path.write_text("controller_port: 9100\n")
+    monkeypatch.setenv("LMCACHE_CONTROLLER_CONTROLLER_PORT", "abc")
+    with pytest.raises(ValueError, match="controller_port='abc'"):
+        load_controller_config_with_overrides(config_file_path=str(config_path))
