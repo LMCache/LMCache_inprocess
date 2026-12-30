@@ -95,20 +95,11 @@ from lmcache.inprocess.v1.storage_backend.path_sharder import (  # noqa: E402
     PathSharder,
 )
 from lmcache.v1.memory_management import MemoryFormat  # noqa: E402
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E402, E501
+    PagedTensorMemoryAllocator,
+)
 import lmcache.inprocess.v1.storage_backend.nixl_storage_backend as nixl_module  # noqa: E402
 import lmcache.v1.memory_management as memory_management_module  # noqa: E402
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
-        PagedTensorMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-        PagedTensorMemoryAllocator,
-    )
 
 # nixl_module has now captured whatever it needs from the (possibly fake) nixl
 # package. Drop the fake from sys.modules so it cannot leak into other test

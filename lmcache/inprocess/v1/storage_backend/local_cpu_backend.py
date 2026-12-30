@@ -35,20 +35,13 @@ from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.cache_controller.worker import LMCacheWorker
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
-        MixedMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 logger = init_logger(__name__)
 

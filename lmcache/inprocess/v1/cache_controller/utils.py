@@ -17,15 +17,8 @@ from lmcache.inprocess.v1.cache_controller.message import (
     BatchedKVOperationMsg,
     WorkerInfo,
 )
+from lmcache.v1.common.cache_utils import TTLListCache
 from lmcache.v1.common.logging import init_logger
-
-# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.common.cache_utils import TTLListCache
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.utils.cache_utils import TTLListCache
 
 logger = init_logger(__name__)
 

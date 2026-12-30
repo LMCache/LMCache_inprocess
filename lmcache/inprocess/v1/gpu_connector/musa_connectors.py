@@ -37,25 +37,17 @@ from lmcache.v1.platform.devices.musa.native_kv_transfer import (
     try_native_from_gpu,
     try_native_to_gpu,
 )
+from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
+    GPUMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.metadata import LMCacheMetadata
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
-        GPUMemoryAllocator,
-    )
-    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
-        LazyMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
-    from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 
 logger = init_logger(__name__)
 

@@ -81,26 +81,16 @@ from lmcache.v1.memory_management import (
     _allocate_gpu_memory,
     _free_cpu_memory,
 )
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
+    PagedTensorMemoryAllocator,
+)
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.inprocess.v1.storage_backend.local_cpu_backend import LocalCPUBackend
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
-        MixedMemoryAllocator,
-    )
-    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
-        PagedTensorMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-        PagedTensorMemoryAllocator,
-    )
 
 logger = init_logger(__name__)
 

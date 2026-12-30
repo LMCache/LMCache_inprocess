@@ -2,16 +2,9 @@
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
-        GPUMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
+from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
+    GPUMemoryAllocator,
+)
 
 
 class HipFileMemoryAllocator(GPUMemoryAllocator):

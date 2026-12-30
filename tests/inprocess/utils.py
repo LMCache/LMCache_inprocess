@@ -26,23 +26,14 @@ from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
+from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+    AdHocMemoryAllocator,
+)
 from tests.v1.utils import check_mem_obj_equal as check_mem_obj_equal
 from tests.v1.utils import check_paged_kv_cache_equal as check_paged_kv_cache_equal
 from tests.v1.utils import (
     generate_kv_cache_paged_list_tensors as generate_kv_cache_paged_list_tensors,
 )
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
-        AdHocMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
-        AdHocMemoryAllocator,
-    )
 
 
 def _probe_cufile_register() -> bool:

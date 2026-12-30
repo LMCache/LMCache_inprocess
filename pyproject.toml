@@ -30,7 +30,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "lmcache>=0.5.9",
+    "lmcache>=0.6.0",
 ]
 
 [project.scripts]

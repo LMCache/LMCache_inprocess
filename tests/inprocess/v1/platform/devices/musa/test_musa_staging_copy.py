@@ -17,17 +17,10 @@ from lmcache.inprocess.v1.gpu_connector.musa_connectors import (
     VLLMPagedMemMUSAConnectorV2,
 )
 from lmcache.v1.memory_management import MemoryFormat, MemoryObj
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 from tests.v1.platform.devices.musa.staging_copy_utils import FakeMemoryObj
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
-        LazyMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 
 
 class _FakeMusaStream:

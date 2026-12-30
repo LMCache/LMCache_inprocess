@@ -9,15 +9,8 @@ import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.protocol import DTYPE_TO_INT, INT_TO_DTYPE
 from lmcache.v1.memory_management import MemoryFormat
-
-# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.common.protocol import DTYPE_TO_INT, INT_TO_DTYPE
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.protocol import DTYPE_TO_INT, INT_TO_DTYPE
 
 logger = init_logger(__name__)
 

@@ -1,4 +1,4 @@
 repository=https://github.com/LMCache/LMCache
-revision=6d82647e9a978de6df33b8809a33ea89d98d64c2
-ref=dev
-copied_at=2026-12-07
+revision=c6a810d74f9aac7ba56dbb90516e5e32f5b61c73
+ref=v0.6.0
+copied_at=2026-12-30

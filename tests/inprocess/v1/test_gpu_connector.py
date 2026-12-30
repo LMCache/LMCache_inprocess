@@ -29,38 +29,24 @@ if not (torch_dev.is_available() and torch_device_type == "cuda"):
     )
 
 # First Party
+from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
+    GPUMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
+    PagedTensorMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.pin_memory_allocator import (
+    PinMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+    TensorMemoryAllocator,
+)
 from tests.inprocess.utils import (
     check_paged_kv_cache_equal,
     check_paged_kv_cache_equal_with_mla,
     generate_kv_cache_paged_list_tensors,
     recover_gpu_connector_states,
 )
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
-        GPUMemoryAllocator,
-    )
-    from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (  # noqa: E501
-        PagedTensorMemoryAllocator,
-    )
-    from lmcache.v1.server_common.memory.allocators.pin_memory_allocator import (
-        PinMemoryAllocator,
-    )
-    from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
-        TensorMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
-    from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-        PagedTensorMemoryAllocator,
-    )
-    from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
-    from lmcache.v1.memory_allocators.tensor_memory_allocator import (
-        TensorMemoryAllocator,
-    )
 
 
 @pytest.fixture(autouse=True, scope="module")

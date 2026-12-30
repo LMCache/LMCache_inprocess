@@ -10,14 +10,7 @@ import psutil
 from lmcache import torch_dev
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
 from lmcache.v1.common.logging import init_logger
-
-# LMCache#7106 moved this module; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.common.system_detection import NUMAMapping
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.system_detection import NUMAMapping
+from lmcache.v1.common.system_detection import NUMAMapping
 
 
 def _get_unavailable_gpu_pci_bus_id(_device_id: int) -> None:

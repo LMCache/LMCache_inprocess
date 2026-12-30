@@ -22,18 +22,9 @@ from lmcache.v1.memory_management import (
     MemoryObj,
     TensorMemoryObj,
 )
-
-# LMCache#7255 moved the allocators; fall back to the v0.5.9 layout.
-try:
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
-        AdHocMemoryAllocator,
-    )
-except ModuleNotFoundError:
-    # First Party
-    from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import (
-        AdHocMemoryAllocator,
-    )
+from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+    AdHocMemoryAllocator,
+)
 
 
 def create_test_key(key_id: str) -> CacheEngineKey:

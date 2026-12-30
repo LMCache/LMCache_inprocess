@@ -23,7 +23,7 @@ Install this package with its LMCache dependency:
 python -m pip install lmcache_inprocess
 ```
 
-This installs the latest final LMCache release, v0.5.9 or later. To run on the
+This installs the latest final LMCache release, v0.6.0 or later. To run on the
 rolling LMCache nightly CUDA 13.0 wheels instead:
 
 ```bash
@@ -53,10 +53,7 @@ operations; CPU validation uses `NO_GPU_EXT=1`.
 - Import namespace: `lmcache.inprocess`
 - Compatibility imports: `lmcache.integration.vllm.vllm_v1_adapter` and
   `lmcache.integration.tensorrt_llm.tensorrt_adapter`
-- Base dependency: `lmcache>=0.5.9`. Modules that later LMCache `dev`
-  revisions moved are imported from the new path first, with a fallback to the
-  v0.5.9 path, so v0.5.9, the CI pin in `UPSTREAM_REVISION` and LMCache `dev`
-  all work
+- Base dependency: `lmcache>=0.6.0`
 - Python: 3.10 through 3.14
 - Supported source of shared native extensions: the installed `lmcache` package
 
