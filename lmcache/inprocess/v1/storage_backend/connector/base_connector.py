@@ -130,13 +130,26 @@ class RemoteConnector(metaclass=abc.ABCMeta):
             per_layer_token_size = elements_per_token * dtype_size
             num_tokens = bytes_read // per_layer_token_size
         shape_list[token_dim] = num_tokens
-        actual_shape = torch.Size(shape_list)
+        offsets = [0, bytes_read]
+        meta = memory_obj.meta
+        if meta.shapes is not None and meta.dtypes is not None:
+            # V3 reads each group through get_tensor(). Build fresh shapes:
+            # the allocator can share the full-chunk list with the connector.
+            shapes = [
+                shape[:token_dim] + (num_tokens,) + shape[token_dim + 1 :]
+                for shape in meta.shapes
+            ]
+            offsets = [0]
+            for shape, dtype in zip(shapes, meta.dtypes, strict=True):
+                offsets.append(offsets[-1] + shape.numel() * dtype.itemsize)
+            if offsets[-1] != bytes_read:
+                raise ValueError("Partial chunk size does not match its KV groups")
+            meta.shapes = shapes
+
         memory_obj.raw_data = memory_obj.raw_data[:bytes_read]
-        memory_obj.meta.shape = actual_shape
-        # Sync group_prefix_sum so that get_size() / byte_array reflect the
-        # truncated size rather than the original full-chunk size.
+        meta.shape = torch.Size(shape_list)
         if hasattr(memory_obj, "group_prefix_sum"):
-            memory_obj.group_prefix_sum = [0, bytes_read]  # type: ignore[attr-defined]
+            memory_obj.group_prefix_sum = offsets  # type: ignore[attr-defined]
 
         return memory_obj
 
