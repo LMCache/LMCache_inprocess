@@ -189,6 +189,31 @@ def init_asyncio_loop():
     return async_loop, async_thread
 
 
+class LoopThread:
+    """An asyncio event loop running on its own daemon thread.
+
+    Args:
+        collect_task_errors: Collect the contexts of unhandled task errors in
+            ``task_errors`` instead of letting the default handler print them.
+    """
+
+    def __init__(self, collect_task_errors: bool = False) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.task_errors: list[dict] = []
+        if collect_task_errors:
+            self.loop.set_exception_handler(
+                lambda loop, context: self.task_errors.append(context)
+            )
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        """Stop the loop, join its thread and close the loop."""
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=10)
+        self.loop.close()
+
+
 def close_asyncio_loop(async_loop, async_thread):
     if async_loop.is_running():
         # First, cancel all pending tasks

@@ -90,6 +90,7 @@ from lmcache.v1.memory_management import (  # noqa: E402
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from tests.inprocess.utils import LoopThread  # noqa: E402
 
 # The backend module has captured the real or temporary NIXL symbols. Remove
 # our temporary modules immediately so other test modules can still skip when
@@ -127,29 +128,11 @@ def _make_obj(num_floats: int = 8) -> TensorMemoryObj:
     return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
 
 
-class _LoopThread:
-    """A real asyncio event loop running in a background thread."""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        # Fire-and-forget put tasks raise on deliberately failed transfers;
-        # collect instead of letting the default handler print at GC time.
-        self.task_errors: list[dict] = []
-        self.loop.set_exception_handler(
-            lambda loop, context: self.task_errors.append(context)
-        )
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-
-    def close(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=10)
-        self.loop.close()
-
-
 @pytest.fixture
 def loop_thread():
-    lt = _LoopThread()
+    # Fire-and-forget put tasks raise on deliberately failed transfers;
+    # collect instead of letting the default handler print at GC time.
+    lt = LoopThread(collect_task_errors=True)
     try:
         yield lt
     finally:
