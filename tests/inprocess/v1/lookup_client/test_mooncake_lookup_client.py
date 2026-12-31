@@ -17,6 +17,7 @@ import torch
 # First Party
 from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.inprocess.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory
 from lmcache.inprocess.v1.lookup_client.mooncake_lookup_client import (
     MooncakeLookupClient,
 )
@@ -66,6 +67,32 @@ def _stored_keys(
     return keys
 
 
+@pytest.mark.no_shared_allocator
+@pytest.mark.parametrize("legacy", [False, True])
+def test_lookup_uses_external_master_address(
+    monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    """The scheduler must query the configured store even on a nondefault port."""
+    addresses = []
+
+    def setup(*args: Any) -> int:
+        if legacy:
+            if len(args) == 1:
+                raise TypeError("positional setup required")
+            addresses.append(args[6])
+        else:
+            addresses.append(args[0].get("master_server_addr", "localhost:50051"))
+        return 0
+
+    _install_fake_mooncake_store(monkeypatch, set())
+    store = sys.modules["mooncake.store"].MooncakeDistributedStore
+    monkeypatch.setattr(store, "setup", staticmethod(setup))
+    config = create_test_config()
+    config.external_lookup_client = "mooncakestore://cache.example:50371"
+    LookupClientFactory.create_lookup_client(config, create_test_metadata(), None)
+    assert addresses == ["cache.example:50371"]
+
+
 class TestMooncakeLookupClientRequestTags:
     """Lookups must build the same tagged keys the Mooncake backend stores."""
 
@@ -80,7 +107,10 @@ class TestMooncakeLookupClientRequestTags:
         )
         client = MooncakeLookupClient(config, create_test_metadata(), "localhost:50051")
 
-        assert client.lookup(tokens, request_configs=request_configs) == 512
+        # vLLM only submits a lookup when this poll reports a cache miss.
+        assert client.lookup_cache("req") == -1
+        result = client.lookup(tokens, lookup_id="req", request_configs=request_configs)
+        assert result == 512
 
     @pytest.mark.parametrize(
         "stored_configs,lookup_configs",

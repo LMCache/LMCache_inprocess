@@ -22,7 +22,9 @@ class LookupClientInterface(metaclass=abc.ABCMeta):
             None means ongoing; (this semantic is not supported in sync lookup clients)
             int >= 0 means number of hit tokens
         """
-        return None
+        # Clients without a result cache need the scheduler to call lookup().
+        # None would tell it to wait for an asynchronous reply.
+        return -1
 
     @abc.abstractmethod
     def lookup(

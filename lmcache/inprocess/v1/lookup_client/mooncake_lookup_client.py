@@ -30,8 +30,6 @@ class MooncakeLookupClient(LookupClientInterface):
         from mooncake.store import MooncakeDistributedStore
 
         self.store = MooncakeDistributedStore()
-        # Deprecated
-        # TODO(baoloongmao): use dict config instead in the future
         lookup_config = MooncakeStoreConfig(
             setup_config={
                 "local_hostname": "localhost",
@@ -40,6 +38,9 @@ class MooncakeLookupClient(LookupClientInterface):
                 "local_buffer_size": str(16 * 1024 * 1024),
                 "protocol": "tcp",
                 "device_name": "",
+                # The dict API and positional fallback read different keys.
+                # Both must query the master selected by the scheduler URI.
+                "master_server_addr": master_addr,
                 "master_server_address": master_addr,
             },
         )
