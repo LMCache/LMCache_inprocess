@@ -369,6 +369,8 @@ class EICConnector(RemoteConnector):
             meta.shapes,
             meta.dtypes,
             meta.fmt,
+            # busy_loop would deadlock concurrent _batched_get when the buffer is full
+            busy_loop=False,
         )
         if memory_obj is None:
             logger.error(
