@@ -89,6 +89,13 @@ class LMCBlender:
         attn_layer = layer.self_attn
         q, k = attn_layer.rotary_emb(self.metadata.positions, q, k)
 
+        # The layerwise loader zero-fills separators between cached segments.
+        # Restore their KV while all rows are available, before scoring keys.
+        gaps = getattr(self.gpu_connector, "current_gap_positions", None)
+        if self.metadata.imp_indices is None and gaps is not None and gaps.numel():
+            old_k[gaps] = k[gaps]
+            old_v[gaps] = v[gaps]
+
         if layer_id in self.common_metadata.check_layers:
             diff_k = torch.sum(
                 (k.to(torch.float32) - old_k.to(torch.float32)) ** 2, dim=[1]
@@ -102,7 +109,14 @@ class LMCBlender:
             topk_num = max(topk_num, 1)
 
             top_indices = torch.topk(diff_k, k=topk_num).indices
-            top_indices, _ = torch.sort(top_indices)
+            if gaps is not None and gaps.numel():
+                # Keep separators through later layers in sorted token order.
+                top_indices = torch.unique(
+                    torch.cat((top_indices, gaps.to(top_indices.device))), sorted=True
+                )
+                topk_num = top_indices.numel()
+            else:
+                top_indices, _ = torch.sort(top_indices)
 
             k, v = k[top_indices], v[top_indices]
             q = q[top_indices]
