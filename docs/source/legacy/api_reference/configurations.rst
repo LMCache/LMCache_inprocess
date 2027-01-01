@@ -330,6 +330,27 @@ Settings for P2P (peer-to-peer) backend timeout behavior. These configurations a
      - 10000
      - Timeout in milliseconds for socket send operations
 
+PCP Shard Store Configurations
+------------------------------
+
+Settings for sharing the KV store of an MLA model across prefill-context-parallel ranks, see :doc:`PCP Shard Store </legacy/kv_cache/pcp_shard_store>`. These configurations are specified through ``extra_config``.
+
+.. code-block:: yaml
+
+    extra_config:
+      pcp_shard_store: true
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 15 55
+
+   * - Configuration Key
+     - Default
+     - Description
+   * - pcp_shard_store
+     - false
+     - When true, chunk ``i`` of a prompt is stored, looked up and loaded by rank ``i % world_size`` instead of by rank 0. Active only for MLA models with ``save_only_first_rank`` and more than one rank (vLLM tensor parallel size 1 with prefill context parallel). Splits ``max_local_cpu_size`` over the ranks of a node, runs a lookup server on every rank, and raises ``ValueError`` when combined with ``use_layerwise``, ``enable_blending``, ``enable_kv_events``, ``enable_scheduler_bypass_lookup``, ``enable_pd``, ``enable_p2p``, ``external_lookup_client`` or ``maru_path``.
+
 Disk I/O Backend Configurations
 ---------------------------------
 
