@@ -549,7 +549,9 @@ class SegmentTokenDatabase(TokenDatabase):
                 if idx > 0:
                     start_idx += self.sep_len
                     end_idx += self.sep_len
-                if start_idx >= num_falses:
+                # store_layer skips empty ranges. Yielding an empty key here
+                # would stop lookup at adjacent separators.
+                if token_chunk_len > 0 and start_idx >= num_falses:
                     if make_key:
                         yield (
                             start_idx,
