@@ -7,4 +7,5 @@ KV Cache
    storage_backends/index
    async_loading
    caching_policies
+   pcp_shard_store
    p2p_sharing
